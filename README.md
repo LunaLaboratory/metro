@@ -12,6 +12,7 @@ v0.1 scaffold のみ。まだ実装は入っていません。
 - `metro/package`: v0.2 以降のパッケージ用（README のみ）
 - `docs/SPEC.md`: プロダクト仕様
 - `docs/TECH.md`: 技術仕様
+- `docs/LINES.md`: branchline / sideline 設計（v0.2 / v0.3）
 
 ## ビルド
 

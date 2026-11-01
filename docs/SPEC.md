@@ -4,7 +4,7 @@
 - 日付: 2026-11-01
 - 状態: 実装前の確定案
 - 実装言語: Rust (2021 edition)
-- 関連: `projects/software/metro/`、`projects/software/metro-packages/`
+- 関連: `projects/software/metro/`、`projects/software/metro-packages/`、`docs/LINES.md`
 
 ---
 
