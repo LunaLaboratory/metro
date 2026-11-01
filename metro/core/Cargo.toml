@@ -1,0 +1,9 @@
+[package]
+name = "metro-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Core library for the metro version control system"
+publish = false
+
+[dependencies]

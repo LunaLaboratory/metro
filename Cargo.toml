@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "metro/core",
+    "metro/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+
+[workspace.dependencies]
+metro-core = { path = "metro/core" }

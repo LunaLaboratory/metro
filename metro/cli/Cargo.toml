@@ -1,0 +1,14 @@
+[package]
+name = "metro-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Command line interface for metro"
+publish = false
+
+[[bin]]
+name = "metro"
+path = "src/main.rs"
+
+[dependencies]
+metro-core = { workspace = true }
