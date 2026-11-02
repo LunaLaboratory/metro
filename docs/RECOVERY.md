@@ -38,6 +38,19 @@ else:
 - `index.next` の checksum が壊れている場合も破棄する。
 - 破棄・適用は audit に記録する。
 
+### 2.1 状態表
+
+| Ref | Index | index.next | 復旧 |
+|---|---|---|---|
+| 旧 | 旧 | なし | 通常（`Nothing`） |
+| 新 | 旧 | 新 | index.next を適用（`ApplyNext`） |
+| 新 | 新 | なし | 通常（`Nothing`） |
+| 旧 | 旧 | 新 | 未 commit の候補として破棄（`DiscardNext`） |
+| 新 | 不一致 | 不一致 | index.next を破棄し、index を再構築（`DiscardNextAndRebuildIndex`） |
+| 新 | なし | なし | index を再構築（`RebuildIndex`） |
+
+この判定は `metro-core` の `recovery::decide` に実装し、単体テストで固定する。
+
 ---
 
 ## 3. temp file

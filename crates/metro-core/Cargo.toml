@@ -1,0 +1,12 @@
+[package]
+name = "metro-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Core repository logic for metro"
+publish = false
+
+[dependencies]
+metro-domain = { workspace = true }
+metro-format = { workspace = true }
+metro-storage = { workspace = true }

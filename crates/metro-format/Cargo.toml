@@ -1,0 +1,11 @@
+[package]
+name = "metro-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Wire format for metro"
+publish = false
+
+[dependencies]
+metro-domain = { workspace = true }
+blake3 = { workspace = true }

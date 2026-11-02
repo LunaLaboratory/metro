@@ -1,0 +1,9 @@
+[package]
+name = "metro-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Crash/failure test support for metro (not linked into the production binary)"
+publish = false
+
+[dependencies]

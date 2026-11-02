@@ -1,9 +1,9 @@
 [package]
-name = "metro-core"
+name = "metro-domain"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Core library for the metro version control system"
+description = "Domain types for metro"
 publish = false
 
 [dependencies]

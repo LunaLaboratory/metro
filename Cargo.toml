@@ -1,8 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "metro/core",
-    "metro/cli",
+    "crates/metro-domain",
+    "crates/metro-format",
+    "crates/metro-storage",
+    "crates/metro-core",
+    "crates/metro-cli",
+    "crates/metro-test-support",
 ]
 
 [workspace.package]
@@ -11,4 +15,9 @@ edition = "2021"
 rust-version = "1.80"
 
 [workspace.dependencies]
-metro-core = { path = "metro/core" }
+metro-domain = { path = "crates/metro-domain" }
+metro-format = { path = "crates/metro-format" }
+metro-storage = { path = "crates/metro-storage" }
+metro-core = { path = "crates/metro-core" }
+metro-test-support = { path = "crates/metro-test-support" }
+blake3 = "=1.5.5"

@@ -1,0 +1,11 @@
+[package]
+name = "metro-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Object storage for metro"
+publish = false
+
+[dependencies]
+metro-domain = { workspace = true }
+metro-format = { workspace = true }

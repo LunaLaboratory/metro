@@ -4,12 +4,15 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 ## 状態
 
-v0.1 は仕様再設計中。実装はまだ入っていません。
+v0.1 は実装検証中。`metro-format` の object encode/decode と test vector は実装済み。
 
-- `metro/core`: ドメイン、ユースケース、ポート、インフラストラクチャの骨格
-- `metro/cli`: `metro` バイナリの骨格
-- `metro/addon`: v0.2 以降の拡張用（README のみ）
-- `metro/package`: v0.2 以降のパッケージ用（README のみ）
+- `crates/metro-domain`: 型・不変条件（std のみ）
+- `crates/metro-format`: wire format（blake3）
+- `crates/metro-storage`: object store（次の実装）
+- `crates/metro-core`: repository / index / ref / commit pipeline
+- `crates/metro-cli`: `metro` バイナリ
+- `crates/metro-test-support`: crash/failure test support（dev only）
+- `addon/` / `package/`: v0.2 以降（README のみ）
 
 ## ドキュメント
 
@@ -20,6 +23,10 @@ v0.1 の規範:
 - `docs/TRANSACTIONS.md`: commit point と障害時の扱い
 - `docs/RECOVERY.md`: 起動時復旧と fsck
 - `docs/COMMANDS.md`: v0.1 の CLI 契約
+- `docs/ARCHITECTURE.md`: crate 構成と依存方向
+- `docs/FILESYSTEM.md`: OS / FS ごとの保証とテスト対象
+- `docs/SECURITY.md`: 脅威モデルと必須対策
+- `DEPENDENCIES.md`: 依存と MSRV
 
 構想・v0.2 以降:
 
@@ -52,7 +59,7 @@ v0.1 に含めない:
 
 ```sh
 cargo check --workspace
-cargo test --workspace
+cargo test --workspace --locked
 ```
 
 ## 設計の要点
