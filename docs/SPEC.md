@@ -696,7 +696,7 @@ require_signature = false
 - `event_id` = `BLAKE3(txid || op || step)`。
 - audit は append-only。復旧時も既存行を書き換えない。
 - `metro recover` は冪等。判定不能時は `recovery/<txid>.json` に残して自動処理しない。
-- step 種別と復旧規則の詳細は技術仕様 `metro-v0.1-tech-spec.md` §6.4 / §6.5 を正本とする。
+- v0.2 の transaction / audit は未決。v0.1 は `TRANSACTIONS.md` / `RECOVERY.md` を正本とする。
 
 ---
 
