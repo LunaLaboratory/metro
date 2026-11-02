@@ -197,8 +197,9 @@ metro show <rev>
 metro checkout <rev>
 ```
 
-- 単一 line の working tree を `<rev>` の tree に更新する。
+- 単一 line の working tree と index を `<rev>` の tree に更新する。
 - ref は変更しない（detached 状態は作らない）。
+- `status` は index と HEAD の差を staged として表示する。
 - 更新対象の tracked file が working tree で変更されている場合は `DirtyWorktree` で拒否する。
 - untracked file は削除しない。
 - 削除してよいのは、更新前の index に tracked として存在し、更新後の tree に存在しない path だけ。
