@@ -1,0 +1,160 @@
+# metro v0.1 RECOVERY
+
+- 版: 1.0-draft
+- 状態: v0.1 の起動時復旧と fsck の規範
+- 日付: 2026-11-02
+- 関連: `FORMAT.md`、`STORAGE.md`、`TRANSACTIONS.md`
+
+---
+
+## 1. 起動時の復旧
+
+書き込みコマンドは、`.metro/locks/write.lock` の排他ロックを取得した後、次を順に実行する。
+
+1. `index.next` の処理
+2. 不完全 temp file の検出
+3. ref の検証
+4. index の検証
+5. audit の確認（best-effort）
+
+読み取りコマンドは復旧を行わない。壊れた状態を検出した場合は警告し、`fsck` を案内する。
+
+---
+
+## 2. index.next
+
+`lines/<id>/index.next` が存在する場合:
+
+```text
+if index.next.head == ref.head
+   and index.next.index_generation == ref.generation:
+    index.next -> index に atomic replace
+else:
+    index.next を破棄する
+```
+
+- 一致すれば、ref 更新後の index 適用が未完了だったので完了させる。
+- 一致しなければ、ref 更新前に書かれた index.next なので破棄する。
+- `index.next` の checksum が壊れている場合も破棄する。
+- 破棄・適用は audit に記録する。
+
+---
+
+## 3. temp file
+
+- `objects/tmp/` と `.metro/tmp/` の `*.tmp` を列挙する。
+- 自動削除はしない。`fsck` が report する。
+- `metro fsck --prune-temp` でのみ削除する。
+- temp file は正しさに影響しない。object は最終パスに rename されたものだけが有効。
+
+---
+
+## 4. ref の検証
+
+`refs/lines/<id>` を読む。
+
+- magic / version / checksum / generation が不正 → `CorruptRef`。書き込みを拒否する。
+- `head` がゼロ（unborn）なら OK。
+- `head` が非ゼロなら、その object が存在し、type=commit であることを確認する。
+- 存在しない / type が違う → `CorruptRepository`。書き込みを拒否し、`fsck` を案内する。
+- ref の `generation` は単調増加。減少していたら `CorruptRef`。
+
+---
+
+## 5. index の検証
+
+`lines/<id>/index` を読む。
+
+- magic / version / checksum / entry_count / path / mode / blob_id を検証する。
+- `blob_id` が存在しない場合、その entry は `MissingObject` として report する。
+- `index` が壊れている場合:
+  - 自動修復しない。
+  - `metro fsck --rebuild-index` を案内する。
+  - `--rebuild-index` は ref の tree から index を作り直す。staged 変更は失われる。
+- `index.head` / `index_generation` が ref と一致しない場合:
+  - 単一 writer では正常な状態（soft reset / crash 後）があり得る。
+  - 拒否しない。`status` は entries と HEAD を比較する。
+  - `fsck` は warning を出す。
+
+---
+
+## 6. fsck
+
+`metro fsck` の検査項目:
+
+1. すべての object の magic / type / version / payload_len / hash
+2. object の展開サイズ上限
+3. ref の magic / version / checksum / generation / head
+4. ref → commit の存在と type
+5. commit → tree / parents の存在と type
+6. tree の name / mode / kind / 重複 / 深さ / path 長
+7. tree の symlink 親子衝突
+8. index の checksum / entry / blob_id
+9. `index.next` の残骸
+10. `objects/tmp/` / `tmp/` の temp file
+11. 到達不能 object の report
+12. audit の末尾が不完全でないか（plain append のため警告のみ）
+
+`fsck` の終了コード:
+
+| code | 意味 |
+|---|---|
+| 0 | 問題なし（unreachable object の report は警告） |
+| 3 | 修復が必要な破損 |
+| 4 | 読み取り不能・未対応 format |
+
+`fsck` は破壊的修復を自動で行わない。
+
+---
+
+## 7. crash matrix
+
+| crash 位置 | 状態 | 復旧 |
+|---|---|---|
+| init 途中 | config.toml なし | 再実行 |
+| object 書き込み中 | temp file | `fsck` report。`--prune-temp` で削除 |
+| object 書き込み後、ref 前 | orphan object | commit 未成立。`fsck` が unreachable を report |
+| ref temp 書き込み中 | ref 不変 | temp を report。commit 未成立 |
+| ref replace 後、index 前 | commit 成立、index.next あり | index.next を適用 |
+| index 適用後、audit 前 | commit + index 成立、audit なし | audit は best-effort。warning |
+| add の index 書き込み中 | index 旧 or 新 | `fsck` report。必要なら index rebuild |
+| checkout 途中 | 部分 checkout、ref 不変 | `status` で確認し再実行。untracked は保持 |
+| reset --soft の ref 後 | ref 新、index 旧 | index.next を適用 |
+| reset --mixed の ref 後 | ref 新、index 旧 | index rebuild |
+
+---
+
+## 8. 手動修復
+
+v0.1 で提供する修復コマンド:
+
+```text
+metro fsck
+metro fsck --rebuild-index
+metro fsck --prune-temp
+```
+
+- `--rebuild-index` は staged 変更を失う。実行前に確認する。
+- `--prune-temp` は temp file のみ削除する。object / ref は削除しない。
+- v0.1 は到達不能 object の削除（GC）を行わない。
+- v0.1 は `unlock` を提供しない。writer lock は OS が解放する。
+
+---
+
+## 9. 監査ログ
+
+- `audit/log.jsonl` は plain append。v0.1 では hash chain を持たない。
+- 復旧の正しさは ref / index / object で決まる。audit は補助情報。
+- 末尾の不完全レコードは警告する。自動 truncate しない。
+- hash chain / rotation は v0.2。
+
+---
+
+## 10. v0.2 以降
+
+- `transactions/` journal による複数操作の rollback / rollforward
+- cross-repo recovery（branchline / sideline）
+- hash-chain audit と anchored head
+- GC と unreachable object の削除
+- pack / chunk の復旧
+- `reset --hard` の復旧

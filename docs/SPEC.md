@@ -6,6 +6,8 @@
 - 実装言語: Rust (2021 edition)
 - 関連: `projects/software/metro/`、`projects/software/metro-packages/`、`docs/LINES.md`
 
+> **v0.1 再設計**: v0.1 の規範は `FORMAT.md` / `STORAGE.md` / `TRANSACTIONS.md` / `RECOVERY.md` / `COMMANDS.md`。本書はプロダクト構想と v0.2 以降の設計であり、v0.1 の wire format・永続化・transaction・CLI を再定義しない。v0.1 の実装範囲は `COMMANDS.md` §1。
+
 ---
 
 ## 1. 概要
@@ -111,7 +113,7 @@ projects/software/metro-packages/
 
 ---
 
-## 4. line モデル
+## 4. line モデル（v0.2 以降）
 
 ### 4.1 定義
 
@@ -199,7 +201,9 @@ merge_commit = ""   # v0.2
 
 ---
 
-## 5. リポジトリ形式
+## 5. リポジトリ形式（v0.2 構想）
+
+> v0.1 のリポジトリ配置は `STORAGE.md` §1 を正本とする。
 
 ```text
 .metro/
@@ -449,7 +453,9 @@ checksum: [u8; 32]                  # BLAKE3
 
 ---
 
-## 10. CLI
+## 10. CLI（v0.2 以降の構想）
+
+> v0.1 のコマンドは `COMMANDS.md` §1 を正本とする。
 
 ### 10.1 一覧
 
@@ -515,7 +521,7 @@ metro shell-init <bash|zsh|pwsh>
 
 ---
 
-## 11. line 操作の詳細
+## 11. line 操作の詳細（v0.2 以降）
 
 ### 11.1 init
 
@@ -599,7 +605,7 @@ metro shell-init <bash|zsh|pwsh>
 
 ---
 
-## 12. 所有権・署名・監査
+## 12. 所有権・署名・監査（v0.2 以降）
 
 ### 12.1 owners.toml
 
@@ -718,7 +724,9 @@ require_signature = false
 
 ---
 
-## 15. 設定
+## 15. 設定（v0.2 以降）
+
+> v0.1 の設定は `FORMAT.md` §6 の `config.toml` のみ。
 
 ### 15.1 リポジトリ設定
 
@@ -806,33 +814,38 @@ file = "~/.config/metro/ignore"
 
 ## 18. v0.1 スコープとマイルストーン
 
+> v0.1 の実装範囲は `COMMANDS.md` §1 を正本とする。以下は最小核の要約。
+
 ### 18.1 含む
 
-- `init` / `add` / `commit` / `tag` / `status` / `log` / `diff` / `reset`
-- `line add/list/show/rename/move`
-- `change` / `end` / `close`
-- `key generate/list/trust`
-- `verify`
-- 監査ログ、所有権の warn/strict、署名の optional/auto/required
+- `init` / `add` / `commit` / `status` / `log` / `diff` / `show` / `checkout`
+- `reset --soft` / `reset --mixed`
+- `fsck`
+- 単一 line（`central`）のみ
+- format v1、single writer / multiple reader
+- `critical` durability、`index.next` による commit 後の index 追従
 
 ### 18.2 含まない
 
-- merge / remote / rebase / cherry-pick
-- hooks / submodule / view / pinned
-- rename detection / packfile / partial clone
-- リアルタイム同期
-- addon / package の実装
+- `tag` / `line` / `change` / `end` / `close`
+- branchline / sideline
+- merge / remote / clone / push / pull
+- chunking / packfile / gc / view / pinned
+- owners / policy / keys / signatures / hash-chain audit
+- `reset --hard`
+- addon / package
+- 複数 line の並列実行
 
 ### 18.3 マイルストーン
 
 | ID | 内容 | 完了条件 |
 |---|---|---|
-| m1 | object store / index / add / status / commit / log / diff | 基本シナリオの結合テスト通過 |
-| m2 | line add/list/change/close/end/tombstone | line ライフサイクルの結合テスト通過 |
-| m3 | reset / audit / key / sign / verify / owners / policy | 署名・所有権・監査のテスト通過 |
-| m4 | 性能・クラッシュ・クロスプラットフォーム | 10 万ファイル目標と crash test 通過 |
-| v0.2 | merge / view / pinned / remote / packfile | - |
-| v0.3 | metro-sync / addon / package | - |
+| m1 | `FORMAT.md` + object store + fsck | test vector と破損検出が通る |
+| m2 | ref / index / commit / index.next | crash matrix が通る |
+| m3 | add / status / log / diff / show / checkout / reset | 基本シナリオの結合テスト通過 |
+| m4 | クラッシュ・Windows / Linux / ARM64 | 破損・データ損失がない |
+| v0.2 | tag / line / branchline / sideline / owners / policy / keys / chunking / GC | - |
+| v0.3 | merge / remote / addon / package | - |
 
 ---
 

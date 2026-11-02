@@ -2,8 +2,10 @@
 
 - 版: 0.1-draft
 - 日付: 2026-11-02
-- 状態: v0.2 / v0.3 の設計。v0.1 は full line のみ
-- 関連: `SPEC.md`（プロダクト仕様）、`TECH.md`（技術仕様）
+- 状態: v0.2 / v0.3 の設計。v0.1 は単一 line のみ
+- 関連: `SPEC.md`（プロダクト仕様）、`TECH.md`（技術仕様）、`COMMANDS.md`（v0.1 の CLI）
+
+> v0.1 は単一 line（central）のみで、branchline / sideline は実装しない。v0.1 の規範は `COMMANDS.md` / `FORMAT.md` / `STORAGE.md` / `TRANSACTIONS.md` / `RECOVERY.md`。
 
 ---
 
@@ -58,7 +60,6 @@ branch/                                # branchline_root
         ├── .metro_branchline/
         │   ├── general.jsonc         # branchline ローカル設定
         │   ├── sidelines.jsonc       # fork sideline のローカル登録
-        │   ├── HEAD
         │   └── index
         ├── .metroignore
         ├── .metrobranch-ignore
@@ -131,12 +132,14 @@ branchline 自体は central の tree に入らない。`branchlines.jsonc` で�
 3. `.metro_branchline` を作成する。
    - `repo = central/.metro`
    - `line_id`
-   - `HEAD`, `index`
+   - `index`
    - `general.jsonc`（ローカル上書き）
    - `sidelines.jsonc`（fork sideline のローカル登録）
 4. central の `.metro/branchlines.jsonc` に登録する。
 5. audit に記録する。
 
+- branchline は「external checkout を持つ line」であり、独立した履歴型ではない。
+- head の正本は `refs/lines/<id>`。`.metro_branchline` に HEAD ファイルは置かない。
 - object store は central と共有する。履歴は複製しない。
 - working tree は full copy なので、checkout 分の容量は増える。
 

@@ -4,6 +4,8 @@
 - 日付: 2026-11-02
 - 状態: 実装前の技術要件
 - 前提: `docs/SPEC.md`（プロダクト仕様）、`docs/LINES.md`（branchline / sideline 設計）
+
+> **v0.1 再設計**: v0.1 の format / storage / transaction / CLI は `FORMAT.md` / `STORAGE.md` / `TRANSACTIONS.md` / `RECOVERY.md` / `COMMANDS.md` が正本。以下の §3〜§6 は初期構想であり、v0.1 の実装には使わない。v0.1 の範囲は `COMMANDS.md` §1。
 - 実装言語: Rust 2021 / MSRV 1.80
 
 ---
@@ -177,7 +179,9 @@ pub trait Clock {
 
 ---
 
-## 3. バイナリ形式
+## 3. バイナリ形式（初期構想）
+
+> v0.1 の wire format は `FORMAT.md` を正本とする。
 
 ### 3.1 共通プリミティブ
 
@@ -452,7 +456,9 @@ merge_commit = ""       # v0.2
 
 ---
 
-## 4. ストレージ
+## 4. ストレージ（初期構想）
+
+> v0.1 の永続化は `STORAGE.md` を正本とする。
 
 ### 4.1 配置
 
@@ -548,7 +554,7 @@ mode = "critical"
 
 ---
 
-## 5. アルゴリズム
+## 5. アルゴリズム（初期構想）
 
 ### 5.1 status
 
@@ -651,7 +657,9 @@ mode = "critical"
 
 ---
 
-## 6. 並行性・クラッシュ安全性
+## 6. 並行性・クラッシュ安全性（初期構想）
+
+> v0.1 は `STORAGE.md` の single writer、`TRANSACTIONS.md` の commit point、`RECOVERY.md` の fsck を使う。
 
 ### 6.1 ロック
 
@@ -922,7 +930,7 @@ metro shell-init <bash|zsh|pwsh>
 
 ---
 
-## 9. line ライフサイクル実装
+## 9. line ライフサイクル実装（v0.2 以降）
 
 ### 9.1 init
 
@@ -1024,18 +1032,19 @@ metro shell-init <bash|zsh|pwsh>
 - `cargo test --workspace`
 - `cargo +1.80 check/test --workspace --all-targets`
 - `cargo deny check`
-- 10 万ファイルで status 200ms / commit 500ms を満たす
+- `FORMAT.md` の test vector と一致する
+- `metro fsck` が破損 object / ref / index を検出する
+- crash matrix（`TRANSACTIONS.md` §3.2）で commit / index が壊れない
+- checkout が untracked file を削除しない
 - Windows / Linux / ARM64 で基本シナリオが通る
-- クラッシュテストで ref と index が壊れない
-- `metro verify` が署名・owner・policy を検査できる
-- `metro change --sync` / `metro checkout` が dirty を拒否し、`--force` で復旧できる
-- トランザクション途中のクラッシュから `metro recover` で復旧できる
-- audit の hash chain を `metro audit verify` で検証できる
-- index の `base_generation` / `index_generation` 不一致を検出できる
+- 10k files の status が 1 秒以内（v0.1）
+- 100k / 200ms は v0.2 の目標
 
 ---
 
 ## 11. 決定済みの技術要件
+
+> v0.2 以降の構想。v0.1 の決定は `FORMAT.md` / `STORAGE.md` / `TRANSACTIONS.md` / `RECOVERY.md` / `COMMANDS.md` を参照する。
 
 1. `central` の checkout はリポジトリルート。他は `.metro/checkouts/<line-id>`。
 2. Git checkout 相当は `metro change --sync` と `metro checkout` の両方。

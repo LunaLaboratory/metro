@@ -1,0 +1,302 @@
+# metro v0.1 COMMANDS
+
+- 版: 1.0-draft
+- 状態: v0.1 の CLI 契約
+- 日付: 2026-11-02
+- 関連: `FORMAT.md`、`STORAGE.md`、`TRANSACTIONS.md`、`RECOVERY.md`
+
+---
+
+## 1. v0.1 の範囲
+
+v0.1 は **単一 line（central）** のローカル VCS。
+
+```text
+metro init
+metro add <path>...
+metro add -A
+metro commit -m <msg>
+metro status [--short] [--json]
+metro log [-n <count>] [--oneline]
+metro diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>]
+metro show <rev>
+metro checkout <rev>
+metro reset --soft|--mixed <rev>
+metro fsck [--rebuild-index] [--prune-temp]
+```
+
+v0.1 に含めない:
+
+- `tag` / `line` / `change` / `end` / `close` / `branchline` / `sideline`
+- `merge` / `remote` / `clone` / `push` / `pull`
+- `reset --hard`
+- `key` / `verify` / `owners` / `policy`
+- `gc`
+- `shell-init`
+- `view` / `pinned`
+
+---
+
+## 2. グローバルオプション
+
+- `--repo <path>`: リポジトリを明示する。省略時は cwd から `.metro` を探す。
+- `--json`: 成功時の stdout を JSON にする。
+- `--quiet`: 進捗・装飾を抑制する。
+- `--no-color`: 色を無効にする。
+- `--lock-timeout <sec>`: writer lock の待ち時間（既定 5 秒）。
+- `-v`, `-vv`: ログレベル。
+
+v0.1 は単一 line なので `--line` は提供しない。`central` は暗黙。
+
+---
+
+## 3. リポジトリ解決
+
+1. `--repo <path>` があれば、その path の `.metro` を使う。
+2. なければ cwd から親方向に `.metro` を探す。
+3. 見つからなければ `RepositoryNotFound`。
+
+- `.metro` が見つかったディレクトリを repo root とする。
+- v0.1 は repo root が central の checkout。
+- 環境変数 `METRO_LINE` は v0.1 では使わない。
+
+---
+
+## 4. Revision grammar
+
+v0.1 の `<rev>`:
+
+| 表記 | 意味 |
+|---|---|
+| `HEAD` または `@` | 現在の ref head |
+| `b3:<64 hex>` | 完全な ObjectId |
+| `<64 hex>` | 完全な ObjectId（`b3:` 省略） |
+| `<8..63 hex>` | 省略 ID。一意に解決できなければ `AmbiguousRevision` |
+
+- tag / `line@rev` / `^` / `~` / `:path` は v0.2。
+- 省略 ID は commit だけでなく tree / blob にも適用する。`show` で使う。
+- `HEAD` が unborn の場合、`HEAD` を要求する操作は `UnbornHead`。
+
+---
+
+## 5. コマンド
+
+### 5.1 init
+
+```text
+metro init [<dir>]
+```
+
+- `<dir>` 省略時は cwd。
+- `.metro/config.toml` が存在すれば拒否。
+- 既存の非空ディレクトリでも、`.metro` がなければ初期化できる。
+- 初期 ref は unborn。初期 commit は作らない。
+
+### 5.2 add
+
+```text
+metro add <path>...
+metro add -A
+```
+
+- `<path>` は file / directory。directory は再帰。
+- `.metro` 配下は無視する。
+- `.metroignore` は v0.1 では実装しない。ignore は v0.2。
+- untracked file を index に追加する。
+- tracked file の変更を stage する。
+- `-A` は tracked file の削除も stage する。untracked file は stage しない。
+- 削除を stage するのは `-A` のみ。`add <path>` で存在しない path を指定した場合はエラー。
+- index は atomic write。ref は変更しない。
+
+### 5.3 commit
+
+```text
+metro commit -m <msg>
+```
+
+- index を tree に変換し、ref の head を親とする commit を作る。
+- index が空なら `NothingToCommit`。
+- `-m` は必須。editor は v0.2。
+- message は UTF-8、1 MiB 以下。
+- author / committer は `config.toml` の `[user]`。未設定なら `UserNotConfigured`。
+- commit point は ref の atomic replace。
+- 成功時: `[central <short-id>] <subject>`。
+- commit 後の index 更新は `TRANSACTIONS.md` §3。
+
+### 5.4 status
+
+```text
+metro status [--short] [--json]
+```
+
+- index と HEAD tree を比較 → staged。
+- working tree と index を比較 → unstaged。
+- working tree の untracked を列挙。
+- `--short`: 1 行 1 entry。
+- `--json`: 下記スキーマ。
+
+```json
+{
+  "line": "central",
+  "head": "b3:...",
+  "staged": [{"path": "a.txt", "status": "modified"}],
+  "unstaged": [{"path": "b.txt", "status": "modified"}],
+  "untracked": ["c.txt"]
+}
+```
+
+- status は読み取り専用。ref / index を変更しない。
+- index が壊れている場合は `CorruptIndex` を返し、`fsck --rebuild-index` を案内する。
+
+### 5.5 log
+
+```text
+metro log [-n <count>] [--oneline]
+```
+
+- ref head から親を辿る。
+- **topological order**。同時刻は ObjectId の昇順で tie-break。
+- `-n` の既定は 20。
+- `--oneline`: `<short-id> <subject>`。
+- v0.1 は merge がないため、実質は線形。
+
+### 5.6 diff
+
+```text
+metro diff
+metro diff --staged
+metro diff <rev>
+metro diff <rev1> <rev2>
+metro diff [--staged] [<rev>] -- <path>...
+```
+
+- `metro diff`: working tree vs index。
+- `--staged`: index vs HEAD。
+- `<rev>`: working tree vs rev。
+- `<rev1> <rev2>`: 2 rev の比較。
+- `-- <path>`: path で絞る。
+- text は unified diff、context 3。
+- 先頭 8000 bytes に NUL があれば binary として `Binary files differ`。
+- 不正 UTF-8 は binary 扱い。
+- rename detection は v0.2。
+
+### 5.7 show
+
+```text
+metro show <rev>
+```
+
+- commit: id / parents / author / committer / message / tree。
+- tree: entry 一覧。
+- blob: 内容（binary はサイズと hash のみ）。
+- 省略 ID の解決は §4。
+
+### 5.8 checkout
+
+```text
+metro checkout <rev>
+```
+
+- 単一 line の working tree を `<rev>` の tree に更新する。
+- ref は変更しない（detached 状態は作らない）。
+- 更新対象の tracked file が working tree で変更されている場合は `DirtyWorktree` で拒否する。
+- untracked file は削除しない。
+- 削除してよいのは、更新前の index に tracked として存在し、更新後の tree に存在しない path だけ。
+- 未追跡の同名 file がある場合は `UntrackedConflict` で拒否する。
+- `--force` / `--hard` は v0.1 では提供しない。
+
+### 5.9 reset
+
+```text
+metro reset --soft <rev>
+metro reset --mixed <rev>
+```
+
+- `--soft`: ref を `<rev>` に移動。index entries はそのまま。
+- `--mixed`: ref を `<rev>` に移動し、index を `<rev>` の tree から再構築。
+- `--hard` は v0.1 では提供しない。
+- working tree は変更しない。
+- commit point は ref の atomic replace。
+
+### 5.10 fsck
+
+```text
+metro fsck
+metro fsck --rebuild-index
+metro fsck --prune-temp
+```
+
+- 読み取り専用。`--rebuild-index` / `--prune-temp` のみ書き込む。
+- 検査項目は `RECOVERY.md` §6。
+- 破損があれば exit 3。
+- 到達不能 object は report のみ。削除しない。
+
+---
+
+## 6. 終了コード
+
+| code | 意味 |
+|---|---|
+| 0 | 成功 |
+| 1 | 一般エラー |
+| 2 | usage |
+| 3 | 整合性エラー / 破損 |
+| 4 | 一時的な競合（`RepositoryBusy` など）。retryable |
+
+- v0.1 は policy がないため 5 以降は使わない。
+- `--json` のエラーは stderr に `{"error":{"code":"...","message":"...","retryable":false}}`。
+
+---
+
+## 7. JSON スキーマ
+
+### status
+
+```json
+{"line":"central","head":"b3:...","staged":[],"unstaged":[],"untracked":[]}
+```
+
+### log
+
+```json
+{"commits":[{"id":"b3:...","parents":[],"author":{"name":"...","email":"..."},"committer":{"name":"...","email":"..."},"message":"...","tree":"b3:..."}]}
+```
+
+### show
+
+```json
+{"type":"commit","id":"b3:...","parents":[],"tree":"b3:...","author":{},"committer":{},"message":"..."}
+```
+
+### fsck
+
+```json
+{"ok":false,"errors":[{"code":"missing_object","path":"objects/...","message":"..."}],"warnings":[],"unreachable":[]}
+```
+
+---
+
+## 8. データ安全の約束
+
+1. untracked file を暗黙に削除しない。
+2. checkout は tracked file の削除だけを行う。
+3. tracked file の local 変更を上書きしない。
+4. `.metro` 配下を working tree の entry として扱わない。
+5. symlink の親子衝突を拒否する。
+6. writer lock は persistent file で、OS が解放する。stale lock を理由に手動削除を要求しない。
+7. 不明な format / version / kind は拒否する。
+
+---
+
+## 9. v0.2 以降
+
+- `tag` / `line` / `change` / `end` / `close`
+- branchline / sideline
+- `merge`
+- `remote`
+- `reset --hard`
+- `key` / `verify` / `owners` / `policy`
+- `gc`
+- `view` / `pinned`
+- `general.jsonc` と設定コンパイル
+- editor / `shell-init`

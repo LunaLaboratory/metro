@@ -1,18 +1,52 @@
 # metro
 
-Git に似た操作感を持つ独自のバージョン管理システムです。branch と worktree を `line` に統合し、`central` を既定の line とします。
+Git に似た操作感を持つ独自のバージョン管理システムです。branch と worktree を `line` に統合する構想ですが、v0.1 は **単一 line（central）の最小核** に絞っています。
 
 ## 状態
 
-v0.1 scaffold のみ。まだ実装は入っていません。
+v0.1 は仕様再設計中。実装はまだ入っていません。
 
 - `metro/core`: ドメイン、ユースケース、ポート、インフラストラクチャの骨格
 - `metro/cli`: `metro` バイナリの骨格
 - `metro/addon`: v0.2 以降の拡張用（README のみ）
 - `metro/package`: v0.2 以降のパッケージ用（README のみ）
-- `docs/SPEC.md`: プロダクト仕様
-- `docs/TECH.md`: 技術仕様
+
+## ドキュメント
+
+v0.1 の規範:
+
+- `docs/FORMAT.md`: object / index / ref / config の wire format（唯一の正本）
+- `docs/STORAGE.md`: 永続化・原子性・single writer・データ安全
+- `docs/TRANSACTIONS.md`: commit point と障害時の扱い
+- `docs/RECOVERY.md`: 起動時復旧と fsck
+- `docs/COMMANDS.md`: v0.1 の CLI 契約
+
+構想・v0.2 以降:
+
+- `docs/SPEC.md`: プロダクト構想
+- `docs/TECH.md`: 技術構想
 - `docs/LINES.md`: branchline / sideline 設計（v0.2 / v0.3）
+
+矛盾する場合、v0.1 の format / storage / transaction / CLI は上記 5 文書を優先します。
+
+## v0.1 の範囲
+
+- `init` / `add` / `commit` / `status` / `log` / `diff` / `show` / `checkout`
+- `reset --soft` / `reset --mixed`
+- `fsck`
+- 単一 line（`central`）
+- single writer / multiple reader
+- `critical` durability
+- `index.next` による commit 後の index 追従
+
+v0.1 に含めない:
+
+- tag / line / change / end / close / branchline / sideline
+- merge / remote / clone / push / pull
+- chunking / packfile / gc / view / pinned
+- owners / policy / keys / signatures / hash-chain audit
+- `reset --hard`
+- addon / package
 
 ## ビルド
 
@@ -23,20 +57,20 @@ cargo test --workspace
 
 ## 設計の要点
 
-- `line` = 履歴 + checkout + index + policy
-- `central` はリポジトリルートを checkout とする例外
-- `checkouts` / `trash` は line ID ベース
-- index は `target_head` / `base_generation` / `index_generation` を持つ
-- 複数ファイル操作は `transactions/` でジャーナリングする
-- audit は `seq` / `id` / `prev` の hash chain
-- commit は owners / policy のスナップショットを参照する
+- object は immutable、content-addressed
+- ref 更新は単一ファイルの atomic replace。これが commit point
+- object を fsync してから ref を更新する
+- untracked file は暗黙に削除しない
+- index は再構築可能なキャッシュ
+- writer は repo-wide lock。reader は lock を取らない
+- 不明な format / version / kind は拒否する
 
 ## 実装順
 
-1. object storage
-2. line management
-3. index
-4. transaction / recovery
-5. status / diff / log
+1. `FORMAT.md` の test vector を固定
+2. object store / fsck
+3. ref / index / commit / index.next
+4. add / status / log / diff / show / checkout / reset
+5. crash / Windows / Linux / ARM64 検証
 
-remote、packfile、view、pinned、addon、package は v0.2 以降です。
+branchline / sideline / chunking / owners / policy / keys / merge / remote は v0.2 以降です。

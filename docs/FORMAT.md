@@ -1,0 +1,309 @@
+# metro v0.1 FORMAT
+
+- 版: 1.0-draft
+- 状態: **規範仕様（唯一の正本）**
+- 日付: 2026-11-02
+- 対象: v0.1 の object / index / ref / config の wire format
+
+> この文書と `SPEC.md` / `TECH.md` が矛盾する場合、v0.1 のデータ形式はこの文書を優先する。
+> `SPEC.md` / `TECH.md` はプロダクト構想と v0.2 以降の設計であり、wire format を再定義しない。
+
+---
+
+## 1. 表記
+
+- 整数は **little-endian**。
+- `u8` / `u16` / `u32` / `u64` は符号なし、`i32` / `i64` は符号付き。
+- `bytes` は長さ接頭辞なしの生バイト列。
+- `string` は `u32` バイト長 + UTF-8 バイト列。NUL を含まない。
+- `list<T>` は `u32` 件数 + `T` の繰り返し。
+- すべての長さ・件数はリトルエンディアン。
+- 予約領域はゼロで埋める。
+- 未知の `version` / `type` / `kind` は **エラー**。黙って読み飛ばさない。
+
+---
+
+## 2. ObjectId
+
+- 内部表現: **32 バイト**（BLAKE3-256 の生バイト）。
+- 文字列表現: `b3:<64 lowercase hex>`。
+- wire format では常に 32 バイト。`b3:` 接頭辞や hex 文字列を wire に埋めない。
+- 比較・ソートは生 32 バイトの辞書順。
+- ObjectId の hex は小文字に固定する。
+
+---
+
+## 3. Object
+
+### 3.1 Header
+
+```text
+magic:        "METROOBJ\0"  (9 bytes: 4D 45 54 52 4F 4F 42 4A 00)
+type:         u8
+version:      u8 (1)
+payload_len:  u32
+payload:      bytes
+```
+
+- `type`: 1=commit, 2=tree, 3=blob。4=tag、5=chunklist、6..255 は予約。
+- v0.1 は 1, 2, 3 のみ。4/5 は v0.2。未知 type は `UnsupportedObjectType`。
+- `payload_len` は **非圧縮** payload の長さ。
+- `payload_len` は `max_object_size` 以下でなければならない。
+
+### 3.2 Object ID
+
+```text
+ObjectId = BLAKE3-256(
+    magic || type || version || payload_len || payload
+)
+```
+
+- magic / type / version / payload_len もハッシュ対象に含める。
+- ID は非圧縮の header + payload から計算する。
+- 保存ファイルは header を非圧縮で先頭に置き、payload のみ zstd 圧縮する。
+
+```text
+stored object file:
+  magic || type || version || payload_len || zstd(payload)
+```
+
+- 読み込み時は header を読み、`payload_len` で展開上限を決めてから payload を展開する。
+- 展開後に ObjectId を再計算し、ファイル名と一致しなければ `CorruptObject`。
+- `payload_len` が `max_object_size` を超える場合は読まない。
+
+### 3.3 Identity
+
+```text
+name:          string
+email:         string
+timestamp_ns:  i64    # Unix epoch からのナノ秒
+tz_offset_min: i32    # +09:00 なら 540
+```
+
+- `timestamp_ns` は署名対象・commit 内容の一部。
+- 範囲: 1970-01-01 から 9999-12-31 相当。範囲外は `InvalidTimestamp`。
+
+### 3.4 Commit v1
+
+```text
+parent_count: u32
+parents:      [ObjectId; parent_count]
+tree:         ObjectId
+author:       Identity
+committer:    Identity
+message:      string
+line_id:      [u8; 16]
+```
+
+- v0.1 は `parent_count` 0 または 1。将来の merge 用に最大 16 まで読めるが、v0.1 は 2 以上を書かない。
+- `line_id` は 128-bit。v0.1 は `central` の 1 line のみ。
+- v1 に signature / owners / policy は **含めない**。v0.2 で commit v2 を定義する。
+- 未知の commit version は `UnsupportedCommitVersion`。
+- `message` は UTF-8。長さ上限は 1 MiB。
+
+### 3.5 Tree v1
+
+```text
+entry_count: u32
+entries:     [TreeEntry; entry_count]   # name の UTF-8 バイト列で昇順
+```
+
+`TreeEntry`:
+
+```text
+name: string
+mode: u32        # 100644 / 100755 / 120000
+kind: u8         # 1=blob, 2=tree, 3..15=予約, 16..255=予約
+id:   ObjectId
+```
+
+- `name` は 1 つの path component。`/`、`\`、NUL、`.`、`..`、空文字を含まない。
+- `.metro` で始まる名前は拒否する。
+- `entry_count` は最大 1,000,000。
+- 重複 name は拒否する。
+- `kind=3..15` は予約。v0.1 の reader は未知 kind を `UnsupportedTreeEntryKind` として拒否する。
+- `mode` は 100644 / 100755 / 120000 のみ。それ以外は `InvalidFileMode`。
+- tree の深さは最大 1024。
+- tree の総 path 長は `max_path_bytes`（既定 32,767）以下。
+
+### 3.6 Blob
+
+- `type=3` の payload は生バイト列。
+- v0.1 は chunking を行わない。
+- `payload_len` は `max_object_size` 以下。
+- 大きいファイルは v0.2 の chunklist（type=5）で扱う。
+
+---
+
+## 4. Index v1
+
+```text
+magic:              "METROIDX" (8 bytes)
+version:            u32 (1)
+line_id:            [u8; 16]
+head:               [u8; 32]        # index を書いた時点の ref head。unborn はゼロ
+index_generation:   u64
+index_written_at_ns:i64
+entry_count:        u32
+entries:            [IndexEntry; entry_count]  # path の UTF-8 バイト列で昇順
+checksum:           [u8; 32]        # 直前までの BLAKE3
+```
+
+`IndexEntry`:
+
+```text
+path:       string
+mode:       u32
+blob_id:    ObjectId
+size:       u64
+mtime_ns:   i64
+ctime_ns:   i64      # Unix: ctime。Windows: creation time（無ければ 0）
+file_id:    [u8; 24] # platform-specific file identity
+flags:      u32      # v0.1 は 0
+```
+
+`file_id` のエンコード:
+
+- Unix: `dev: u64` + `ino: u64` + 8 バイトゼロ
+- Windows: `volume_serial: u64` + `file_id: u128`（16 バイト）
+- `file_id` は stat cache のヒント。正しさの根拠にしない。
+
+- `head` / `index_generation` は **診断用のヒント**。単一 writer の v0.1 では、これらを理由に add/commit を拒否しない。
+- `checksum` が不一致なら `CorruptIndex`。
+- `entry_count` は最大 1,000,000。
+- path は repo root 相対、`/` 区切り、UTF-8。
+- `.metro` で始まる path は含めない。
+
+---
+
+## 5. Ref v1
+
+```text
+magic:      "METROREF" (8 bytes)
+version:    u32 (1)
+head:       [u8; 32]   # unborn はゼロ
+generation: u64        # ref 更新ごとに +1
+checksum:   [u8; 32]   # 直前までの BLAKE3
+```
+
+- `refs/lines/<line-id>` に保存する。
+- v0.1 は `central` の 1 ref のみ。
+- `head` がゼロなら unborn。
+- ref 更新は temp → fsync → atomic replace → directory fsync。
+- `generation` は ref 更新のたびに単調増加。桁あふれは `RefGenerationOverflow`。
+- HEAD ファイルは置かない。ref が唯一の head。
+
+---
+
+## 6. Config v1
+
+`.metro/config.toml`:
+
+```toml
+format_version = 1
+line_id = "00112233445566778899aabbccddeeff"
+max_object_size = 1073741824
+max_path_bytes = 32767
+
+[durability]
+mode = "critical"       # v0.1 は critical のみ
+
+[user]
+name = "..."
+email = "..."
+```
+
+- `format_version` が未知なら `UnsupportedRepositoryFormat` で拒否する。
+- `line_id` は 32 hex。v0.1 は 1 line。
+- `durability.mode` は v0.1 では `critical` のみ。`none` / `all` は v0.2。
+- `max_object_size` の上限は 4 GiB - 1。既定 1 GiB。
+- `max_path_bytes` の上限は 32,767。
+
+---
+
+## 7. 制限
+
+| 項目 | v0.1 |
+|---|---|
+| object type | commit / tree / blob のみ |
+| chunking | なし |
+| tag | なし（type 4 は予約） |
+| signature | なし（commit v1 に含めない） |
+| owners / policy | なし |
+| line | 1 つ（central）のみ |
+| merge | なし（parent_count 0/1） |
+| tree kind | 1/2 のみ。3..15 は予約 |
+| max object | 1 GiB 既定 |
+| max path | 32,767 bytes |
+| max tree depth | 1024 |
+| max entries | 1,000,000 |
+
+---
+
+## 8. Test vectors
+
+すべて BLAKE3-256。`ObjectId` は hex 表示。
+
+### 8.1 Empty blob
+
+```text
+type = 3, version = 1, payload = "" (0 bytes)
+header = 4d4554524f4f424a00 03 01 00000000
+ObjectId = f468ac73e3dcf41feaf7ee1a0e1836f91acf0178cbed88830997a46b86966646
+stored header bytes = 4d4554524f4f424a00030100000000
+```
+
+### 8.2 Blob "hello\n"
+
+```text
+type = 3, version = 1, payload = 68 65 6c 6c 6f 0a
+header = 4d4554524f4f424a00 03 01 06000000
+ObjectId = 5ae6d1eaee2a8bd0355e74dcf46cedf08f4d0cb12f1e034f1b77bf35931f4bdc
+raw = 4d4554524f4f424a0003010600000068656c6c6f0a
+```
+
+### 8.3 Tree with one entry
+
+```text
+entry_count = 1
+entry:
+  name = "hello.txt"
+  mode = 0o100644 = 0x000081a4  (LE: a4 81 00 00)
+  kind = 1
+  id = 5ae6d1eaee2a8bd0355e74dcf46cedf08f4d0cb12f1e034f1b77bf35931f4bdc
+
+payload:
+  01000000
+  09000000 68656c6c6f2e747874
+  a4810000
+  01
+  5ae6d1eaee2a8bd0355e74dcf46cedf08f4d0cb12f1e034f1b77bf35931f4bdc
+
+ObjectId = e3559d2789346e3fd0809d4c747c331d40139d6b2d9b11edaa0178e1127a7bb2
+raw = 4d4554524f4f424a00020136000000010000000900000068656c6c6f2e747874a4810000015ae6d1eaee2a8bd0355e74dcf46cedf08f4d0cb12f1e034f1b77bf35931f4bdc
+
+### 8.4 Commit with one parent = none
+
+```text
+parent_count = 0
+tree = e3559d2789346e3fd0809d4c747c331d40139d6b2d9b11edaa0178e1127a7bb2
+author = name "Test", email "test@example.com", timestamp_ns 0, tz 0
+committer = 同上
+message = "test\n"
+line_id = 00000000000000000000000000000000
+
+ObjectId = 17b3ecc52d6e4dd2aebe1c63277a96fd634fbdcf6d11ae63008abfaa73f4c0d6
+raw = 4d4554524f4f424a0001018d00000000000000e3559d2789346e3fd0809d4c747c331d40139d6b2d9b11edaa0178e1127a7bb204000000546573741000000074657374406578616d706c652e636f6d00000000000000000000000004000000546573741000000074657374406578616d706c652e636f6d00000000000000000000000005000000746573740a00000000000000000000000000000000
+```
+
+---
+
+## 9. 実装上の必須チェック
+
+- 読み込み時に magic / type / version / payload_len / payload_len 上限 / ハッシュを検証する。
+- tree の name / mode / kind / 重複 / 深さ / path 長を検証する。
+- commit の parent_count / tree / identity / message / line_id を検証する。
+- index の checksum / entry_count / path / mode / blob_id を検証する。
+- ref の magic / version / checksum / generation を検証する。
+- 未知の type / version / kind は拒否する。
+- すべての読み込みで展開サイズ上限を適用する。
