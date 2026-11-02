@@ -52,7 +52,7 @@ metro-format ─────────┘
 ## 4. 実装順
 
 1. `metro-format` の object encode/decode と test vector（完了）
-2. `metro-storage` の object write/read/fsync/fsck
+2. `metro-storage` の object write/read/fsync/writer lock（完了）
 3. `metro-core` の ref / index / init / commit pipeline
 4. `metro-cli` の最小コマンド
 5. crash / Windows / Linux / ARM64 検証

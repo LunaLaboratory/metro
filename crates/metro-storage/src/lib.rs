@@ -1,8 +1,416 @@
 #![forbid(unsafe_code)]
 
-//! Object storage for metro.
+//! Loose object storage for metro.
 //!
-//! v0.1 implementation is the next step after `metro-format`. It will own
-//! compression, atomic writes, fsync, and the single-writer repository lock.
+//! Stored object layout (see `docs/FORMAT.md` §3):
+//!
+//! ```text
+//! magic || type || version || payload_len || zstd(payload)
+//! ```
+//!
+//! The header is kept uncompressed so `payload_len` can be checked before
+//! decompression. Object IDs are computed over the uncompressed header+payload.
 
-pub const STORAGE_LAYOUT_VERSION: u32 = 1;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fs4::fs_std::FileExt;
+use metro_domain::{Object, ObjectId};
+use metro_format::{
+    decode_header, decode_object, encode_object, object_id, verify_object_id, FormatError,
+    HEADER_LEN,
+};
+
+const COMPRESSION_LEVEL: i32 = 3;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub enum StorageError {
+    Io(io::Error),
+    Format(FormatError),
+    ObjectNotFound(ObjectId),
+    PayloadTooLarge { len: usize, max: usize },
+    CorruptObject(ObjectId),
+    LockBusy,
+}
+
+impl From<io::Error> for StorageError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<FormatError> for StorageError {
+    fn from(value: FormatError) -> Self {
+        Self::Format(value)
+    }
+}
+
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "i/o error: {error}"),
+            Self::Format(error) => write!(f, "format error: {error}"),
+            Self::ObjectNotFound(id) => write!(f, "object not found: {id}"),
+            Self::PayloadTooLarge { len, max } => {
+                write!(f, "payload too large: {len} > {max}")
+            }
+            Self::CorruptObject(id) => write!(f, "corrupt object: {id}"),
+            Self::LockBusy => f.write_str("repository is busy (writer lock held)"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Format(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectStore {
+    metro_dir: PathBuf,
+    max_object_size: u32,
+}
+
+impl ObjectStore {
+    pub fn new(metro_dir: impl Into<PathBuf>, max_object_size: u32) -> Self {
+        Self {
+            metro_dir: metro_dir.into(),
+            max_object_size,
+        }
+    }
+
+    pub fn metro_dir(&self) -> &Path {
+        &self.metro_dir
+    }
+
+    pub fn max_object_size(&self) -> u32 {
+        self.max_object_size
+    }
+
+    pub fn init_layout(&self) -> Result<(), StorageError> {
+        fs::create_dir_all(self.metro_dir.join("objects").join("tmp"))?;
+        fs::create_dir_all(self.metro_dir.join("locks"))?;
+        Ok(())
+    }
+
+    pub fn object_path(&self, id: ObjectId) -> PathBuf {
+        let hex = id.to_hex();
+        self.metro_dir
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..])
+    }
+
+    pub fn exists(&self, id: ObjectId) -> bool {
+        self.object_path(id).is_file()
+    }
+
+    pub fn write(&self, object: &Object) -> Result<ObjectId, StorageError> {
+        let raw = encode_object(object)?;
+        let id = object_id(&raw);
+        let payload = &raw[HEADER_LEN..];
+        if payload.len() > self.max_object_size as usize {
+            return Err(StorageError::PayloadTooLarge {
+                len: payload.len(),
+                max: self.max_object_size as usize,
+            });
+        }
+
+        let final_path = self.object_path(id);
+        if final_path.is_file() {
+            self.verify(id)?;
+            return Ok(id);
+        }
+
+        self.init_layout()?;
+        let parent = final_path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "object path has no parent")
+        })?;
+        fs::create_dir_all(parent)?;
+
+        let compressed = zstd::bulk::compress(payload, COMPRESSION_LEVEL)?;
+        let temp = self.write_temp(&raw[..HEADER_LEN], &compressed)?;
+
+        match fs::rename(&temp, &final_path) {
+            Ok(()) => {}
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                if final_path.is_file() {
+                    self.verify(id)?;
+                    return Ok(id);
+                }
+                return Err(error.into());
+            }
+        }
+        fsync_dir(parent)?;
+        Ok(id)
+    }
+
+    pub fn read(&self, id: ObjectId) -> Result<Object, StorageError> {
+        let path = self.object_path(id);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StorageError::ObjectNotFound(id))
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        let header = decode_header(&bytes, self.max_object_size)?;
+        if bytes.len() < HEADER_LEN {
+            return Err(StorageError::CorruptObject(id));
+        }
+        let compressed = &bytes[HEADER_LEN..];
+        let payload = if header.payload_len == 0 {
+            Vec::new()
+        } else {
+            zstd::bulk::decompress(compressed, header.payload_len as usize)
+                .map_err(|_| StorageError::CorruptObject(id))?
+        };
+        if payload.len() != header.payload_len as usize {
+            return Err(StorageError::CorruptObject(id));
+        }
+
+        let mut raw = Vec::with_capacity(HEADER_LEN + payload.len());
+        raw.extend_from_slice(&bytes[..HEADER_LEN]);
+        raw.extend_from_slice(&payload);
+        verify_object_id(id, &raw)?;
+        decode_object(&raw, self.max_object_size).map_err(Into::into)
+    }
+
+    pub fn verify(&self, id: ObjectId) -> Result<(), StorageError> {
+        self.read(id).map(|_| ())
+    }
+
+    fn write_temp(&self, header: &[u8], compressed: &[u8]) -> Result<PathBuf, StorageError> {
+        let dir = self.metro_dir.join("objects").join("tmp");
+        fs::create_dir_all(&dir)?;
+        for _ in 0..100 {
+            let path = dir.join(format!(
+                "{}-{}.tmp",
+                std::process::id(),
+                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            };
+            file.write_all(header)?;
+            file.write_all(compressed)?;
+            file.sync_all()?;
+            return Ok(path);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique temp file",
+        )
+        .into())
+    }
+}
+
+/// Persistent, repo-wide writer lock.
+///
+/// The lock file is never unlinked. The OS releases the lock when the process
+/// exits, so there is no stale-lock timeout and no `unlock` command.
+pub struct WriterLock {
+    file: File,
+}
+
+impl WriterLock {
+    pub fn acquire(metro_dir: &Path) -> Result<Self, StorageError> {
+        let locks = metro_dir.join("locks");
+        fs::create_dir_all(&locks)?;
+        let path = locks.join("write.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Self { file }),
+            Err(error) if is_lock_busy(&error) => Err(StorageError::LockBusy),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn is_lock_busy(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
+}
+
+#[cfg(unix)]
+fn fsync_dir(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn fsync_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metro_domain::{
+        Blob, Commit, FileMode, Identity, LineId, Object, Tree, TreeEntry, TreeEntryKind,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "metro-storage-test-{}-{}",
+                std::process::id(),
+                TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(dir: &TestDir, max: u32) -> ObjectStore {
+        ObjectStore::new(dir.path().join(".metro"), max)
+    }
+
+    fn empty_blob() -> Object {
+        Object::Blob(Blob::new(Vec::new()))
+    }
+
+    fn hello_blob() -> Object {
+        Object::Blob(Blob::new(b"hello\n".to_vec()))
+    }
+
+    fn hello_tree() -> Object {
+        let hello = ObjectId::from_hex(
+            "b3:5ae6d1eaee2a8bd0355e74dcf46cedf08f4d0cb12f1e034f1b77bf35931f4bdc",
+        )
+        .unwrap();
+        let entry =
+            TreeEntry::new("hello.txt", FileMode::Regular, TreeEntryKind::Blob, hello).unwrap();
+        Object::Tree(Tree::new(vec![entry]).unwrap())
+    }
+
+    fn test_commit() -> Object {
+        let tree = ObjectId::from_hex(
+            "b3:e3559d2789346e3fd0809d4c747c331d40139d6b2d9b11edaa0178e1127a7bb2",
+        )
+        .unwrap();
+        let identity = Identity::new("Test", "test@example.com", 0, 0);
+        Object::Commit(
+            Commit::new(
+                Vec::new(),
+                tree,
+                identity.clone(),
+                identity,
+                "test\n",
+                LineId::ZERO,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn writes_and_reads_all_object_types() {
+        let dir = TestDir::new();
+        let store = store(&dir, 1 << 20);
+        for object in [empty_blob(), hello_blob(), hello_tree(), test_commit()] {
+            let id = store.write(&object).unwrap();
+            assert!(store.exists(id));
+            assert_eq!(store.read(id).unwrap(), object);
+            store.verify(id).unwrap();
+        }
+        let temp_entries = fs::read_dir(dir.path().join(".metro/objects/tmp"))
+            .unwrap()
+            .count();
+        assert_eq!(temp_entries, 0);
+    }
+
+    #[test]
+    fn idempotent_write() {
+        let dir = TestDir::new();
+        let store = store(&dir, 1 << 20);
+        let first = store.write(&hello_blob()).unwrap();
+        let second = store.write(&hello_blob()).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn detects_corruption() {
+        let dir = TestDir::new();
+        let store = store(&dir, 1 << 20);
+        let id = store.write(&hello_blob()).unwrap();
+        let path = store.object_path(id);
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            store.read(id),
+            Err(StorageError::CorruptObject(_)) | Err(StorageError::Format(_))
+        ));
+    }
+
+    #[test]
+    fn missing_object_is_reported() {
+        let dir = TestDir::new();
+        let store = store(&dir, 1 << 20);
+        assert!(matches!(
+            store.read(ObjectId::ZERO),
+            Err(StorageError::ObjectNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_payload_over_limit() {
+        let dir = TestDir::new();
+        let store = store(&dir, 1);
+        assert!(matches!(
+            store.write(&hello_blob()),
+            Err(StorageError::PayloadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn writer_lock_is_exclusive_and_persistent() {
+        let dir = TestDir::new();
+        let metro = dir.path().join(".metro");
+        let first = WriterLock::acquire(&metro).unwrap();
+        assert!(matches!(
+            WriterLock::acquire(&metro),
+            Err(StorageError::LockBusy)
+        ));
+        drop(first);
+        assert!(metro.join("locks/write.lock").is_file());
+        let _second = WriterLock::acquire(&metro).unwrap();
+    }
+}

@@ -9,24 +9,23 @@
 | crate | 版 | 用途 | ライセンス | 備考 |
 |---|---|---|---|---|
 | `blake3` | `=1.5.5` | ObjectId の BLAKE3-256 | Apache-2.0 OR CC0-1.0 OR Apache-2.0 WITH LLVM-exception | 1.8.7 は `cpufeatures 0.3.1`（edition2024）を引き、Cargo 1.80 で読めないため固定 |
+| `zstd` | `0.13.4` | object payload の圧縮 | MIT OR BSD-3-Clause OR GPL-2.0 | `zstd-sys` の C ビルド。C コンパイラ必須 |
+| `fs4` | `0.12.0` | `write.lock` の OS ファイルロック | MIT OR Apache-2.0 | persistent lock file。`fs2` は保守停滞のため不採用 |
 
-`blake3` のビルドには `cc` / `shlex` / `find-msvc-tools` が入り、C コンパイラを必要とする。Windows では MSVC、Linux では gcc/clang が必要。**「追加のシステム依存なし」は v0.1 では成立しない**ため、CI と README に明記する。
+推移的依存の注意:
 
-## v0.1 storage で追加予定
+- `cc` の build dependency である `jobserver` は `Cargo.lock` で `0.1.32` に固定している。`jobserver 0.1.35` は `getrandom 0.4.3`（edition2024）を引き、Cargo 1.80 で読めない。
+- `cargo update` の後は `Cargo.lock` を確認し、1.80 で `cargo test --workspace --locked` を再実行する。
+- `blake3` / `zstd` / `cc` は C コンパイラを必要とする。**「追加のシステム依存なし」は v0.1 では成立しない**ため、CI と README に明記する。
+
+## v0.2 以降で追加予定
 
 | crate | 用途 | ライセンス | 備考 |
 |---|---|---|---|
-| `zstd` | payload の圧縮 | MIT OR BSD-3-Clause OR GPL-2.0 | `zstd-sys` の C ビルド。C コンパイラ必須 |
-| `fs4` | `write.lock` の OS ファイルロック | MIT OR Apache-2.0 | persistent lock file。`fs2` は保守停滞のため不採用 |
-| `tempfile` | temp file と atomic replace の補助 | MIT OR Apache-2.0 | Windows の replace は別途ラップする |
-
-## dev 依存（予定）
-
-| crate | 用途 |
-|---|---|
-| `proptest` | encode/decode の性質テスト |
-| `assert_cmd` | CLI の golden test |
-| `predicates` | CLI 出力の検査 |
+| `tempfile` | ref / index の atomic replace 補助 | MIT OR Apache-2.0 | v0.1 storage は自前 temp + rename で実装 |
+| `proptest` | encode/decode の性質テスト | MIT OR Apache-2.0 | dev |
+| `assert_cmd` | CLI の golden test | MIT OR Apache-2.0 | dev |
+| `predicates` | CLI 出力の検査 | MIT OR Apache-2.0 | dev |
 
 ## MSRV
 
