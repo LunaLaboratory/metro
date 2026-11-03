@@ -201,12 +201,13 @@ metro checkout <rev>
 
 - 単一 line の working tree と index を `<rev>` の tree に更新する。
 - ref は変更しない（detached 状態は作らない）。
-- `status` は index と HEAD の差を staged として表示する。
+- staged 変更（index と HEAD の差）がある場合は `StagedChanges` で拒否する（2026-11-04 決定 D3）。`reset --mixed HEAD` で解消してから再実行する。
 - 更新対象の tracked file が working tree で変更されている場合は `DirtyWorktree` で拒否する。
 - untracked file は削除しない。
 - 削除してよいのは、更新前の index に tracked として存在し、更新後の tree に存在しない path だけ。
 - 未追跡の同名 file がある場合は `UntrackedConflict` で拒否する。
 - `--force` / `--hard` は v0.1 では提供しない。
+  - 注意: staged 拒否により、古い rev へ checkout した後に HEAD へ戻すには `--force` 相当が必要。v0.1 では手動復旧のみ（`DECISIONS.md` D3a で前倒しを審議中）。
 
 ### 5.9 reset
 

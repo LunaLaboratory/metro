@@ -308,7 +308,7 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 
 ### 10.4 レビュー後の検証
 
-- `cargo test --workspace --locked`: 103 tests
-- `cargo test -p metro-core --features fault --locked`: 65 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
+- `cargo test --workspace --locked`: 105 tests
+- `cargo test -p metro-core --features fault --locked`: 67 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
 - `cargo clippy --workspace --all-targets -- -D warnings`: OK
 - 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、JSON 出力。

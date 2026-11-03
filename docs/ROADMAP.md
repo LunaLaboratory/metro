@@ -43,7 +43,7 @@
 | R5 | `--all-features` で fault hook が production に入る（M13） | 中 |
 | R6 | `max_path_bytes` が config 値でなく 32,767 固定（M7） | 中 |
 | R7 | format の厳密性（timestamp 範囲、NUL、未ソート index、flags） | 中 |
-| R8 | staged 変更がある checkout の扱いが暗黙（M4） | 高（仕様判断） |
+| R8 | staged 変更がある checkout は拒否（D3 で決定済み） | 完了 |
 | R9 | 性能: status は全ファイルをハッシュ、commit は新 tree を全読み | 中 |
 | R10 | merge / branch は未実装 | v0.2 |
 
@@ -62,7 +62,7 @@
 | Linux CI | WSL2 Ubuntu x86_64（ext4）で init→commit→checkout→fsck が通る。`/mnt/*` は対象外 |
 | R4 args_os | 非 UTF-8 argv で panic せず `UnsupportedPathEncoding` |
 | R5 feature 分離 | release バイナリに fault symbol がないことを CI で検査 |
-| R8 checkout 方針 | staged 変更を「拒否」するか「stash 相当」にするか決定し、仕様と実装を一致 |
+| R8 checkout 方針 | staged 変更は `StagedChanges` で拒否（決定済み・実装済み）。`--force` は v0.2 |
 | R9 性能 | 10k files で status < 1 s、commit < 1 s。stat cache か差分検証を導入 |
 | R10 fuzz | 1M 回の object/index/ref decode で panic / OOM なし |
 | 外部再レビュー | Blocker 0、High 0 または受容記録 |

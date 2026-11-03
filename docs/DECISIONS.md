@@ -21,51 +21,47 @@
 
 ---
 
-## 2. 決議待ち（v0.1.x まで）
+## 2. v0.1.x の決議（D1–D4 決定済み、D5–D6 待ち）
 
-### D1. 電源断試験の合格条件
+> 2026-11-04: D1–D4 は推奨案で確定した。以下は決定の記録。D5–D6 は引き続き決議待ち。
+
+### D1. 電源断試験の合格条件（決定済み）
 
 - 選択肢:
   - (a) VM で 50 サイクル、`fsck` 0 errors、ref→missing object 0、orphan object は許容
   - (b) VM で 100 サイクル、さらに audit 欠落も許容
   - (c) 境界ごとに 10 サイクル（add / object rename / index.next / ref replace / index apply）
-- 推奨: **(c) + 全体 50 サイクル**。境界を網羅しつつ時間を抑える。
-- 合格条件:
-  - `fsck` 0 errors
-  - ref が指す object の欠落 0
-  - worktree のうち commit 済みでない新規ファイルの消失 0
-  - orphan object / 不完全 audit は許容（warning）
-- 決議が必要な理由: 「電源断で何を保証するか」を曖昧にすると、試験が通っても意味がない。
+- **決定（2026-11-04）**: 境界ごと 10 サイクル + 全体 50 サイクル。`fsck` 0 errors、ref→missing object 0、新規 untracked の消失 0。orphan object / 不完全 audit は許容（warning）。
+- 決議が必要だった理由: 「電源断で何を保証するか」を曖昧にすると、試験が通っても意味がない。
 
-### D2. WSL のサポート範囲
+### D2. WSL のサポート範囲（決定済み）
 
+- **決定（2026-11-04）**: WSL2 + ext4 のみサポート。`/mnt/*` と WSL1 は非サポート。
+- repo root が `/mnt/*` の場合、`metro init` は **警告のみ**（拒否しない）。
+- 理由: `/mnt/*` は 9p で rename / fsync の保証が弱い。
+
+### D3. staged 変更がある checkout の扱い（決定済み）
+
+- **決定（2026-11-04）**: staged 変更（index と HEAD の差）があれば `StagedChanges` で拒否する。
+- 回避策: `metro reset --mixed HEAD` で index を HEAD に戻してから checkout する。
+- `--force` は v0.2。
+- 実装: `Repository::checkout_entries` で mutation 前に検査。テスト追加済み。
+
+### D3a. `checkout --force` を v0.1.x に前倒しするか（新規・決議待ち）
+
+- 背景: D3 で staged 変更を拒否すると、古い rev へ checkout した後に HEAD へ戻る手段がなくなる（`reset --mixed` 後も worktree が古いまま）。
 - 選択肢:
-  - (a) WSL2 + ext4 のみサポート。`/mnt/*` と WSL1 は非サポート
-  - (b) WSL2 の `/mnt/*` も best-effort
-  - (c) ネイティブ Linux も best-effort
-- 推奨: **(a)**。`/mnt/*` は 9p で rename / fsync の保証が弱い。
-- 追加決定: repo root が `/mnt/*` の場合、`init` で警告するか拒否するか。
-  - 推奨: **警告のみ**（既存の OneDrive と同じ扱い）。
+  - (a) `checkout --force` を v0.1.x に追加。staged / dirty を明示的に上書きするが、untracked は削除しない
+  - (b) v0.2 まで待ち、v0.1 では手動復旧のみ
+- 推奨: **(a)**。明示フラグ付きなら安全性を保てる。
 
-### D3. staged 変更がある checkout の扱い
+### D4. 性能目標（決定済み）
 
-- 現状: index を target に置き換える（staged 変更は失われる）。
-- 選択肢:
-  - (a) staged 変更があれば `StagedChanges` で拒否
-  - (b) 自動 stash（v0.1 では stash 機能がないため、退避ファイルを作る）
-  - (c) 現状維持（置き換え）
-- 推奨: **(a) 拒否**。`--force` は v0.2。理由: 暗黙の作業損失を避ける。
-- 影響: `COMMANDS.md` の checkout 記述を変更。テスト追加。
-
-### D4. 性能目標
-
-- 現状: 3,184 files で status 299 ms / fsck 423 ms（Windows NTFS）。
-- 選択肢:
-  - (a) 10k files: status <1 s、commit <1 s を **必須**。100k は stretch
-  - (b) 100k files: status <200 ms、commit <500 ms を必須
-  - (c) 性能はゲートしない（機能優先）
-- 推奨: **(a)**。v0.1.x は 10k を必須、100k は v0.2.3 の stretch。
+- **決定（2026-11-04）**:
+  - 10k files: status < 1 s、commit < 1 s を **必須**
+  - 100k files: status < 200 ms、commit < 500 ms は v0.2.3 の **stretch**
 - 測定環境: Windows 11 NTFS と WSL2 Ubuntu ext4 の両方。
+- 現状: 3,184 files で status 299 ms / fsck 423 ms（Windows NTFS）。
 
 ### D5. fault feature の隔離
 
@@ -142,7 +138,7 @@
 
 | 期限 | 決議 |
 |---|---|
-| v0.1.x 着手前 | D1, D2, D3, D4 |
+| v0.1.x 着手前 | D1, D2, D3, D4（**2026-11-04 決定済み**） |
 | v0.1.x 完了前 | D5, D6 |
 | v0.2 設計前 | D7, D8, D9, D10 |
 | v0.3 設計前 | D11, D12 |
@@ -152,3 +148,4 @@
 ## 6. 変更履歴
 
 - 2026-11-04: 初版。A1–A7（VM のみ / ARM64 対象外 / WSL のみ）と D1–D12 を整理。
+- 2026-11-04: D1–D4 を推奨案で決定。D3（staged checkout 拒否）と D2（`/mnt/*` 警告）を実装。

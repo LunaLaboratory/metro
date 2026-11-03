@@ -33,6 +33,7 @@ pub enum CoreError {
     UnsupportedPathEncoding(String),
     DiffTooLarge(String),
     DirtyWorktree(String),
+    StagedChanges,
     UntrackedConflict(String),
     SymlinkUnsupported(String),
     EmptyCommitMessage,
@@ -100,6 +101,9 @@ impl std::fmt::Display for CoreError {
             Self::DiffTooLarge(value) => write!(f, "diff is too large: {value}"),
             Self::DirtyWorktree(path) => {
                 write!(f, "local changes would be overwritten: {path}")
+            }
+            Self::StagedChanges => {
+                f.write_str("staged changes exist; commit or reset before checkout")
             }
             Self::UntrackedConflict(path) => {
                 write!(f, "untracked file is in the way: {path}")

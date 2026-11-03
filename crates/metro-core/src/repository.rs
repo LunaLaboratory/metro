@@ -729,6 +729,25 @@ impl Repository {
             }
         }
 
+        // Refuse to discard staged work. The index must match HEAD; after a
+        // previous checkout the user can `reset --mixed HEAD` to clear it.
+        let head_entries = self.tree_entries_at(ref_state.head)?;
+        let head_map: BTreeMap<&str, &IndexEntry> = head_entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
+        let staged = index.entries().len() != head_entries.len()
+            || index
+                .entries()
+                .iter()
+                .any(|entry| match head_map.get(entry.path.as_str()) {
+                    Some(head) => head.blob_id != entry.blob_id || head.mode != entry.mode,
+                    None => true,
+                });
+        if staged {
+            return Err(CoreError::StagedChanges);
+        }
+
         // ----------------------------------------------------------- mutation
         for entry in index.entries() {
             if target_map.contains_key(entry.path.as_str()) {
@@ -1176,7 +1195,29 @@ mod tests {
     }
 
     #[test]
-    fn checkout_handles_file_directory_transitions() {
+    fn checkout_handles_directory_to_file_transition() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "node/x", "inside\n");
+        let first = commit_files(&repo, "directory");
+
+        fs::remove_file(dir.0.join("node/x")).unwrap();
+        fs::remove_dir(dir.0.join("node")).unwrap();
+        write(&dir, "node", "file\n");
+        repo.add_all_tracked().unwrap();
+        repo.add_paths(&["node".to_owned()]).unwrap();
+        repo.commit("file").unwrap();
+
+        repo.checkout(&first.to_hex()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.0.join("node/x")).unwrap(),
+            "inside\n"
+        );
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn checkout_handles_file_to_directory_transition() {
         let dir = TestDir::new();
         let repo = init(&dir);
         write(&dir, "node", "file\n");
@@ -1188,13 +1229,10 @@ mod tests {
         repo.add_paths(&["node".to_owned()]).unwrap();
         let second = repo.commit("directory").unwrap();
 
+        // HEAD is the directory; check out the older file revision.
         repo.checkout(&first.to_hex()).unwrap();
         assert_eq!(fs::read_to_string(dir.0.join("node")).unwrap(), "file\n");
-        repo.checkout(&second.to_hex()).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.0.join("node/x")).unwrap(),
-            "inside\n"
-        );
+        assert_eq!(repo.head().unwrap(), second);
         assert!(repo.fsck().unwrap().ok());
     }
 
@@ -1472,6 +1510,22 @@ mod tests {
             repo.checkout(&first.to_hex()),
             Err(CoreError::DirtyWorktree(_))
         ));
+    }
+
+    #[test]
+    fn checkout_refuses_to_discard_staged_changes() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        write(&dir, "a.txt", "staged\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+
+        assert!(matches!(
+            repo.checkout("HEAD"),
+            Err(CoreError::StagedChanges)
+        ));
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "staged\n");
     }
 
     #[test]

@@ -319,6 +319,7 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("{name}@localhost"));
     warn_if_onedrive(&target);
+    warn_if_mnt_path(&target);
     Repository::init(&target, name, email)?;
     if global.json {
         println!(
@@ -349,6 +350,13 @@ fn warn_if_onedrive(target: &Path) {
     let onedrive = PathBuf::from(onedrive).to_string_lossy().to_lowercase();
     if root.starts_with(&onedrive) {
         eprintln!("warning: repositories under OneDrive are not supported in v0.1");
+    }
+}
+
+fn warn_if_mnt_path(target: &Path) {
+    let text = target.to_string_lossy();
+    if text.starts_with("/mnt/") {
+        eprintln!("warning: /mnt/* in WSL uses 9p; use a repository under the ext4 filesystem");
     }
 }
 
