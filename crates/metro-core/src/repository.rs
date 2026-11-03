@@ -220,6 +220,17 @@ impl Repository {
         self.recover_locked()
     }
 
+    pub fn fsck(&self) -> Result<crate::fsck::FsckReport, CoreError> {
+        crate::fsck::run(
+            &self.store,
+            &self.refs,
+            &self.metro_dir,
+            &self.index_path(),
+            &self.index_next_path(),
+            self.line_id,
+        )
+    }
+
     fn recover_locked(&self) -> Result<(), CoreError> {
         let ref_state = self.ref_state()?;
         let index = if self.index_path().is_file() {
@@ -467,5 +478,27 @@ mod tests {
         let index = repo.read_index().unwrap();
         assert_eq!(index.index_generation, ref_state.generation + 1);
         assert!(!repo.index_next_path().exists());
+    }
+
+    #[test]
+    fn discards_index_next_when_ref_not_updated() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        fs::write(dir.0.join("hello.txt"), b"hello\n").unwrap();
+        repo.stage_file("hello.txt").unwrap();
+        repo.commit("first").unwrap();
+
+        let ref_state = repo.ref_state().unwrap();
+        let mut index = repo.read_index().unwrap();
+        index.index_generation = ref_state.generation + 1;
+        index.written_at_ns = now_ns();
+        index.write(&repo.index_next_path()).unwrap();
+
+        repo.recover().unwrap();
+        assert!(!repo.index_next_path().exists());
+        assert_eq!(
+            repo.read_index().unwrap().index_generation,
+            ref_state.generation
+        );
     }
 }

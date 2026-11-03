@@ -113,6 +113,57 @@ impl ObjectStore {
         self.object_path(id).is_file()
     }
 
+    /// List all object IDs with valid `objects/<2 hex>/<62 hex>` names.
+    pub fn list_object_ids(&self) -> Result<Vec<ObjectId>, StorageError> {
+        let objects = self.metro_dir.join("objects");
+        if !objects.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&objects)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let directory = entry.file_name().to_string_lossy().into_owned();
+            if directory.len() != 2 || !is_hex(&directory) {
+                continue;
+            }
+            for file in fs::read_dir(entry.path())? {
+                let file = file?;
+                if !file.file_type()?.is_file() {
+                    continue;
+                }
+                let rest = file.file_name().to_string_lossy().into_owned();
+                if rest.len() != 62 || !is_hex(&rest) {
+                    continue;
+                }
+                if let Ok(id) = ObjectId::from_hex(&format!("{directory}{rest}")) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// List leftover temp files under `objects/tmp`.
+    pub fn list_temp_files(&self) -> Result<Vec<PathBuf>, StorageError> {
+        let directory = self.metro_dir.join("objects").join("tmp");
+        if !directory.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut files = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
     pub fn write(&self, object: &Object) -> Result<ObjectId, StorageError> {
         let raw = encode_object(object)?;
         let id = object_id(&raw);
@@ -304,6 +355,10 @@ fn is_lock_busy(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
 }
 
+fn is_hex(value: &str) -> bool {
+    value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[cfg(unix)]
 fn fsync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
@@ -448,6 +503,24 @@ mod tests {
             store.write(&hello_blob()),
             Err(StorageError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn lists_objects_and_temp_files() {
+        let dir = TestDir::new();
+        let store = store(&dir, 1 << 20);
+        let hello = store.write(&hello_blob()).unwrap();
+        let empty = store.write(&empty_blob()).unwrap();
+        let mut ids = store.list_object_ids().unwrap();
+        ids.sort();
+        let mut expected = vec![hello, empty];
+        expected.sort();
+        assert_eq!(ids, expected);
+
+        let temp = dir.path().join(".metro/objects/tmp/leftover.tmp");
+        fs::write(&temp, b"x").unwrap();
+        let temps = store.list_temp_files().unwrap();
+        assert_eq!(temps, vec![temp]);
     }
 
     #[test]
