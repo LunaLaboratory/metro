@@ -216,8 +216,8 @@
 | TOCTOU | N/A | 脅威モデル外 |
 | fsck / 状態 crash test / fault injection | OK | |
 | 実プロセス kill | OK | `tests/process_crash.rs` |
-| 電源断 | MISSING | 実ストレージ / VM が必要 |
-| Linux / ARM64 実機 | MISSING | |
+| 電源断 | MISSING | VM のみで実施予定（A1） |
+| Linux / ARM64 実機 | PARTIAL | WSL2 Ubuntu x86_64 を予定。ARM64 は対象外（A2/A3） |
 | 10 万ファイル性能 | MISSING | |
 | malicious repo fuzz | MISSING | |
 
@@ -248,14 +248,13 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 
 残る不足:
 
-1. **電源断 / ディスクキャッシュ消失**: 実ストレージまたは VM での検証が必要。
-2. **Linux / ARM64 実機**: Windows のみ検証済み。
+1. **電源断 / ディスクキャッシュ消失**: VM のみで検証する（A1）。
+2. **Linux**: WSL2 Ubuntu x86_64（ext4）のみ。ARM64 は対象外（A2/A3）。
 3. **性能**: `status` は全ファイルをハッシュし、commit は到達可能 object を全読みする。
 4. **Windows の細部**: long path (`\\?\`)、`ReplaceFileW` のメタデータ、directory fsync の保証。
 5. **file_id / stat cache**: 常にゼロで、racy 判定なし。
 6. **TZ offset**: 常に 0（UTC 表示）。
-7. **JSON エラー形式**: `--json` 時のエラーが未実装。
-8. **malicious repo fuzz**: 未実施。
+7. **malicious repo fuzz**: 未実施。
 
 外部レビューの結果は次節に追記する。
 

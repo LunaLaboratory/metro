@@ -36,8 +36,8 @@
 
 | ID | 課題 | 優先 |
 |---|---|---|
-| R1 | 電源断（ディスクキャッシュ消失）試験がない | 最高 |
-| R2 | Linux / ARM64 実機・CI がない | 最高 |
+| R1 | 電源断（ディスクキャッシュ消失）試験がない（VM のみで実施） | 最高 |
+| R2 | WSL2 Ubuntu x86_64 の CI がない（ARM64 は対象外） | 最高 |
 | R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 高 |
 | R4 | CLI が非 UTF-8 argv で panic し得る（M9） | 中 |
 | R5 | `--all-features` で fault hook が production に入る（M13） | 中 |
@@ -57,9 +57,9 @@
 
 | 作業 | 完了条件 |
 |---|---|
-| 電源断試験 | VM または実ストレージで 30 分の電源断ループ。毎回 `fsck` 0、ref→object 欠落なし |
+| 電源断試験 | VM（Hyper-V / VirtualBox / QEMU）のみ。境界ごとの電源断 + 全体 50 サイクル。毎回 `fsck` 0、ref→object 欠落 0 |
 | R3 fanout fsync | `objects/` の親ディレクトリ fsync。電源断試験で object 消失 0 |
-| Linux / ARM64 CI | x86_64 Linux と RPi4 ARM64 で init→commit→checkout→fsck が通る |
+| Linux CI | WSL2 Ubuntu x86_64（ext4）で init→commit→checkout→fsck が通る。`/mnt/*` は対象外 |
 | R4 args_os | 非 UTF-8 argv で panic せず `UnsupportedPathEncoding` |
 | R5 feature 分離 | release バイナリに fault symbol がないことを CI で検査 |
 | R8 checkout 方針 | staged 変更を「拒否」するか「stash 相当」にするか決定し、仕様と実装を一致 |
@@ -173,12 +173,12 @@
 
 - format v1 freeze（object / tree / index / ref / config / Mount / chunklist / signature）
 - アップグレード・マイグレーション手順
-- Windows / Linux / ARM64 のサポート宣言
-- 電源断・fuzz・malicious repo の継続試験
-- 100k files / 10 GB の性能保証
+- サポート宣言: Windows 11 NTFS + WSL2 Ubuntu x86_64（ext4）。ARM64 は対象外
+- 電源断（VM）・fuzz・malicious repo の継続試験
+- 100k files / 10 GB の性能保証（WSL ext4 を含む）
 - バックアップ / 復元手順
 
-**Exit gate**: 3 OS、電源断、破損、merge、remote、移行のすべてが通り、format を変えないと宣言できる。
+**Exit gate**: Windows 11 と WSL2 Ubuntu の 2 環境、VM 電源断、破損、merge、remote、移行のすべてが通り、format を変えないと宣言できる。
 
 ---
 
@@ -186,8 +186,8 @@
 
 ```text
 v0.1.x hardening
-   ├── power-loss / fsync
-   ├── Linux / ARM64
+   ├── power-loss (VM) / fsync
+   ├── WSL2 Ubuntu x86_64 CI
    └── checkout policy
         │
         ▼
@@ -220,7 +220,7 @@ v0.2.0 line 基本
 
 1. 電源断試験の環境を作る（Hyper-V / VirtualBox + 強制電源断）
 2. `objects/` 親ディレクトリ fsync（R3）
-3. Linux x86_64 / ARM64 の CI を追加（R2）
+3. WSL2 Ubuntu x86_64（ext4）の CI を追加（R2）
 4. `status` / `commit` の 10k files 計測と stat cache 設計（R9）
 5. staged checkout の方針決定（R8）
 6. `args_os` 対応（R4）

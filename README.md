@@ -6,6 +6,8 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 v0.1 のローカル最小核は実装済みです。`metro-format` の object encode/decode、`metro-storage` の loose object store / writer lock、`metro-core` の init / ref / index / commit pipeline / status / diff / checkout / reset / fsck / fault injection、`metro-cli` の全 v0.1 コマンドが動きます。
 
+サポート対象は **Windows 11 NTFS** と **WSL2 Ubuntu x86_64（ext4）** です。ARM64 は対象外、電源断試験は VM のみです（`docs/DECISIONS.md`）。
+
 - `crates/metro-domain`: 型・不変条件（std のみ）
 - `crates/metro-format`: wire format（blake3）
 - `crates/metro-storage`: loose object store / zstd / writer lock
@@ -29,6 +31,7 @@ v0.1 の規範:
 - `docs/RELIABILITY.md`: fsck / crash 状態テスト / 次の reliability 作業
 - `docs/VERIFICATION.md`: v0.1 仕様適合マトリクスとクラッシュ検証
 - `docs/ROADMAP.md`: v0.1.x hardening から v1.0 までの計画
+- `docs/DECISIONS.md`: 決定済み事項と決議待ち事項
 - `DEPENDENCIES.md`: 依存と MSRV
 
 構想・v0.2 以降:

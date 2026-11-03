@@ -27,9 +27,9 @@ v0.1 のリリース前に、次の環境を分けて検証する。
 
 | 環境 | 必須 | 内容 |
 |---|---|---|
-| Windows NTFS | 必須 | init/add/commit/status/fsck、rename/fsync、case collision、long path |
-| Linux ext4 | 必須 | 同上、directory fsync、symlink |
-| Linux ARM64 (RPi4) | 必須 | 同上、エンディアン・ファイル ID |
+| Windows 11 NTFS | 必須 | init/add/commit/status/fsck、rename/fsync、case collision、long path |
+| WSL2 Ubuntu x86_64 (ext4) | 必須 | 同上、directory fsync、symlink。`/mnt/*` は 9p のため対象外 |
+| Linux ARM64 (RPi4) | **対象外** | 2026-11-04 決議でサポート対象から除外 |
 | OneDrive 配下 | 条件付き | placeholder / reparse / 同期競合。v0.1 は repo root として非対応 |
 | junction | 条件付き | v0.1 は拒否。エラーメッセージを確認 |
 | symlink | 必須 | 親子衝突、checkout の非追従 |
@@ -62,7 +62,8 @@ v0.1 は **repo root を OneDrive 配下に置くことを非対応** とし、`
 - rename 後に親ディレクトリを `fsync` する。
 - symlink は `symlink_metadata` で判定し、checkout では親を辿らない。
 - `dev` / `ino` を `file_id` の先頭 16 bytes に入れる。
-- ARM64 でも同じ経路。エンディアンは little-endian 固定。
+- 検証対象は WSL2 Ubuntu x86_64 の ext4 のみ。`/mnt/*` は 9p のため保証対象外。
+- ARM64 は 2026-11-04 決議で対象外。
 
 ## 6. 失敗時の扱い
 

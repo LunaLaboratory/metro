@@ -68,15 +68,15 @@ v0.1 の Reliability は、次の 3 つを先に固める。
 
 ## 4. まだやっていないこと
 
-- 電源断相当の検証（実ストレージ / VM、ディスクキャッシュ消失）
-- Linux / ARM64 実機での fsck / crash test
+- 電源断相当の検証（**VM のみ**。Hyper-V / VirtualBox / QEMU。ディスクキャッシュ消失を含む）
+- WSL2 Ubuntu x86_64（ext4）での fsck / crash test（**ARM64 は対象外**）
 - 10 万ファイル規模の fsck 性能
 - malicious repository の fuzz
 
 ## 5. 次の Reliability 作業
 
-1. 電源断相当のテスト（VM / 実ストレージ）
-2. Linux / ARM64 の実機テスト
+1. VM での電源断テスト
+2. WSL2 Ubuntu x86_64（ext4）でのテスト
 3. 大規模リポジトリでの fsck / status / commit 性能
 4. malicious repository の fuzz
 5. `objects/<xx>/` 新規作成時の親ディレクトリ fsync
