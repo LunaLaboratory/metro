@@ -245,18 +245,61 @@ impl TreeEntry {
     }
 }
 
+pub const MAX_COMPONENT_BYTES: usize = 255;
+
 fn validate_entry_name(name: &str) -> Result<(), DomainError> {
     if name.is_empty()
+        || name.len() > MAX_COMPONENT_BYTES
         || name == "."
         || name == ".."
         || name.contains('/')
         || name.contains('\\')
         || name.contains('\0')
+        || name.contains(':')
+        || name.chars().any(|ch| (ch as u32) < 0x20)
+        || name.ends_with(' ')
+        || name.ends_with('.')
         || name.starts_with(".metro")
+        || is_windows_reserved(name)
     {
         return Err(DomainError::InvalidTreeEntryName);
     }
     Ok(())
+}
+
+/// Windows device names are reserved even with an extension (`CON.txt`).
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validate one path component for use in a tree or index path.
+pub fn validate_component(name: &str) -> Result<(), DomainError> {
+    validate_entry_name(name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,5 +538,20 @@ mod tests {
             );
         }
         assert!(TreeEntry::new("a", FileMode::Regular, TreeEntryKind::Blob, id).is_ok());
+    }
+
+    #[test]
+    fn rejects_windows_unsafe_names() {
+        let id = ObjectId::ZERO;
+        for name in [
+            "CON", "con.txt", "NUL", "COM1.log", "a:b", "trail.", "trail ",
+        ] {
+            assert_eq!(
+                TreeEntry::new(name, FileMode::Regular, TreeEntryKind::Blob, id).unwrap_err(),
+                DomainError::InvalidTreeEntryName,
+                "{name} should be rejected"
+            );
+        }
+        assert!(TreeEntry::new("console.txt", FileMode::Regular, TreeEntryKind::Blob, id).is_ok());
     }
 }

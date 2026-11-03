@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
-use metro_domain::{FileMode, Object, ObjectId, Tree, TreeEntry, TreeEntryKind};
+use metro_domain::{FileMode, Object, ObjectId, Tree, TreeEntry, TreeEntryKind, MAX_TREE_DEPTH};
 use metro_storage::ObjectStore;
 
 use crate::error::CoreError;
 use crate::index::IndexEntry;
+
+const MAX_PATH_BYTES: usize = 32_767;
 
 #[derive(Clone, Debug)]
 enum Node {
@@ -19,10 +21,16 @@ pub fn write_tree_from_index(
 ) -> Result<ObjectId, CoreError> {
     let mut root = BTreeMap::new();
     for entry in entries {
+        if entry.path.len() > MAX_PATH_BYTES {
+            return Err(CoreError::InvalidPath(entry.path.clone()));
+        }
         let components: Vec<&str> = entry.path.split('/').collect();
+        if components.len() > MAX_TREE_DEPTH {
+            return Err(CoreError::InvalidPath(entry.path.clone()));
+        }
         insert(&mut root, &components, entry)?;
     }
-    write_dir(store, &root)
+    write_dir(store, &root, 0)
 }
 
 fn insert(
@@ -58,7 +66,13 @@ fn insert(
 fn write_dir(
     store: &ObjectStore,
     children: &BTreeMap<String, Node>,
+    depth: usize,
 ) -> Result<ObjectId, CoreError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(CoreError::InvalidPath(
+            "tree depth limit exceeded".to_owned(),
+        ));
+    }
     let mut entries = Vec::with_capacity(children.len());
     for (name, node) in children {
         match node {
@@ -69,7 +83,7 @@ fn write_dir(
                 *id,
             )?),
             Node::Dir(children) => {
-                let id = write_dir(store, children)?;
+                let id = write_dir(store, children, depth + 1)?;
                 entries.push(TreeEntry::new(
                     name.clone(),
                     FileMode::Directory,
@@ -91,6 +105,21 @@ pub fn flatten_tree(
     prefix: &str,
     out: &mut Vec<IndexEntry>,
 ) -> Result<(), CoreError> {
+    flatten_tree_at(store, tree_id, prefix, 0, out)
+}
+
+fn flatten_tree_at(
+    store: &ObjectStore,
+    tree_id: ObjectId,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<IndexEntry>,
+) -> Result<(), CoreError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(CoreError::CorruptIndex(
+            "tree depth limit exceeded".to_owned(),
+        ));
+    }
     let object = store.read(tree_id)?;
     let tree = match object {
         Object::Tree(tree) => tree,
@@ -107,11 +136,17 @@ pub fn flatten_tree(
         } else {
             format!("{prefix}/{}", entry.name)
         };
+        if path.len() > MAX_PATH_BYTES {
+            return Err(CoreError::CorruptIndex(format!(
+                "path too long: {} bytes",
+                path.len()
+            )));
+        }
         match entry.kind {
             TreeEntryKind::Blob => out.push(IndexEntry::new(
                 path, entry.mode, entry.id, 0, 0, 0, [0; 24], 0,
             )?),
-            TreeEntryKind::Tree => flatten_tree(store, entry.id, &path, out)?,
+            TreeEntryKind::Tree => flatten_tree_at(store, entry.id, &path, depth + 1, out)?,
         }
     }
     Ok(())
@@ -184,6 +219,20 @@ mod tests {
         assert_eq!(flattened[0].blob_id, a);
         assert_eq!(flattened[1].path, "dir/b.txt");
         assert_eq!(flattened[1].blob_id, b);
+    }
+
+    #[test]
+    fn rejects_paths_deeper_than_the_limit() {
+        let dir = TestDir::new();
+        let store = store(&dir);
+        let a = blob(&store, b"a");
+        let path = vec!["d"; metro_domain::MAX_TREE_DEPTH + 1].join("/");
+        let entries =
+            vec![IndexEntry::new(path, FileMode::Regular, a, 1, 0, 0, [0; 24], 0).unwrap()];
+        assert!(matches!(
+            write_tree_from_index(&store, &entries),
+            Err(CoreError::InvalidPath(_))
+        ));
     }
 
     #[test]

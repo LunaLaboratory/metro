@@ -100,6 +100,21 @@ impl Index {
                 )));
             }
         }
+        if cfg!(windows) {
+            let mut seen: std::collections::HashMap<String, &str> =
+                std::collections::HashMap::new();
+            for entry in &entries {
+                let key = entry.path.to_lowercase();
+                if let Some(previous) = seen.insert(key, entry.path.as_str()) {
+                    if previous != entry.path {
+                        return Err(CoreError::CorruptIndex(format!(
+                            "case collision: {previous} and {}",
+                            entry.path
+                        )));
+                    }
+                }
+            }
+        }
         Ok(Self {
             line_id,
             head,
@@ -226,7 +241,9 @@ impl Index {
 
 pub(crate) fn validate_index_path(path: &str) -> Result<(), CoreError> {
     if path.is_empty()
+        || path.len() > MAX_INDEX_PATH_BYTES as usize
         || path.starts_with('/')
+        || path.starts_with("//")
         || path.ends_with('/')
         || path.contains('\\')
         || path.contains('\0')
@@ -238,6 +255,8 @@ pub(crate) fn validate_index_path(path: &str) -> Result<(), CoreError> {
         if component.is_empty() || component == "." || component == ".." {
             return Err(CoreError::InvalidPath(path.to_owned()));
         }
+        metro_domain::validate_component(component)
+            .map_err(|_| CoreError::InvalidPath(path.to_owned()))?;
     }
     Ok(())
 }
@@ -443,5 +462,31 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn rejects_windows_unsafe_paths() {
+        for path in ["CON", "a/NUL.txt", "a:b", "a/b.", "a/b "] {
+            assert!(
+                IndexEntry::new(path, FileMode::Regular, ObjectId::ZERO, 0, 0, 0, [0; 24], 0)
+                    .is_err(),
+                "{path} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_case_collisions_on_windows() {
+        if !cfg!(windows) {
+            return;
+        }
+        let result = Index::new(
+            LineId::ZERO,
+            ObjectId::ZERO,
+            0,
+            0,
+            vec![entry("A.txt"), entry("a.txt")],
+        );
+        assert!(matches!(result, Err(CoreError::CorruptIndex(_))));
     }
 }

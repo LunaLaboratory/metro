@@ -241,11 +241,33 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("{name}@localhost"));
+    warn_if_onedrive(&target);
     Repository::init(&target, name, email)?;
     if !global.quiet {
         println!("Initialized empty metro repository in {}", target.display());
     }
     Ok(EXIT_OK)
+}
+
+fn warn_if_onedrive(target: &Path) {
+    let Ok(onedrive) = std::env::var("OneDrive") else {
+        return;
+    };
+    if onedrive.trim().is_empty() {
+        return;
+    }
+    let root = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(target))
+            .unwrap_or_else(|_| target.to_path_buf())
+    };
+    let root = root.to_string_lossy().to_lowercase();
+    let onedrive = PathBuf::from(onedrive).to_string_lossy().to_lowercase();
+    if root.starts_with(&onedrive) {
+        eprintln!("warning: repositories under OneDrive are not supported in v0.1");
+    }
 }
 
 fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
@@ -774,17 +796,7 @@ fn side_map(repo: &Repository, side: &Side) -> Result<BTreeMap<String, Vec<u8>>,
         Side::Index => repo.read_index()?.entries().to_vec(),
         Side::Revision(revision) => repo.revision_tree_entries(revision)?,
         Side::Worktree => {
-            let mut map = BTreeMap::new();
-            for path in metro_core::worktree::list_files(repo.root())? {
-                let full = repo.root().join(&path);
-                let metadata = std::fs::symlink_metadata(&full).map_err(CoreError::from)?;
-                if metadata.file_type().is_symlink() {
-                    return Err(CoreError::SymlinkUnsupported(path).into());
-                }
-                let bytes = std::fs::read(&full).map_err(CoreError::from)?;
-                map.insert(path, bytes);
-            }
-            return Ok(map);
+            return repo.worktree_bytes().map_err(Into::into);
         }
     };
     let mut map = BTreeMap::new();

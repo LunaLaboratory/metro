@@ -52,3 +52,23 @@ pub fn install(point: FaultPoint) -> Rc<FaultPlan> {
 pub fn clear() {
     fault::clear();
 }
+
+/// Abruptly terminate the process at `point`.
+///
+/// This is the process-level crash hook: no destructors run, no buffered
+/// writes are flushed, and the OS closes the file handles. Used by the
+/// `process_crash` integration test in a child process.
+pub fn install_abort(point: FaultPoint) {
+    struct AbortInjector(FaultPoint);
+
+    impl FaultInjector for AbortInjector {
+        fn hit(&self, point: FaultPoint) -> Result<(), StorageError> {
+            if point == self.0 {
+                std::process::exit(134);
+            }
+            Ok(())
+        }
+    }
+
+    fault::set_injector(Some(Rc::new(AbortInjector(point))));
+}

@@ -1,0 +1,260 @@
+# metro v0.1 仕様適合マトリクス
+
+- 版: 1.1
+- 日付: 2026-11-03
+- 対象: v0.1 実装
+- 正本: `FORMAT.md` / `STORAGE.md` / `TRANSACTIONS.md` / `RECOVERY.md` / `COMMANDS.md`
+- 補助: `ARCHITECTURE.md` / `FILESYSTEM.md` / `SECURITY.md` / `RELIABILITY.md`
+
+状態の意味:
+
+| 状態 | 意味 |
+|---|---|
+| OK | 実装済みでテストまたは手動確認がある |
+| PARTIAL | 実装済みだが仕様の一部を満たさない |
+| DEVIATION | 仕様と実装が異なる（意図的な簡略化を含む） |
+| MISSING | 未実装 |
+| N/A | v0.1 の対象外 |
+
+---
+
+## 1. FORMAT.md
+
+| 項目 | 状態 | 実装 / テスト | 備考 |
+|---|---|---|---|
+| ObjectId = 32 raw bytes、表示 `b3:<hex>` | OK | `metro-domain` `ObjectId` | 小文字 hex |
+| `METROOBJ\0` + type + version + payload_len | OK | `metro-format` | test vector あり |
+| ObjectId = BLAKE3(header + payload) | OK | `object_id` | 圧縮前で計算 |
+| stored = header 非圧縮 + zstd payload | OK | `metro-storage` | |
+| 展開前に `payload_len` 上限を確認 | OK | `decode_header` → `zstd::bulk::decompress(max)` | |
+| 読み込み後に ObjectId 再計算 | OK | `ObjectStore::read` | |
+| Identity (name/email/timestamp_ns/tz_offset_min) | PARTIAL | `metro-domain::Identity` | `tz_offset_min` は常に 0（UTC） |
+| Commit v1 (parents/tree/author/committer/message/line_id) | OK | `metro-format` test vector | |
+| parent_count 0/1 を書く、最大 16 を読む | OK | `Commit::new` / decode | |
+| message 1 MiB 上限 | OK | `MAX_MESSAGE_BYTES` | |
+| Tree v1 (name/mode/kind/id, name 昇順) | OK | `Tree` / `TreeEntry` | |
+| name の `/` `\` NUL `.` `..` `.metro*` 拒否 | OK | `validate_entry_name` | |
+| mode 100644 / 100755 / 120000 / 040000 | OK | `FileMode` | 040000 は tree 専用 |
+| kind と mode の整合 | OK | `TreeEntry::new` | `InvalidTreeEntryMode` |
+| entry_count 最大 1,000,000 | OK | `MAX_TREE_ENTRIES` | |
+| 重複 name 拒否 | OK | `Tree::new` | |
+| tree 深さ最大 1024 | OK | `tree::write_dir` / `flatten_tree_at` | 超過はエラー |
+| path 長 `max_path_bytes`（既定 32,767） | OK | `IndexEntry::new` / tree 構築・flatten | config 上限も検証 |
+| Blob = 生バイト、chunking なし | OK | `Object::Blob` | |
+| Index v1 のフィールドと checksum | OK | `metro-core::index` | |
+| IndexEntry の path/mode/blob_id/size/mtime/ctime/file_id/flags | PARTIAL | `IndexEntry` | `file_id` は常にゼロ |
+| Index checksum 不一致 → `CorruptIndex` | OK | `Index::decode` | |
+| Index entry_count 最大 1,000,000 | OK | `MAX_INDEX_ENTRIES` | |
+| Index path の安全性 | OK | `validate_index_path` | Windows 予約名・長さも検査 |
+| Ref v1 (magic/version/head/generation/checksum) | OK | `metro-core::refs` | |
+| Ref generation 単調増加 / overflow | OK | `RefStore::update` | |
+| HEAD ファイルを置かない | OK | ref のみ | |
+| Config v1 の全フィールド | OK | `metro-core::config` | |
+| 未知 `format_version` 拒否 | OK | `RepoConfig::validate` | |
+| durability は `critical` のみ | OK | `RepoConfig::validate` | |
+| max_object_size 上限 4 GiB - 1 | OK | u32 の上限と一致 | |
+| max_path_bytes 上限 32,767 | OK | `RepoConfig::validate` | |
+| test vectors（empty/hello/tree/commit） | OK | `metro-format` 15 tests | |
+| 不正入力の拒否（magic/version/type/length/UTF-8/trailing） | OK | `metro-format` tests | |
+
+---
+
+## 2. STORAGE.md
+
+| 項目 | 状態 | 実装 / テスト | 備考 |
+|---|---|---|---|
+| リポジトリ配置 | OK | `Repository::init` | `.metro/tmp/` も作成 |
+| object の atomic write（temp → fsync → rename → dir fsync） | OK | `ObjectStore::write_temp` | |
+| ref / index の atomic write | OK | `atomic_write` | temp は宛先と同ディレクトリ |
+| Windows の atomic replace | PARTIAL | `std::fs::rename` | `ReplaceFileW` のメタデータ保持は未使用 |
+| Windows の directory fsync | PARTIAL | best-effort（no-op） | 仕様どおり |
+| critical: object fsync → ref 更新 | OK | `Repository::commit` | |
+| critical: 参照先 object の存在とハッシュを再検証 | OK | `verify_object_graph` | commit 前に到達可能 object を全読み |
+| index.next を書く → ref CAS → index apply | OK | `Repository::commit` | fault test 8 境界 |
+| reset --soft / --mixed | OK | `Repository::reset_soft` / `reset_mixed` | |
+| index 破損 → `fsck --rebuild-index` | OK | `Repository::rebuild_index_from_head` | |
+| single writer / multiple reader | OK | `WriterLock` | reader は lock なし |
+| persistent lock / stale lock を消さない | OK | `locks/write.lock` | |
+| lock timeout 既定 5 秒 | OK | CLI `--lock-timeout` 既定 5 | core 単体の既定は即時 |
+| `unlock` を提供しない | OK | なし | |
+| 書き込み開始時に recovery | OK | `recover_locked` | ref head の existence/type も検証 |
+| untracked file を削除しない | OK | `checkout_entries` / test | |
+| `add -A` は tracked の削除のみ | OK | `add_all_tracked` / test | |
+| checkout は tracked file の削除だけ | OK | `checkout_entries` | dirty 削除も拒否 |
+| dirty tracked file の上書き拒否 | OK | `DirtyWorktree` / test | |
+| `--force` を提供しない | OK | なし | |
+| untracked 同名 file の上書き拒否 | OK | `UntrackedConflict` | 同一内容なら許可 |
+| symlink 親子衝突の拒否 | OK | tree 構造上不可能 + symlink 拒否 | |
+| Windows reparse point / junction 拒否 | OK | `worktree::is_reparse_point` | stage / checkout / diff で拒否 |
+| Windows symlink のテキスト代替 | N/A | v0.1 は symlink 自体を拒否 | 仕様の `symlinks` 設定は未実装 |
+| path の `.` `..` 絶対パス `.metro` 拒否 | OK | `normalize_relative` / `validate_index_path` | |
+| drive letter / UNC / Windows 予約名 / 末尾ドット・空白の拒否 | OK | `validate_component` / `normalize_relative` | |
+| 大小文字衝突の検出 | OK | `Index::new`（Windows） | 書込時に拒否 |
+| path 長 `max_path_bytes` | OK | `IndexEntry::new` / tree | |
+| fsck の検査項目 | OK | `Repository::fsck` | audit 末尾も追加 |
+| fsck は自動修復しない | OK | 読み取り専用 | |
+| `--rebuild-index` / `--prune-temp` は明示操作 | OK | CLI | |
+| GC を実装しない | OK | 到達不能は report のみ | |
+| OneDrive 配下の警告 | PARTIAL | `warn_if_onedrive` | `init` 時のみ。強制ブロックはしない |
+| バックアップは `.metro` + working tree | OK | ドキュメントのみ | |
+
+---
+
+## 3. TRANSACTIONS.md
+
+| 項目 | 状態 | 実装 / テスト | 備考 |
+|---|---|---|---|
+| init の commit point = config atomic write | OK | `Repository::init` | |
+| add の commit point = index atomic write | OK | `add_paths` / `stage_file` | |
+| commit の commit point = ref atomic replace | OK | `RefStore::update` | |
+| reset の commit point = ref atomic replace | OK | `Repository::reset` | |
+| checkout は ref を変えない | OK | `checkout_entries` | |
+| fsck は読み取り専用 | OK | `fsck::run` | |
+| commit 手順 1-3（tree / object / fsync） | OK | `commit` | |
+| commit 手順 4（参照 object の検証） | OK | `verify_object_graph` | |
+| commit 手順 5-6（index.next / fsync） | OK | `Index::write` | |
+| commit 手順 7-9（ref temp / replace / dir fsync） | OK | `atomic_write` | |
+| commit 手順 10-11（index apply / dir fsync） | OK | `atomic_replace` | |
+| commit 手順 12（audit） | OK | `audit::record`（best-effort） | |
+| crash matrix | OK | `tests/fault_injection.rs` + `process_crash.rs` | in-process と実プロセス |
+| index.next の一致判定（head + generation） | OK | `recovery::decide` / tests | |
+| 不一致 index.next の破棄 | OK | `recover_locked` / tests | |
+| index 欠落時の再構築 | OK | `rebuild_index` / test | |
+| add 手順（index.next → index） | PARTIAL | 直接 index を atomic write | 仕様は index.next 経由。単一 writer では等価 |
+| reset --soft の index entries 保持 | OK | `reset(..., false)` / test | |
+| reset --mixed の index 再構築 | OK | `reset(..., true)` / test | |
+| checkout の部分失敗 | OK | 部分的に残る | ref 不変 |
+| init の順序（config 最後） | OK | `Repository::init` | |
+| `.metro/tmp` を使う | DEVIATION | 同ディレクトリ temp | 同一ボリューム rename のため機能的には同等 |
+| v0.2 以降の journal / rollback | N/A | なし | |
+
+---
+
+## 4. RECOVERY.md
+
+| 項目 | 状態 | 実装 / テスト | 備考 |
+|---|---|---|---|
+| 起動時 recovery の順序 | PARTIAL | index.next → ref → index | temp 検出は起動時に行わない |
+| index.next の適用 / 破棄 | OK | `recovery::decide` | |
+| temp file を自動削除しない | OK | `prune_temp_files` のみ | |
+| ref の magic/version/checksum/generation | OK | `RefStore::read` | |
+| ref head の存在と type=commit の検証 | OK | `recover_locked` | |
+| generation 減少の検出 | N/A | 履歴を持たない | |
+| index の magic/version/checksum/entries | OK | `Index::decode` | |
+| index の blob 欠落を report | OK | fsck | |
+| index 破損時に自動修復しない | OK | `read_index` はエラー | |
+| index.head / generation 不一致を拒否しない | OK | 診断用 | |
+| fsck の 12 項目 | OK | `fsck::run` | |
+| fsck 終了コード 0/3/4 | OK | CLI | |
+| crash matrix | OK | state test + fault test + process crash | 電源断は未 |
+| 手動修復コマンド | OK | `--rebuild-index` / `--prune-temp` | |
+| audit は plain append | OK | `audit::record` | |
+| audit 末尾の不完全を warning | OK | `has_incomplete_tail` | |
+| hash chain は v0.2 | N/A | なし | |
+
+---
+
+## 5. COMMANDS.md
+
+| 項目 | 状態 | 実装 / テスト | 備考 |
+|---|---|---|---|
+| `init [dir]` | OK | CLI | |
+| `add <path>...` / ディレクトリ再帰 | OK | `add_paths` | |
+| `add -A` | OK | `add_all_tracked` | |
+| `commit -m` / 空 index 拒否 | OK | `Repository::commit` | |
+| `status` / `--short` / `--json` | OK | CLI / test | |
+| `log` / `-n` / `--oneline` / `--json` | OK | CLI | topo order は線形 |
+| `diff` / `--staged` / 1 rev / 2 rev / `-- <path>` | OK | CLI / core `diff` | rename detection なし（仕様どおり） |
+| `show`（commit/tree/blob） | OK | CLI | |
+| `checkout <rev>` | OK | `checkout_entries` | |
+| `reset --soft` / `--mixed` | OK | CLI / core | |
+| `fsck` / `--rebuild-index` / `--prune-temp` | OK | CLI / core | |
+| `--repo` / `--json` / `--quiet` / `--no-color` / `--lock-timeout` | PARTIAL | `--no-color` は no-op、`-v` は未実装 | |
+| repo 解決（`--repo` → 親方向） | OK | `discover_root` | |
+| revision grammar（HEAD/@/full/short 8+） | OK | `resolve_revision` / test | tag は v0.2 |
+| 省略 ID の一意性 | OK | `AmbiguousRevision` | |
+| 終了コード 0/1/2/3/4 | OK | CLI | |
+| JSON エラー形式 | MISSING | stderr はテキストのみ | |
+| status / log / show / fsck の JSON schema | PARTIAL | 実装済み、`show` は tree/blob も返す | |
+| untracked を暗黙削除しない | OK | checkout / test | |
+| `.metro` を entry にしない | OK | `is_ignored_name` | |
+| `.metroignore` は v0.2 | N/A | なし | |
+| `reset --hard` を提供しない | OK | usage error | |
+
+---
+
+## 6. ARCHITECTURE.md
+
+| 項目 | 状態 | 実装 | 備考 |
+|---|---|---|---|
+| `metro-domain` は std のみ | OK | `std::cmp` / `fmt` のみ | |
+| domain に fs/time/OS path なし | OK | なし | |
+| `metro-format` は fs を触らない | OK | なし | |
+| `metro-storage` は CLI を知らない | OK | なし | |
+| `metro-cli` は直接 filesystem を触らない | OK | worktree 読み取りは core 経由 | `Repository::worktree_bytes` |
+| `metro-test-support` を production に入れない | OK | dev-dependency のみ | `cargo tree` 確認済み |
+| fault feature は production で無効 | OK | default off | |
+
+---
+
+## 7. FILESYSTEM.md / SECURITY.md / RELIABILITY.md
+
+| 項目 | 状態 | 備考 |
+|---|---|---|
+| file fsync / dir fsync | OK / PARTIAL | Windows dir は no-op |
+| atomic replace | PARTIAL | `std::fs::rename` |
+| file identity 24 bytes | PARTIAL | 常にゼロ |
+| case sensitivity 衝突検出 | OK | Windows の index 書込時 |
+| symlink | OK | v0.1 は拒否 |
+| junction / reparse | OK | 拒否 |
+| long path `\\?\` | MISSING | 未対応 |
+| OneDrive | PARTIAL | init で警告のみ |
+| path traversal | OK | drive/UNC/予約名も拒否 |
+| untracked 保護 | OK | |
+| tracked の local 変更保護 | OK | 上書き・削除とも |
+| object 長・件数上限 | OK | |
+| TOCTOU | N/A | 脅威モデル外 |
+| fsck / 状態 crash test / fault injection | OK | |
+| 実プロセス kill | OK | `tests/process_crash.rs` |
+| 電源断 | MISSING | 実ストレージ / VM が必要 |
+| Linux / ARM64 実機 | MISSING | |
+| 10 万ファイル性能 | MISSING | |
+| malicious repo fuzz | MISSING | |
+
+---
+
+## 8. 実プロセスクラッシュ検証
+
+`crates/metro-core/tests/process_crash.rs`（`--features fault`）:
+
+- 親テストが repo を作り、child を再実行する。
+- child は `install_abort` で指定境界に到達した瞬間に `process::exit(134)` する（unwind なし、Drop なし、追加書き込みなし）。
+- 対象:
+  - commit の 8 境界（ObjectBeforeRename / ObjectAfterRename / BeforeIndexNextWrite / AfterIndexNextWrite / BeforeRefReplace / AfterRefReplace / BeforeIndexApply / AfterIndexApply）
+  - add の `AtomicWriteBeforeRename`
+- 検証:
+  - child が非成功で終わる
+  - ref の到達状態が境界と一致する（ref 前は head 0、ref 後は非 0）
+  - `fsck` が errors なし
+  - `recover` 後も `fsck` が errors なし
+  - staged した user file が消えていない
+- これは電源断ではなく「プロセスが境界で即死する」テスト。ディスクキャッシュの消失は再現しない。
+
+---
+
+## 9. 総括
+
+v0.1 の主要経路（init → add → commit → status → log → diff → show → checkout → reset → fsck）は動作し、commit point と crash matrix は in-process fault injection と実プロセスクラッシュの両方で固定されている。
+
+残る不足:
+
+1. **電源断 / ディスクキャッシュ消失**: 実ストレージまたは VM での検証が必要。
+2. **Linux / ARM64 実機**: Windows のみ検証済み。
+3. **性能**: `status` は全ファイルをハッシュし、commit は到達可能 object を全読みする。
+4. **Windows の細部**: long path (`\\?\`)、`ReplaceFileW` のメタデータ、directory fsync の保証。
+5. **file_id / stat cache**: 常にゼロで、racy 判定なし。
+6. **TZ offset**: 常に 0（UTC 表示）。
+7. **JSON エラー形式**: `--json` 時のエラーが未実装。
+8. **malicious repo fuzz**: 未実施。
+
+外部レビューの結果は次節に追記する。

@@ -74,6 +74,11 @@ impl RepoConfig {
                 "max_path_bytes must be greater than zero".to_owned(),
             ));
         }
+        if self.max_path_bytes > DEFAULT_MAX_PATH_BYTES {
+            return Err(CoreError::Config(format!(
+                "max_path_bytes must not exceed {DEFAULT_MAX_PATH_BYTES}"
+            )));
+        }
         self.line_id()?;
         Ok(())
     }
@@ -115,5 +120,12 @@ mod tests {
             config.validate(),
             Err(CoreError::UnsupportedFormat(2))
         ));
+    }
+
+    #[test]
+    fn rejects_excessive_max_path_bytes() {
+        let mut config = RepoConfig::new(LineId::ZERO, "Test", "test@example.com");
+        config.max_path_bytes = DEFAULT_MAX_PATH_BYTES + 1;
+        assert!(matches!(config.validate(), Err(CoreError::Config(_))));
     }
 }

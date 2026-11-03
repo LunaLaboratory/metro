@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +79,7 @@ impl Repository {
         fs::create_dir_all(metro_dir.join("locks"))?;
         fs::create_dir_all(metro_dir.join("refs").join("lines"))?;
         fs::create_dir_all(metro_dir.join("audit"))?;
+        fs::create_dir_all(metro_dir.join("tmp"))?;
         let line_dir = metro_dir.join("lines").join(line_id.to_hex());
         fs::create_dir_all(&line_dir)?;
         Index::empty(line_id).write(&line_dir.join("index"))?;
@@ -182,6 +183,11 @@ impl Repository {
         }
     }
 
+    /// Read the working tree as raw bytes, rejecting symlinks and reparse points.
+    pub fn worktree_bytes(&self) -> Result<BTreeMap<String, Vec<u8>>, CoreError> {
+        worktree::read_all_files(&self.root)
+    }
+
     // ---------------------------------------------------------------- staging
 
     pub fn stage_file(&self, relative_path: &str) -> Result<IndexEntry, CoreError> {
@@ -211,7 +217,7 @@ impl Repository {
                 }
                 Err(error) => return Err(error.into()),
             };
-            if metadata.file_type().is_symlink() {
+            if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) {
                 return Err(CoreError::SymlinkUnsupported(relative));
             }
             if metadata.is_dir() {
@@ -241,7 +247,10 @@ impl Repository {
         for path in paths {
             let full = self.root.join(&path);
             match fs::symlink_metadata(&full) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
+                Ok(metadata)
+                    if metadata.file_type().is_symlink()
+                        || worktree::is_reparse_point(&metadata) =>
+                {
                     return Err(CoreError::SymlinkUnsupported(path));
                 }
                 Ok(metadata) if metadata.is_file() => {
@@ -264,7 +273,7 @@ impl Repository {
         validate_index_path(relative)?;
         let full = self.root.join(relative);
         let metadata = fs::symlink_metadata(&full)?;
-        if metadata.file_type().is_symlink() {
+        if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) {
             return Err(CoreError::SymlinkUnsupported(relative.to_owned()));
         }
         if !metadata.is_file() {
@@ -415,6 +424,7 @@ impl Repository {
             self.line_id,
         )?;
         let commit_id = self.store.write(&Object::Commit(commit))?;
+        self.verify_object_graph(commit_id)?;
 
         let next_generation = ref_state
             .generation
@@ -573,6 +583,12 @@ impl Repository {
             }
             let full = self.root.join(&entry.path);
             match fs::symlink_metadata(&full) {
+                Ok(metadata)
+                    if metadata.file_type().is_symlink()
+                        || worktree::is_reparse_point(&metadata) =>
+                {
+                    return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
+                }
                 Ok(metadata) if metadata.is_file() => {
                     if let Some(previous) = index_map.get(entry.path.as_str()) {
                         if worktree::hash_file(&full)? != previous.blob_id {
@@ -604,6 +620,12 @@ impl Repository {
             }
             let full = self.root.join(&entry.path);
             match fs::symlink_metadata(&full) {
+                Ok(metadata)
+                    if metadata.file_type().is_symlink()
+                        || worktree::is_reparse_point(&metadata) =>
+                {
+                    return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
+                }
                 Ok(metadata) if metadata.is_file() => {
                     if worktree::hash_file(&full)? != entry.blob_id {
                         return Err(CoreError::DirtyWorktree(entry.path.clone()));
@@ -726,6 +748,22 @@ impl Repository {
 
     fn recover_locked(&self) -> Result<(), CoreError> {
         let ref_state = self.ref_state()?;
+        if !ref_state.head.is_zero() {
+            match self.store.read(ref_state.head) {
+                Ok(Object::Commit(_)) => {}
+                Ok(other) => {
+                    return Err(CoreError::CorruptRef(format!(
+                        "head is not a commit: {:?}",
+                        other.object_type()
+                    )))
+                }
+                Err(error) => {
+                    return Err(CoreError::CorruptRef(format!(
+                        "head object is unreadable: {error}"
+                    )))
+                }
+            }
+        }
         let index = if self.index_path().is_file() {
             Some(self.read_index()?)
         } else {
@@ -786,6 +824,32 @@ impl Repository {
         let commit = self.read_commit(head)?;
         let entries = self.flatten_tree(commit.tree())?;
         Index::new(self.line_id, head, generation, now_ns(), entries)
+    }
+
+    /// Verify every object reachable from `root` by reading and hashing it.
+    fn verify_object_graph(&self, root: ObjectId) -> Result<(), CoreError> {
+        let mut stack = vec![root];
+        let mut visited = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match self.store.read(id)? {
+                Object::Commit(commit) => {
+                    stack.push(commit.tree());
+                    for parent in commit.parents() {
+                        stack.push(*parent);
+                    }
+                }
+                Object::Tree(tree) => {
+                    for entry in tree.entries() {
+                        stack.push(entry.id);
+                    }
+                }
+                Object::Blob(_) => {}
+            }
+        }
+        Ok(())
     }
 
     fn read_commit(&self, id: ObjectId) -> Result<Commit, CoreError> {

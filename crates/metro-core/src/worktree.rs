@@ -50,7 +50,12 @@ fn walk(root: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), CoreErro
         } else {
             format!("{prefix}/{name}")
         };
-        let file_type = entry.file_type()?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if is_reparse_point(&metadata) {
+            out.push(relative);
+            continue;
+        }
+        let file_type = metadata.file_type();
         if file_type.is_dir() {
             walk(root, &relative, out)?;
         } else if file_type.is_file() || file_type.is_symlink() {
@@ -77,6 +82,9 @@ pub fn normalize_relative(input: &str) -> Result<String, CoreError> {
     if replaced == "." || replaced == "./" {
         return Ok(String::new());
     }
+    if replaced.starts_with("//") {
+        return Err(CoreError::InvalidPath(input.to_owned()));
+    }
     let trimmed = replaced.trim_start_matches("./");
     if trimmed.is_empty() || trimmed.starts_with('/') {
         return Err(CoreError::InvalidPath(input.to_owned()));
@@ -89,9 +97,47 @@ pub fn normalize_relative(input: &str) -> Result<String, CoreError> {
         if is_ignored_name(component) {
             return Err(CoreError::InvalidPath(input.to_owned()));
         }
+        metro_domain::validate_component(component)
+            .map_err(|_| CoreError::InvalidPath(input.to_owned()))?;
         components.push(component);
     }
     Ok(components.join("/"))
+}
+
+/// Detect Windows reparse points (junctions, symlinks, cloud placeholders).
+/// On other platforms this is always false.
+pub fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Read every file in the working tree. Symlinks and reparse points are
+/// rejected so a diff never follows them out of the repository.
+pub fn read_all_files(
+    root: &Path,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, CoreError> {
+    let mut map = std::collections::BTreeMap::new();
+    for path in list_files(root)? {
+        let full = root.join(&path);
+        let metadata = fs::symlink_metadata(&full)?;
+        if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+            return Err(CoreError::SymlinkUnsupported(path));
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        map.insert(path, fs::read(&full)?);
+    }
+    Ok(map)
 }
 
 /// Read blob bytes from a file, returning `None` when the file is gone.
@@ -116,7 +162,21 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_paths() {
-        for value in ["", "/a", "../a", "a/../b", ".metro", ".metro/x", "a//b"] {
+        for value in [
+            "",
+            "/a",
+            "//server/share/a",
+            "C:/a",
+            "../a",
+            "a/../b",
+            ".metro",
+            ".metro/x",
+            "a//b",
+            "CON",
+            "a/NUL.txt",
+            "a/b.",
+            "a/b ",
+        ] {
             assert!(
                 normalize_relative(value).is_err(),
                 "{value} should be rejected"
