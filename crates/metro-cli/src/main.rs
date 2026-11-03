@@ -219,6 +219,11 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
     if args.len() > 1 {
         return Err(usage("init takes at most one directory"));
     }
+    if let Some(path) = args.first() {
+        if path.starts_with('-') {
+            return Err(usage(format!("unknown init option: {path}")));
+        }
+    }
     let target = match args.first() {
         Some(path) => PathBuf::from(path),
         None => match &global.repo {
