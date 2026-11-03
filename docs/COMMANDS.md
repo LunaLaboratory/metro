@@ -301,3 +301,20 @@ metro fsck --prune-temp
 - `view` / `pinned`
 - `general.jsonc` と設定コンパイル
 - editor / `shell-init`
+
+---
+
+## 10. 実装ノート（2026-11-03 時点）
+
+- 短縮 ID は **8 文字以上**。`log --oneline` / `commit` の表示も 8 文字。
+- `add .` は repo root 全体の再帰。`add <dir>` も再帰。
+- `add -A` は tracked の変更・削除のみ。untracked は追加しない。
+- `checkout` は working tree と index を更新し、ref は動かさない。
+- `reset --soft` / `--mixed` は ref を動かし、`index.next` で index を追従させる。
+- `fsck --rebuild-index` は staged 変更を捨てる。
+- symlink は v0.1 では stage / checkout ともに拒否する（`SymlinkUnsupported`）。
+- commit の `tz_offset_min` は現状 `0`（UTC 表示）。ローカル TZ の取得は未実装。
+- `file_id` は現状ゼロ。stat cache の最適化は未実装。
+- `status` は毎回 working tree をハッシュするため、大規模 repo では遅い。
+- retryable（exit 4）: writer lock busy、ref CAS conflict。
+- integrity（exit 3）: 破損 ref / index / object、未対応 format。

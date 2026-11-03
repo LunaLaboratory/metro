@@ -12,3 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 metro-core = { workspace = true }
+metro-domain = { workspace = true }

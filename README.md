@@ -4,12 +4,12 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 ## 状態
 
-v0.1 は実装検証中。`metro-format` の object encode/decode、`metro-storage` の loose object store / writer lock、`metro-core` の init / ref / index / commit pipeline / fsck / fault injection は実装済み。
+v0.1 のローカル最小核は実装済みです。`metro-format` の object encode/decode、`metro-storage` の loose object store / writer lock、`metro-core` の init / ref / index / commit pipeline / status / diff / checkout / reset / fsck / fault injection、`metro-cli` の全 v0.1 コマンドが動きます。
 
 - `crates/metro-domain`: 型・不変条件（std のみ）
 - `crates/metro-format`: wire format（blake3）
 - `crates/metro-storage`: loose object store / zstd / writer lock
-- `crates/metro-core`: init / ref / index / commit pipeline / recovery
+- `crates/metro-core`: repository / index / ref / commit / status / diff / worktree / recovery / fsck
 - `crates/metro-cli`: `metro` バイナリ
 - `crates/metro-test-support`: crash/failure test support（dev only）
 - `addon/` / `package/`: v0.2 以降（README のみ）
@@ -56,11 +56,33 @@ v0.1 に含めない:
 - `reset --hard`
 - addon / package
 
+## 使い方
+
+```sh
+metro init
+metro add .                 # ディレクトリは再帰
+metro add -A                # tracked の変更・削除を stage
+metro commit -m "message"
+metro status [--short] [--json]
+metro log [-n <count>] [--oneline]
+metro diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
+metro show <rev>
+metro checkout <rev>
+metro reset --soft|--mixed <rev>
+metro fsck [--rebuild-index] [--prune-temp]
+```
+
+- `<rev>` は `HEAD` / `@` / `b3:<hex>` / 8 文字以上の一意な hex 省略形。
+- `--repo <path>` でリポジトリを明示できる。
+- `--json` は `status` / `log` / `commit` / `show` / `fsck` で使える。
+- `init` の user は `METRO_USER_NAME` / `METRO_USER_EMAIL`、なければ `USERNAME` から作る。
+
 ## ビルド
 
 ```sh
 cargo check --workspace
 cargo test --workspace --locked
+cargo test -p metro-core --features fault --locked
 ```
 
 ## 設計の要点
@@ -79,8 +101,8 @@ cargo test --workspace --locked
 2. object store / writer lock（完了）
 3. ref / index / init / commit pipeline / index.next（完了）
 4. fsck / 状態ベース crash test / fault injection（完了）
-5. CLI の最小コマンド（次）
-6. status / log / diff / show / checkout / reset
-7. 実プロセス kill / Linux / ARM64 実機検証
+5. CLI の最小コマンド（完了）
+6. status / log / diff / show / checkout / reset（完了）
+7. 実プロセス kill / Linux / ARM64 実機検証（未）
 
 branchline / sideline / chunking / owners / policy / keys / merge / remote は v0.2 以降です。

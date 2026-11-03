@@ -1,0 +1,153 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "metro-cli-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn metro(dir: &TestDir, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(args)
+        .current_dir(dir.path())
+        .output()
+        .unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn full_local_workflow() {
+    let dir = TestDir::new();
+    let output = metro(&dir, &["init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/b.txt"), b"b\n").unwrap();
+
+    let output = metro(&dir, &["add", "."]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = metro(&dir, &["status", "--short"]);
+    let text = stdout(&output);
+    assert!(text.contains("A  a.txt"), "{text}");
+    assert!(text.contains("A  src/b.txt"), "{text}");
+
+    let output = metro(&dir, &["commit", "-m", "first"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("first"));
+
+    let output = metro(&dir, &["status"]);
+    assert!(stdout(&output).contains("nothing to commit, working tree clean"));
+
+    fs::write(dir.path().join("a.txt"), b"two\n").unwrap();
+    let output = metro(&dir, &["status", "--short"]);
+    assert!(stdout(&output).contains(" M a.txt"));
+
+    let output = metro(&dir, &["diff"]);
+    let text = stdout(&output);
+    assert!(text.contains("--- index/a.txt"), "{text}");
+    assert!(text.contains("-one"), "{text}");
+    assert!(text.contains("+two"), "{text}");
+
+    assert!(metro(&dir, &["add", "a.txt"]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "second"]).status.success());
+
+    let output = metro(&dir, &["log", "--oneline"]);
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].ends_with("second"));
+    let first = lines[1].split(' ').next().unwrap().to_owned();
+
+    let output = metro(&dir, &["checkout", &first]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\n"
+    );
+
+    let output = metro(&dir, &["fsck"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("0 error(s)"));
+}
+
+#[test]
+fn usage_errors_exit_two() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let output = metro(&dir, &["reset", "--hard", "HEAD"]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = metro(&dir, &["nonesuch"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn json_status_is_machine_readable() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "."]);
+    let output = metro(&dir, &["status", "--json"]);
+    let text = stdout(&output);
+    assert!(text.contains("\"line\":\"central\""), "{text}");
+    assert!(text.contains("\"path\":\"a.txt\""), "{text}");
+    assert!(text.contains("\"status\":\"added\""), "{text}");
+}
+
+#[test]
+fn checkout_refuses_to_overwrite_dirty_tracked_file() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "first"]);
+    let output = metro(&dir, &["log", "--oneline"]);
+    let first = stdout(&output)
+        .lines()
+        .next()
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    fs::write(dir.path().join("a.txt"), b"two\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "second"]);
+    fs::write(dir.path().join("a.txt"), b"dirty\n").unwrap();
+
+    let output = metro(&dir, &["checkout", &first]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("local changes would be overwritten"));
+}

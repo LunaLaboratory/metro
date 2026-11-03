@@ -137,6 +137,7 @@ name = "metro-cli"
 version = "0.1.0"
 dependencies = [
  "metro-core",
+ "metro-domain",
 ]
 
 [[package]]

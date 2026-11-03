@@ -25,7 +25,15 @@ pub enum CoreError {
     NoChanges,
     UnbornHead,
     InvalidPath(String),
+    PathNotFound(String),
     NotImplemented(&'static str),
+    InvalidRevision(String),
+    RevisionNotFound(String),
+    AmbiguousRevision(String),
+    DirtyWorktree(String),
+    UntrackedConflict(String),
+    SymlinkUnsupported(String),
+    EmptyCommitMessage,
 }
 
 impl From<io::Error> for CoreError {
@@ -79,7 +87,21 @@ impl std::fmt::Display for CoreError {
             Self::NoChanges => f.write_str("nothing to commit"),
             Self::UnbornHead => f.write_str("head is unborn"),
             Self::InvalidPath(path) => write!(f, "invalid path: {path}"),
+            Self::PathNotFound(path) => write!(f, "path not found: {path}"),
             Self::NotImplemented(what) => write!(f, "not implemented: {what}"),
+            Self::InvalidRevision(value) => write!(f, "invalid revision: {value}"),
+            Self::RevisionNotFound(value) => write!(f, "revision not found: {value}"),
+            Self::AmbiguousRevision(value) => write!(f, "ambiguous revision: {value}"),
+            Self::DirtyWorktree(path) => {
+                write!(f, "local changes would be overwritten: {path}")
+            }
+            Self::UntrackedConflict(path) => {
+                write!(f, "untracked file is in the way: {path}")
+            }
+            Self::SymlinkUnsupported(path) => {
+                write!(f, "symlinks are not supported in v0.1: {path}")
+            }
+            Self::EmptyCommitMessage => f.write_str("commit message is empty"),
         }
     }
 }
@@ -93,6 +115,28 @@ impl std::error::Error for CoreError {
             Self::Domain(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl CoreError {
+    /// Errors the caller can retry (lock contention, ref CAS conflict).
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(metro_storage::StorageError::LockBusy) | Self::RefConflict { .. }
+        )
+    }
+
+    /// Errors that mean the repository is corrupt or unsupported.
+    pub fn is_integrity(&self) -> bool {
+        matches!(
+            self,
+            Self::CorruptRef(_)
+                | Self::CorruptIndex(_)
+                | Self::UnsupportedFormat(_)
+                | Self::Format(_)
+                | Self::Storage(metro_storage::StorageError::CorruptObject(_))
+        )
     }
 }
 

@@ -1,13 +1,14 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use metro_domain::{Blob, Commit, FileMode, Identity, LineId, Object, ObjectId};
 use metro_format::object_id;
 #[cfg(feature = "fault")]
 use metro_storage::fault::{self, FaultPoint};
-use metro_storage::{atomic_replace, ObjectStore, WriterLock};
+use metro_storage::{atomic_replace, atomic_write, ObjectStore, WriterLock};
 
 use crate::config::RepoConfig;
 use crate::error::CoreError;
@@ -15,8 +16,36 @@ use crate::index::{validate_index_path, Index, IndexEntry};
 use crate::recovery::{self, IndexRecovery, IndexState, RefState};
 use crate::refs::{Ref, RefStore};
 use crate::tree::{flatten_tree, write_tree_from_index};
+use crate::worktree;
 
 static LINE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusEntry {
+    pub path: String,
+    pub kind: ChangeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub head: ObjectId,
+    pub staged: Vec<StatusEntry>,
+    pub unstaged: Vec<StatusEntry>,
+    pub untracked: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub id: ObjectId,
+    pub commit: Commit,
+}
 
 #[derive(Debug)]
 pub struct Repository {
@@ -26,6 +55,7 @@ pub struct Repository {
     store: ObjectStore,
     refs: RefStore,
     line_id: LineId,
+    lock_timeout: Duration,
 }
 
 impl Repository {
@@ -76,7 +106,14 @@ impl Repository {
             store,
             refs,
             line_id,
+            lock_timeout: Duration::ZERO,
         })
+    }
+
+    /// Set how long write commands wait for the writer lock.
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -131,24 +168,112 @@ impl Repository {
         Ok(Some(self.read_commit(head)?))
     }
 
-    pub fn stage_file(&self, relative_path: &str) -> Result<IndexEntry, CoreError> {
-        validate_index_path(relative_path)?;
-        let _lock = WriterLock::acquire(&self.metro_dir)?;
-        self.recover_locked()?;
+    pub fn read_object(&self, id: ObjectId) -> Result<Object, CoreError> {
+        Ok(self.store.read(id)?)
+    }
 
-        let full_path = self.root.join(relative_path);
-        let metadata = fs::symlink_metadata(&full_path)?;
+    pub fn blob_bytes(&self, id: ObjectId) -> Result<Vec<u8>, CoreError> {
+        match self.store.read(id)? {
+            Object::Blob(blob) => Ok(blob.into_bytes()),
+            other => Err(CoreError::CorruptRef(format!(
+                "expected blob, got {:?}: {id}",
+                other.object_type()
+            ))),
+        }
+    }
+
+    // ---------------------------------------------------------------- staging
+
+    pub fn stage_file(&self, relative_path: &str) -> Result<IndexEntry, CoreError> {
+        let relative = worktree::normalize_relative(relative_path)?;
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        let mut index = self.read_index()?;
+        let entry = self.stage_into_index(&mut index, &relative)?;
+        self.write_index(&index)?;
+        Ok(entry)
+    }
+
+    /// Stage files, or directories recursively. Returns the number of staged
+    /// paths. Missing paths are an error (use `add_all_tracked` for deletions).
+    pub fn add_paths(&self, paths: &[String]) -> Result<usize, CoreError> {
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        let mut index = self.read_index()?;
+        let mut count = 0;
+        for path in paths {
+            let relative = worktree::normalize_relative(path)?;
+            let full = self.root.join(&relative);
+            let metadata = match fs::symlink_metadata(&full) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CoreError::PathNotFound(relative))
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if metadata.file_type().is_symlink() {
+                return Err(CoreError::SymlinkUnsupported(relative));
+            }
+            if metadata.is_dir() {
+                for file in worktree::list_files_under(&self.root, &relative)? {
+                    self.stage_into_index(&mut index, &file)?;
+                    count += 1;
+                }
+            } else if metadata.is_file() {
+                self.stage_into_index(&mut index, &relative)?;
+                count += 1;
+            } else {
+                return Err(CoreError::InvalidPath(relative));
+            }
+        }
+        self.write_index(&index)?;
+        Ok(count)
+    }
+
+    /// Stage modifications to tracked files and stage deletions of tracked
+    /// files that no longer exist. Untracked files are never added.
+    pub fn add_all_tracked(&self) -> Result<usize, CoreError> {
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        let mut index = self.read_index()?;
+        let paths: Vec<String> = index.entries().iter().map(|e| e.path.clone()).collect();
+        let mut count = 0;
+        for path in paths {
+            let full = self.root.join(&path);
+            match fs::symlink_metadata(&full) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(CoreError::SymlinkUnsupported(path));
+                }
+                Ok(metadata) if metadata.is_file() => {
+                    self.stage_into_index(&mut index, &path)?;
+                    count += 1;
+                }
+                Ok(_) => return Err(CoreError::InvalidPath(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    index.remove(&path);
+                    count += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.write_index(&index)?;
+        Ok(count)
+    }
+
+    fn stage_into_index(&self, index: &mut Index, relative: &str) -> Result<IndexEntry, CoreError> {
+        validate_index_path(relative)?;
+        let full = self.root.join(relative);
+        let metadata = fs::symlink_metadata(&full)?;
         if metadata.file_type().is_symlink() {
-            return Err(CoreError::NotImplemented("symlink staging"));
+            return Err(CoreError::SymlinkUnsupported(relative.to_owned()));
         }
         if !metadata.is_file() {
-            return Err(CoreError::InvalidPath(relative_path.to_owned()));
+            return Err(CoreError::InvalidPath(relative.to_owned()));
         }
-
-        let contents = fs::read(&full_path)?;
+        let contents = fs::read(&full)?;
         let blob_id = self.store.write(&Object::Blob(Blob::new(contents)))?;
         let entry = IndexEntry::new(
-            relative_path,
+            relative,
             file_mode(&metadata),
             blob_id,
             metadata.len(),
@@ -157,19 +282,105 @@ impl Repository {
             [0; 24],
             0,
         )?;
-
-        let ref_state = self.ref_state()?;
-        let mut index = self.read_index()?;
-        index.head = ref_state.head;
-        index.index_generation = ref_state.generation;
-        index.written_at_ns = now_ns();
         index.upsert(entry.clone());
-        index.write(&self.index_path())?;
         Ok(entry)
     }
 
+    fn write_index(&self, index: &Index) -> Result<(), CoreError> {
+        let ref_state = self.ref_state()?;
+        let mut next = index.clone();
+        next.head = ref_state.head;
+        next.index_generation = ref_state.generation;
+        next.written_at_ns = now_ns();
+        next.write(&self.index_path())?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- status
+
+    pub fn status(&self) -> Result<Status, CoreError> {
+        let head = self.head()?;
+        let index = self.read_index()?;
+        let head_entries = self.head_tree_entries()?;
+
+        let head_map: BTreeMap<&str, ObjectId> = head_entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.blob_id))
+            .collect();
+        let index_map: BTreeMap<&str, &IndexEntry> = index
+            .entries()
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
+
+        let mut staged = Vec::new();
+        let mut paths = BTreeSet::new();
+        paths.extend(head_map.keys().copied());
+        paths.extend(index_map.keys().copied());
+        for path in paths {
+            match (head_map.get(path), index_map.get(path)) {
+                (None, Some(_)) => staged.push(StatusEntry {
+                    path: path.to_owned(),
+                    kind: ChangeKind::Added,
+                }),
+                (Some(_), None) => staged.push(StatusEntry {
+                    path: path.to_owned(),
+                    kind: ChangeKind::Deleted,
+                }),
+                (Some(old), Some(new)) if *old != new.blob_id => staged.push(StatusEntry {
+                    path: path.to_owned(),
+                    kind: ChangeKind::Modified,
+                }),
+                _ => {}
+            }
+        }
+
+        let mut unstaged = Vec::new();
+        for entry in index.entries() {
+            let full = self.root.join(&entry.path);
+            match fs::symlink_metadata(&full) {
+                Ok(metadata) if metadata.is_file() => {
+                    if worktree::hash_file(&full)? != entry.blob_id {
+                        unstaged.push(StatusEntry {
+                            path: entry.path.clone(),
+                            kind: ChangeKind::Modified,
+                        });
+                    }
+                }
+                Ok(_) => unstaged.push(StatusEntry {
+                    path: entry.path.clone(),
+                    kind: ChangeKind::Modified,
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    unstaged.push(StatusEntry {
+                        path: entry.path.clone(),
+                        kind: ChangeKind::Deleted,
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        let untracked = worktree::list_files(&self.root)?
+            .into_iter()
+            .filter(|path| !index_map.contains_key(path.as_str()))
+            .collect();
+
+        Ok(Status {
+            head,
+            staged,
+            unstaged,
+            untracked,
+        })
+    }
+
+    // ---------------------------------------------------------------- commit
+
     pub fn commit(&self, message: &str) -> Result<ObjectId, CoreError> {
-        let _lock = WriterLock::acquire(&self.metro_dir)?;
+        if message.trim().is_empty() {
+            return Err(CoreError::EmptyCommitMessage);
+        }
+        let _lock = self.lock()?;
         self.recover_locked()?;
 
         let ref_state = self.ref_state()?;
@@ -230,8 +441,233 @@ impl Repository {
         Ok(commit_id)
     }
 
+    // ---------------------------------------------------------------- history
+
+    pub fn log(&self, max: usize) -> Result<Vec<LogEntry>, CoreError> {
+        let mut out = Vec::new();
+        let mut current = self.head()?;
+        while !current.is_zero() && out.len() < max {
+            let commit = self.read_commit(current)?;
+            let next = commit.parents().first().copied().unwrap_or(ObjectId::ZERO);
+            out.push(LogEntry {
+                id: current,
+                commit,
+            });
+            current = next;
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_revision(&self, revision: &str) -> Result<ObjectId, CoreError> {
+        let value = revision.trim();
+        if value == "HEAD" || value == "@" {
+            let head = self.head()?;
+            if head.is_zero() {
+                return Err(CoreError::UnbornHead);
+            }
+            return Ok(head);
+        }
+        let value = value.strip_prefix("b3:").unwrap_or(value);
+        if value.is_empty()
+            || value.len() > 64
+            || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(CoreError::InvalidRevision(revision.to_owned()));
+        }
+        let lower = value.to_ascii_lowercase();
+        if lower.len() == 64 {
+            let id = ObjectId::from_hex(&lower)
+                .map_err(|_| CoreError::InvalidRevision(revision.to_owned()))?;
+            if !self.store.exists(id) {
+                return Err(CoreError::RevisionNotFound(revision.to_owned()));
+            }
+            return Ok(id);
+        }
+        if lower.len() < 8 {
+            return Err(CoreError::InvalidRevision(revision.to_owned()));
+        }
+        let matches: Vec<ObjectId> = self
+            .store
+            .list_object_ids()?
+            .into_iter()
+            .filter(|id| id.to_hex().starts_with(&lower))
+            .collect();
+        match matches.len() {
+            1 => Ok(matches[0]),
+            0 => Err(CoreError::RevisionNotFound(revision.to_owned())),
+            _ => Err(CoreError::AmbiguousRevision(revision.to_owned())),
+        }
+    }
+
+    // ----------------------------------------------------------------- trees
+
+    pub fn head_tree_entries(&self) -> Result<Vec<IndexEntry>, CoreError> {
+        match self.head_commit()? {
+            Some(commit) => self.flatten_tree(commit.tree()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn revision_tree_entries(&self, revision: &str) -> Result<Vec<IndexEntry>, CoreError> {
+        let id = self.resolve_revision(revision)?;
+        match self.store.read(id)? {
+            Object::Commit(commit) => self.flatten_tree(commit.tree()),
+            Object::Tree(_) => self.flatten_tree(id),
+            other => Err(CoreError::InvalidRevision(format!(
+                "{revision} is a {:?}, not a tree",
+                other.object_type()
+            ))),
+        }
+    }
+
+    pub fn tree_entries(&self, tree_id: ObjectId) -> Result<Vec<IndexEntry>, CoreError> {
+        self.flatten_tree(tree_id)
+    }
+
+    fn flatten_tree(&self, tree_id: ObjectId) -> Result<Vec<IndexEntry>, CoreError> {
+        let mut entries = Vec::new();
+        flatten_tree(&self.store, tree_id, "", &mut entries)?;
+        Ok(entries)
+    }
+
+    // -------------------------------------------------------------- checkout
+
+    /// Update the working tree and index to match `revision`. The ref is not
+    /// moved. Untracked files are never deleted.
+    pub fn checkout(&self, revision: &str) -> Result<(), CoreError> {
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        let target = self.resolve_revision(revision)?;
+        let target_entries = match self.store.read(target)? {
+            Object::Commit(commit) => self.flatten_tree(commit.tree())?,
+            Object::Tree(_) => self.flatten_tree(target)?,
+            other => {
+                return Err(CoreError::InvalidRevision(format!(
+                    "{revision} is a {:?}, not a commit or tree",
+                    other.object_type()
+                )))
+            }
+        };
+        self.checkout_entries(&target_entries)
+    }
+
+    fn checkout_entries(&self, target_entries: &[IndexEntry]) -> Result<(), CoreError> {
+        let index = self.read_index()?;
+        let target_map: BTreeMap<&str, &IndexEntry> = target_entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
+        let index_map: BTreeMap<&str, &IndexEntry> = index
+            .entries()
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
+
+        for entry in target_entries {
+            if entry.mode == FileMode::Symlink {
+                return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
+            }
+            let full = self.root.join(&entry.path);
+            match fs::symlink_metadata(&full) {
+                Ok(metadata) if metadata.is_file() => {
+                    if let Some(previous) = index_map.get(entry.path.as_str()) {
+                        if worktree::hash_file(&full)? != previous.blob_id {
+                            return Err(CoreError::DirtyWorktree(entry.path.clone()));
+                        }
+                    } else if worktree::hash_file(&full)? != entry.blob_id {
+                        return Err(CoreError::UntrackedConflict(entry.path.clone()));
+                    }
+                }
+                Ok(_) => return Err(CoreError::InvalidPath(entry.path.clone())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        for entry in target_entries {
+            let full = self.root.join(&entry.path);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let bytes = self.blob_bytes(entry.blob_id)?;
+            atomic_write(&full, &bytes)?;
+            apply_mode(&full, entry.mode)?;
+        }
+
+        for entry in index.entries() {
+            if target_map.contains_key(entry.path.as_str()) {
+                continue;
+            }
+            let full = self.root.join(&entry.path);
+            match fs::symlink_metadata(&full) {
+                Ok(metadata) if metadata.is_file() => {
+                    if worktree::hash_file(&full)? != entry.blob_id {
+                        return Err(CoreError::DirtyWorktree(entry.path.clone()));
+                    }
+                }
+                Ok(_) => return Err(CoreError::UntrackedConflict(entry.path.clone())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            match fs::remove_file(&full) {
+                Ok(()) => {
+                    if let Some(parent) = full.parent() {
+                        prune_empty_dirs(&self.root, parent)?;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        let ref_state = self.ref_state()?;
+        let next = Index::new(
+            self.line_id,
+            ref_state.head,
+            ref_state.generation,
+            now_ns(),
+            target_entries.to_vec(),
+        )?;
+        next.write(&self.index_path())?;
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------- reset
+
+    pub fn reset_soft(&self, revision: &str) -> Result<(), CoreError> {
+        self.reset(revision, false)
+    }
+
+    pub fn reset_mixed(&self, revision: &str) -> Result<(), CoreError> {
+        self.reset(revision, true)
+    }
+
+    fn reset(&self, revision: &str, rebuild: bool) -> Result<(), CoreError> {
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        let target = self.resolve_revision(revision)?;
+        let target_commit = self.read_commit(target)?;
+        let ref_state = self.ref_state()?;
+        let entries = if rebuild {
+            self.flatten_tree(target_commit.tree())?
+        } else {
+            self.read_index()?.entries().to_vec()
+        };
+        let next_generation = ref_state
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
+        let next_index = Index::new(self.line_id, target, next_generation, now_ns(), entries)?;
+        next_index.write(&self.index_next_path())?;
+        self.refs.update(ref_state.generation, target)?;
+        atomic_replace(&self.index_next_path(), &self.index_path())?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- recovery
+
     pub fn recover(&self) -> Result<(), CoreError> {
-        let _lock = WriterLock::acquire(&self.metro_dir)?;
+        let _lock = self.lock()?;
         self.recover_locked()
     }
 
@@ -244,6 +680,43 @@ impl Repository {
             &self.index_next_path(),
             self.line_id,
         )
+    }
+
+    /// Rebuild the index from the current ref head. Staged changes are lost.
+    pub fn rebuild_index_from_head(&self) -> Result<(), CoreError> {
+        let _lock = self.lock()?;
+        let ref_state = self.ref_state()?;
+        let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
+        rebuilt.write(&self.index_path())?;
+        Ok(())
+    }
+
+    /// Delete leftover temp files. Returns how many were removed.
+    pub fn prune_temp_files(&self) -> Result<usize, CoreError> {
+        let _lock = self.lock()?;
+        let mut count = 0;
+        for path in self.store.list_temp_files()? {
+            fs::remove_file(path)?;
+            count += 1;
+        }
+        let tmp = self.metro_dir.join("tmp");
+        if tmp.is_dir() {
+            for entry in fs::read_dir(tmp)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    fs::remove_file(entry.path())?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn lock(&self) -> Result<WriterLock, CoreError> {
+        Ok(WriterLock::acquire_timeout(
+            &self.metro_dir,
+            self.lock_timeout,
+        )?)
     }
 
     fn recover_locked(&self) -> Result<(), CoreError> {
@@ -306,8 +779,7 @@ impl Repository {
             return Ok(index);
         }
         let commit = self.read_commit(head)?;
-        let mut entries = Vec::new();
-        flatten_tree(&self.store, commit.tree(), "", &mut entries)?;
+        let entries = self.flatten_tree(commit.tree())?;
         Index::new(self.line_id, head, generation, now_ns(), entries)
     }
 
@@ -332,6 +804,23 @@ fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+fn prune_empty_dirs(root: &Path, start: &Path) -> Result<(), CoreError> {
+    let mut current = start;
+    while current != root && current.starts_with(root) {
+        let mut entries = fs::read_dir(current)?;
+        if entries.next().is_some() {
+            break;
+        }
+        drop(entries);
+        fs::remove_dir(current)?;
+        current = match current.parent() {
+            Some(parent) => parent,
+            None => break,
+        };
+    }
+    Ok(())
 }
 
 fn generate_line_id() -> LineId {
@@ -372,11 +861,33 @@ fn file_mode(_metadata: &fs::Metadata) -> FileMode {
     FileMode::Regular
 }
 
+#[cfg(unix)]
+fn apply_mode(path: &Path, mode: FileMode) -> Result<(), CoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = fs::metadata(path)?;
+    let mut permissions = metadata.permissions();
+    let current = permissions.mode();
+    let next = match mode {
+        FileMode::Executable => current | 0o111,
+        FileMode::Regular => current & !0o111,
+        _ => current,
+    };
+    if next != current {
+        permissions.set_mode(next);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_mode(_path: &Path, _mode: FileMode) -> Result<(), CoreError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metro_domain::{Object, TreeEntryKind};
-    use std::fs;
+    use metro_domain::TreeEntryKind;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -406,6 +917,19 @@ mod tests {
         Repository::init(dir.0.as_path(), "Test", "test@example.com").unwrap()
     }
 
+    fn write(dir: &TestDir, path: &str, contents: &str) {
+        let full = dir.0.join(path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(full, contents.as_bytes()).unwrap();
+    }
+
+    fn commit_files(repo: &Repository, message: &str) -> ObjectId {
+        repo.add_paths(&[".".to_owned()]).unwrap();
+        repo.commit(message).unwrap()
+    }
+
     #[test]
     fn init_and_open() {
         let dir = TestDir::new();
@@ -421,7 +945,7 @@ mod tests {
     fn stage_and_commit() {
         let dir = TestDir::new();
         let repo = init(&dir);
-        fs::write(dir.0.join("hello.txt"), b"hello\n").unwrap();
+        write(&dir, "hello.txt", "hello\n");
         let entry = repo.stage_file("hello.txt").unwrap();
         assert_eq!(entry.path, "hello.txt");
 
@@ -449,10 +973,190 @@ mod tests {
     }
 
     #[test]
+    fn add_directory_recursively() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "src/a.rs", "a");
+        write(&dir, "src/nested/b.rs", "b");
+        let count = repo.add_paths(&["src".to_owned()]).unwrap();
+        assert_eq!(count, 2);
+        let index = repo.read_index().unwrap();
+        assert_eq!(index.entries().len(), 2);
+        assert_eq!(index.entries()[0].path, "src/a.rs");
+    }
+
+    #[test]
+    fn status_reports_staged_unstaged_untracked() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "two\n");
+        commit_files(&repo, "first");
+        write(&dir, "a.txt", "ONE\n");
+        write(&dir, "b.txt", "TWO\n");
+        repo.stage_file("a.txt").unwrap();
+        write(&dir, "c.txt", "new\n");
+
+        let status = repo.status().unwrap();
+        assert_eq!(
+            status.staged,
+            vec![StatusEntry {
+                path: "a.txt".to_owned(),
+                kind: ChangeKind::Modified
+            }]
+        );
+        assert_eq!(
+            status.unstaged,
+            vec![StatusEntry {
+                path: "b.txt".to_owned(),
+                kind: ChangeKind::Modified
+            }]
+        );
+        assert_eq!(status.untracked, vec!["c.txt".to_owned()]);
+    }
+
+    #[test]
+    fn add_all_tracked_stages_deletions_only_for_tracked() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "a");
+        write(&dir, "b.txt", "b");
+        commit_files(&repo, "first");
+        fs::remove_file(dir.0.join("a.txt")).unwrap();
+        write(&dir, "untracked.txt", "u");
+
+        repo.add_all_tracked().unwrap();
+        let index = repo.read_index().unwrap();
+        assert_eq!(index.entries().len(), 1);
+        assert_eq!(index.entries()[0].path, "b.txt");
+        assert!(!index.entries().iter().any(|e| e.path == "untracked.txt"));
+    }
+
+    #[test]
+    fn checkout_restores_files_and_keeps_untracked() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        commit_files(&repo, "second");
+
+        write(&dir, "keep.txt", "keep\n");
+        repo.checkout(&first.to_hex()).unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(
+            fs::read_to_string(dir.0.join("keep.txt")).unwrap(),
+            "keep\n"
+        );
+    }
+
+    #[test]
+    fn checkout_refuses_dirty_tracked_file() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        commit_files(&repo, "second");
+        write(&dir, "a.txt", "dirty\n");
+
+        assert!(matches!(
+            repo.checkout(&first.to_hex()),
+            Err(CoreError::DirtyWorktree(_))
+        ));
+    }
+
+    #[test]
+    fn checkout_refuses_to_delete_dirty_file() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        fs::remove_file(dir.0.join("a.txt")).unwrap();
+        repo.add_all_tracked().unwrap();
+        let second = repo.commit("second").unwrap();
+
+        let first = repo.log(10).unwrap()[1].id;
+        repo.checkout(&first.to_hex()).unwrap();
+        assert!(dir.0.join("a.txt").is_file());
+        write(&dir, "a.txt", "dirty\n");
+
+        assert!(matches!(
+            repo.checkout(&second.to_hex()),
+            Err(CoreError::DirtyWorktree(_))
+        ));
+        assert!(dir.0.join("a.txt").is_file());
+    }
+
+    #[test]
+    fn reset_soft_keeps_index_entries() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        commit_files(&repo, "second");
+
+        repo.reset_soft(&first.to_hex()).unwrap();
+        assert_eq!(repo.head().unwrap(), first);
+        let index = repo.read_index().unwrap();
+        assert_eq!(index.head, first);
+        let status = repo.status().unwrap();
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.staged[0].kind, ChangeKind::Modified);
+    }
+
+    #[test]
+    fn reset_mixed_rebuilds_index() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        commit_files(&repo, "second");
+
+        repo.reset_mixed(&first.to_hex()).unwrap();
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty());
+        assert_eq!(status.unstaged.len(), 1);
+        assert_eq!(status.unstaged[0].kind, ChangeKind::Modified);
+    }
+
+    #[test]
+    fn resolves_short_revisions() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        let hex = first.to_hex();
+        assert_eq!(repo.resolve_revision(&hex[..12]).unwrap(), first);
+        assert_eq!(repo.resolve_revision("HEAD").unwrap(), first);
+        assert!(matches!(
+            repo.resolve_revision(&hex[..4]),
+            Err(CoreError::InvalidRevision(_))
+        ));
+    }
+
+    #[test]
+    fn log_walks_parents() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        let second = commit_files(&repo, "second");
+
+        let entries = repo.log(10).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, second);
+        assert_eq!(entries[1].id, first);
+    }
+
+    #[test]
     fn rebuilds_index_from_tree() {
         let dir = TestDir::new();
         let repo = init(&dir);
-        fs::write(dir.0.join("hello.txt"), b"hello\n").unwrap();
+        write(&dir, "hello.txt", "hello\n");
         repo.stage_file("hello.txt").unwrap();
         let commit_id = repo.commit("first").unwrap();
         fs::remove_file(repo.index_path()).unwrap();
@@ -469,13 +1173,13 @@ mod tests {
     fn applies_matching_index_next() {
         let dir = TestDir::new();
         let repo = init(&dir);
-        fs::write(dir.0.join("hello.txt"), b"hello\n").unwrap();
+        write(&dir, "hello.txt", "hello\n");
         repo.stage_file("hello.txt").unwrap();
-        let commit_id = repo.commit("first").unwrap();
+        repo.commit("first").unwrap();
 
         let ref_state = repo.ref_state().unwrap();
         let mut index = repo.read_index().unwrap();
-        index.head = commit_id;
+        index.head = ref_state.head;
         index.index_generation = ref_state.generation + 1;
         index.written_at_ns = now_ns();
         index.write(&repo.index_next_path()).unwrap();
@@ -499,7 +1203,7 @@ mod tests {
     fn discards_index_next_when_ref_not_updated() {
         let dir = TestDir::new();
         let repo = init(&dir);
-        fs::write(dir.0.join("hello.txt"), b"hello\n").unwrap();
+        write(&dir, "hello.txt", "hello\n");
         repo.stage_file("hello.txt").unwrap();
         repo.commit("first").unwrap();
 

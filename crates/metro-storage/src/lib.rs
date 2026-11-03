@@ -343,6 +343,30 @@ pub struct WriterLock {
 
 impl WriterLock {
     pub fn acquire(metro_dir: &Path) -> Result<Self, StorageError> {
+        Self::acquire_timeout(metro_dir, std::time::Duration::ZERO)
+    }
+
+    /// Try to take the lock, retrying until `timeout` elapses.
+    pub fn acquire_timeout(
+        metro_dir: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<Self, StorageError> {
+        let start = std::time::Instant::now();
+        loop {
+            match Self::try_acquire(metro_dir) {
+                Ok(lock) => return Ok(lock),
+                Err(StorageError::LockBusy) => {
+                    if start.elapsed() >= timeout {
+                        return Err(StorageError::LockBusy);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn try_acquire(metro_dir: &Path) -> Result<Self, StorageError> {
         let locks = metro_dir.join("locks");
         fs::create_dir_all(&locks)?;
         let path = locks.join("write.lock");

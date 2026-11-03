@@ -55,9 +55,9 @@ metro-format ─────────┘
 2. `metro-storage` の object write/read/fsync/writer lock（完了）
 3. `metro-core` の init / ref / index / commit pipeline / index.next（完了）
 4. `metro-core` の fsck / 状態ベース crash test / fault injection（完了）
-5. `metro-cli` の最小コマンド（次）
-6. status / log / diff / show / checkout / reset
-7. 実プロセス kill / Linux / ARM64 実機検証
+5. `metro-cli` の全 v0.1 コマンド（完了）
+6. status / log / diff / show / checkout / reset（完了）
+7. 実プロセス kill / Linux / ARM64 実機検証（未）
 
 ## 5. 禁止事項
 

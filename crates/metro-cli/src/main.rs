@@ -1,15 +1,980 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
+
+use metro_core::{
+    unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, LogEntry, Repository,
+    Status, StatusEntry,
+};
+use metro_domain::{Commit, Object, ObjectId};
+
+const EXIT_OK: u8 = 0;
+const EXIT_GENERAL: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+const EXIT_INTEGRITY: u8 = 3;
+const EXIT_RETRYABLE: u8 = 4;
+
+const USAGE: &str = "\
+usage: metro [options] <command> [args]
+
+options:
+  --repo <path>        repository root or a path inside it
+  --json               machine-readable output
+  --quiet              suppress progress output
+  --no-color           accepted for compatibility
+  --lock-timeout <sec> writer lock wait (default 5)
+
+commands:
+  init [<dir>]
+  add <path>... | add -A
+  commit -m <msg>
+  status [--short]
+  log [-n <count>] [--oneline]
+  diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
+  show <rev>
+  checkout <rev>
+  reset --soft|--mixed <rev>
+  fsck [--rebuild-index] [--prune-temp]";
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        None | Some("--version") | Some("-V") => {
-            println!("metro {}", metro_core::VERSION);
-            ExitCode::SUCCESS
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            report_error(&error);
+            ExitCode::from(error.exit_code())
         }
-        Some(command) => {
-            eprintln!("metro: scaffold only; command not implemented: {command}");
-            ExitCode::from(2)
+    }
+}
+
+enum CliError {
+    Usage(String),
+    Core(CoreError),
+}
+
+impl From<CoreError> for CliError {
+    fn from(value: CoreError) -> Self {
+        Self::Core(value)
+    }
+}
+
+impl CliError {
+    fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) => EXIT_USAGE,
+            Self::Core(error) => {
+                if error.is_retryable() {
+                    EXIT_RETRYABLE
+                } else if error.is_integrity() {
+                    EXIT_INTEGRITY
+                } else {
+                    EXIT_GENERAL
+                }
+            }
         }
+    }
+}
+
+fn report_error(error: &CliError) {
+    match error {
+        CliError::Usage(message) => eprintln!("metro: {message}\n\n{USAGE}"),
+        CliError::Core(error) => eprintln!("metro: {error}"),
+    }
+}
+
+fn usage(message: impl Into<String>) -> CliError {
+    CliError::Usage(message.into())
+}
+
+fn run() -> Result<u8, CliError> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut global = Global::default();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--repo" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| usage("--repo requires a path"))?;
+                global.repo = Some(PathBuf::from(value));
+            }
+            "--json" => global.json = true,
+            "--quiet" => global.quiet = true,
+            "--no-color" => {}
+            "--lock-timeout" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| usage("--lock-timeout requires seconds"))?;
+                let seconds: f64 = value
+                    .parse()
+                    .map_err(|_| usage("--lock-timeout must be a number"))?;
+                global.lock_timeout = Duration::from_secs_f64(seconds.max(0.0));
+            }
+            "--version" | "-V" => {
+                println!("metro {}", metro_core::VERSION);
+                return Ok(EXIT_OK);
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(EXIT_OK);
+            }
+            "--" => {
+                index += 1;
+                break;
+            }
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown global option: {value}")));
+            }
+            _ => break,
+        }
+        index += 1;
+    }
+
+    let command = match args.get(index) {
+        Some(command) => command.clone(),
+        None => {
+            println!("{USAGE}");
+            return Ok(EXIT_USAGE);
+        }
+    };
+    index += 1;
+    let rest = &args[index..];
+
+    match command.as_str() {
+        "init" => cmd_init(&global, rest),
+        "add" => cmd_add(&global, rest),
+        "commit" => cmd_commit(&global, rest),
+        "status" => cmd_status(&global, rest),
+        "log" => cmd_log(&global, rest),
+        "diff" => cmd_diff(&global, rest),
+        "show" => cmd_show(&global, rest),
+        "checkout" => cmd_checkout(&global, rest),
+        "reset" => cmd_reset(&global, rest),
+        "fsck" => cmd_fsck(&global, rest),
+        other => Err(usage(format!("unknown command: {other}"))),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Global {
+    repo: Option<PathBuf>,
+    json: bool,
+    quiet: bool,
+    lock_timeout: Duration,
+}
+
+impl Default for Global {
+    fn default() -> Self {
+        Self {
+            repo: None,
+            json: false,
+            quiet: false,
+            lock_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl Global {
+    fn open(&self) -> Result<Repository, CliError> {
+        let root = match &self.repo {
+            Some(path) => discover_root(path)?,
+            None => {
+                let cwd = std::env::current_dir().map_err(CoreError::from)?;
+                discover_root(&cwd)?
+            }
+        };
+        Ok(Repository::open(root)?.with_lock_timeout(self.lock_timeout))
+    }
+}
+
+fn discover_root(start: &Path) -> Result<PathBuf, CliError> {
+    let mut current = if start.is_file() {
+        start.parent().unwrap_or(start).to_path_buf()
+    } else {
+        start.to_path_buf()
+    };
+    if current.join(".metro").is_dir() {
+        return Ok(current);
+    }
+    loop {
+        if current.join(".metro").is_dir() {
+            return Ok(current);
+        }
+        match current.parent() {
+            Some(parent) => current = parent.to_path_buf(),
+            None => {
+                return Err(CoreError::NotInitialized.into());
+            }
+        }
+    }
+}
+
+fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    if args.len() > 1 {
+        return Err(usage("init takes at most one directory"));
+    }
+    let target = match args.first() {
+        Some(path) => PathBuf::from(path),
+        None => match &global.repo {
+            Some(path) => path.clone(),
+            None => std::env::current_dir().map_err(CoreError::from)?,
+        },
+    };
+    let name = std::env::var("METRO_USER_NAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("USERNAME").ok())
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "metro user".to_owned());
+    let email = std::env::var("METRO_USER_EMAIL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("{name}@localhost"));
+    Repository::init(&target, name, email)?;
+    if !global.quiet {
+        println!("Initialized empty metro repository in {}", target.display());
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    if args.is_empty() {
+        return Err(usage("add requires <path>... or -A"));
+    }
+    let repo = global.open()?;
+    if args.len() == 1 && args[0] == "-A" {
+        let count = repo.add_all_tracked()?;
+        if !global.quiet {
+            println!("staged {count} tracked path(s)");
+        }
+        return Ok(EXIT_OK);
+    }
+    if args.iter().any(|arg| arg == "-A") {
+        return Err(usage("-A cannot be combined with explicit paths"));
+    }
+    let count = repo.add_paths(args)?;
+    if !global.quiet {
+        println!("staged {count} path(s)");
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut message = None;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-m" => {
+                index += 1;
+                message = args.get(index).cloned();
+                if message.is_none() {
+                    return Err(usage("-m requires a message"));
+                }
+            }
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown commit option: {other}"))),
+        }
+        index += 1;
+    }
+    let message = message.ok_or_else(|| usage("commit requires -m <msg>"))?;
+    let repo = global.open()?;
+    let id = repo.commit(&message)?;
+    let subject = message.lines().next().unwrap_or("").trim();
+    if json {
+        println!(
+            "{{\"commit\":\"{}\",\"subject\":{}}}",
+            id,
+            json_string(subject)
+        );
+    } else {
+        println!("[central {}] {subject}", short_id(id));
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_status(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut short = false;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--short" | "-s" => short = true,
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown status option: {other}"))),
+        }
+    }
+    let repo = global.open()?;
+    let status = repo.status()?;
+    if json {
+        print_status_json(&status);
+    } else if short {
+        print_status_short(&status);
+    } else {
+        print_status_long(&status);
+    }
+    Ok(EXIT_OK)
+}
+
+fn print_status_json(status: &Status) {
+    let head = if status.head.is_zero() {
+        "null".to_owned()
+    } else {
+        json_string(&status.head.to_string())
+    };
+    println!(
+        "{{\"line\":\"central\",\"head\":{},\"staged\":{},\"unstaged\":{},\"untracked\":{}}}",
+        head,
+        json_entries(&status.staged),
+        json_entries(&status.unstaged),
+        json_paths(&status.untracked)
+    );
+}
+
+fn json_entries(entries: &[StatusEntry]) -> String {
+    let items: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{{\"path\":{},\"status\":\"{}\"}}",
+                json_string(&entry.path),
+                kind_name(entry.kind)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+fn json_paths(paths: &[String]) -> String {
+    let items: Vec<String> = paths.iter().map(|path| json_string(path)).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn kind_name(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "added",
+        ChangeKind::Modified => "modified",
+        ChangeKind::Deleted => "deleted",
+    }
+}
+
+fn print_status_long(status: &Status) {
+    println!("On line central\n");
+    if status.head.is_zero() {
+        println!("No commits yet\n");
+    }
+    if !status.staged.is_empty() {
+        println!("Changes to be committed:");
+        for entry in &status.staged {
+            println!(
+                "  {:<10} {}",
+                format!("{}:", kind_name(entry.kind)),
+                entry.path
+            );
+        }
+        println!();
+    }
+    if !status.unstaged.is_empty() {
+        println!("Changes not staged for commit:");
+        for entry in &status.unstaged {
+            println!(
+                "  {:<10} {}",
+                format!("{}:", kind_name(entry.kind)),
+                entry.path
+            );
+        }
+        println!();
+    }
+    if !status.untracked.is_empty() {
+        println!("Untracked files:");
+        for path in &status.untracked {
+            println!("  {path}");
+        }
+        println!();
+    }
+    if status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty() {
+        println!("nothing to commit, working tree clean");
+    }
+}
+
+fn print_status_short(status: &Status) {
+    for entry in &status.staged {
+        let code = match entry.kind {
+            ChangeKind::Added => "A ",
+            ChangeKind::Modified => "M ",
+            ChangeKind::Deleted => "D ",
+        };
+        println!("{code} {}", entry.path);
+    }
+    for entry in &status.unstaged {
+        let code = match entry.kind {
+            ChangeKind::Added => " A",
+            ChangeKind::Modified => " M",
+            ChangeKind::Deleted => " D",
+        };
+        println!("{code} {}", entry.path);
+    }
+    for path in &status.untracked {
+        println!("?? {path}");
+    }
+}
+
+fn cmd_log(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut limit = 20usize;
+    let mut oneline = false;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-n" | "--max-count" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| usage("-n requires a number"))?;
+                limit = value.parse().map_err(|_| usage("-n must be a number"))?;
+            }
+            "--oneline" => oneline = true,
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown log option: {other}"))),
+        }
+        index += 1;
+    }
+    let repo = global.open()?;
+    let entries = repo.log(limit)?;
+    if json {
+        print_log_json(&entries);
+    } else {
+        for (position, entry) in entries.iter().enumerate() {
+            if oneline {
+                let subject = entry.commit.message().lines().next().unwrap_or("").trim();
+                println!("{} {subject}", short_id(entry.id));
+            } else {
+                if position > 0 {
+                    println!();
+                }
+                print_commit(&entry.id, &entry.commit);
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn print_log_json(entries: &[LogEntry]) {
+    let items: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{{\"id\":{},\"parents\":{},\"author\":{},\"committer\":{},\"message\":{},\"tree\":{}}}",
+                json_string(&entry.id.to_string()),
+                json_ids(entry.commit.parents()),
+                json_identity(&entry.commit.author().name, &entry.commit.author().email),
+                json_identity(
+                    &entry.commit.committer().name,
+                    &entry.commit.committer().email
+                ),
+                json_string(entry.commit.message()),
+                json_string(&entry.commit.tree().to_string())
+            )
+        })
+        .collect();
+    println!("{{\"commits\":[{}]}}", items.join(","));
+}
+
+fn json_ids(ids: &[ObjectId]) -> String {
+    let items: Vec<String> = ids.iter().map(|id| json_string(&id.to_string())).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn json_identity(name: &str, email: &str) -> String {
+    format!(
+        "{{\"name\":{},\"email\":{}}}",
+        json_string(name),
+        json_string(email)
+    )
+}
+
+fn print_commit(id: &ObjectId, commit: &Commit) {
+    println!("commit {id}");
+    if !commit.parents().is_empty() {
+        for parent in commit.parents() {
+            println!("parent {parent}");
+        }
+    }
+    println!("tree {}", commit.tree());
+    println!(
+        "Author: {} <{}>",
+        commit.author().name,
+        commit.author().email
+    );
+    println!(
+        "Date:   {}",
+        format_time(commit.author().timestamp_ns, commit.author().tz_offset_min)
+    );
+    println!();
+    for line in commit.message().lines() {
+        println!("    {line}");
+    }
+}
+
+fn cmd_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut positionals = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown show option: {value}")))
+            }
+            value => positionals.push(value.to_owned()),
+        }
+    }
+    let revision = match positionals.len() {
+        1 => positionals.remove(0),
+        0 => return Err(usage("show requires a revision")),
+        _ => return Err(usage("show takes exactly one revision")),
+    };
+    let repo = global.open()?;
+    let id = repo.resolve_revision(&revision)?;
+    match repo.read_object(id)? {
+        Object::Commit(commit) => {
+            if json {
+                println!(
+                    "{{\"type\":\"commit\",\"id\":{},\"parents\":{},\"tree\":{},\"author\":{},\"committer\":{},\"message\":{}}}",
+                    json_string(&id.to_string()),
+                    json_ids(commit.parents()),
+                    json_string(&commit.tree().to_string()),
+                    json_identity(&commit.author().name, &commit.author().email),
+                    json_identity(&commit.committer().name, &commit.committer().email),
+                    json_string(commit.message())
+                );
+            } else {
+                print_commit(&id, &commit);
+            }
+        }
+        Object::Tree(tree) => {
+            if json {
+                let items: Vec<String> = tree
+                    .entries()
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "{{\"name\":{},\"mode\":\"{:o}\",\"kind\":\"{}\",\"id\":{}}}",
+                            json_string(&entry.name),
+                            entry.mode.as_u32(),
+                            match entry.kind {
+                                metro_domain::TreeEntryKind::Blob => "blob",
+                                metro_domain::TreeEntryKind::Tree => "tree",
+                            },
+                            json_string(&entry.id.to_string())
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"type\":\"tree\",\"id\":{},\"entries\":[{}]}}",
+                    json_string(&id.to_string()),
+                    items.join(",")
+                );
+            } else {
+                println!("tree {id}");
+                for entry in tree.entries().iter() {
+                    println!(
+                        "{:06o} {} {}",
+                        entry.mode.as_u32(),
+                        match entry.kind {
+                            metro_domain::TreeEntryKind::Blob => "blob",
+                            metro_domain::TreeEntryKind::Tree => "tree",
+                        },
+                        entry.name
+                    );
+                }
+            }
+        }
+        Object::Blob(blob) => {
+            let bytes = blob.bytes();
+            if json {
+                println!(
+                    "{{\"type\":\"blob\",\"id\":{},\"size\":{}}}",
+                    json_string(&id.to_string()),
+                    bytes.len()
+                );
+            } else if is_binary(bytes) {
+                println!("blob {id} ({} bytes, binary)", bytes.len());
+            } else {
+                print!("{}", String::from_utf8_lossy(bytes));
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_checkout(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let revision = match args {
+        [value] => value.clone(),
+        [] => return Err(usage("checkout requires a revision")),
+        _ => return Err(usage("checkout takes exactly one revision")),
+    };
+    let repo = global.open()?;
+    repo.checkout(&revision)?;
+    if !global.quiet {
+        println!("switched working tree to {revision}");
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_reset(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut mode = None;
+    let mut revision = None;
+    for arg in args {
+        match arg.as_str() {
+            "--soft" => mode = Some("soft"),
+            "--mixed" => mode = Some("mixed"),
+            "--hard" => return Err(usage("--hard is not supported in v0.1")),
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown reset option: {value}")))
+            }
+            value => {
+                if revision.is_some() {
+                    return Err(usage("reset takes exactly one revision"));
+                }
+                revision = Some(value.to_owned());
+            }
+        }
+    }
+    let mode = mode.ok_or_else(|| usage("reset requires --soft or --mixed"))?;
+    let revision = revision.ok_or_else(|| usage("reset requires a revision"))?;
+    let repo = global.open()?;
+    match mode {
+        "soft" => repo.reset_soft(&revision)?,
+        _ => repo.reset_mixed(&revision)?,
+    }
+    if !global.quiet {
+        println!("reset ({mode}) to {revision}");
+    }
+    Ok(EXIT_OK)
+}
+
+enum Side {
+    Head,
+    Index,
+    Revision(String),
+    Worktree,
+}
+
+fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut staged = false;
+    let mut positionals = Vec::new();
+    let mut filters = Vec::new();
+    let mut after_separator = false;
+    for arg in args {
+        if after_separator {
+            filters.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--staged" | "--cached" => staged = true,
+            "--" => after_separator = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown diff option: {value}")))
+            }
+            value => positionals.push(value.to_owned()),
+        }
+    }
+    if positionals.len() > 2 {
+        return Err(usage("diff takes at most two revisions"));
+    }
+    if staged && !positionals.is_empty() {
+        return Err(usage("--staged cannot be combined with revisions"));
+    }
+
+    let repo = global.open()?;
+    let (left, right, left_label, right_label) = match positionals.len() {
+        0 if staged => (
+            Side::Head,
+            Side::Index,
+            "HEAD".to_owned(),
+            "index".to_owned(),
+        ),
+        0 => (
+            Side::Index,
+            Side::Worktree,
+            "index".to_owned(),
+            "worktree".to_owned(),
+        ),
+        1 => {
+            let revision = positionals[0].clone();
+            (
+                Side::Revision(revision.clone()),
+                Side::Worktree,
+                revision,
+                "worktree".to_owned(),
+            )
+        }
+        _ => {
+            let left = positionals[0].clone();
+            let right = positionals[1].clone();
+            (
+                Side::Revision(left.clone()),
+                Side::Revision(right.clone()),
+                left,
+                right,
+            )
+        }
+    };
+
+    let left_map = side_map(&repo, &left)?;
+    let right_map = side_map(&repo, &right)?;
+    let mut printed = 0;
+    for path in union_keys(&left_map, &right_map) {
+        if !filters.is_empty() && !filters.iter().any(|filter| matches_filter(&path, filter)) {
+            continue;
+        }
+        let old = left_map.get(&path).map(Vec::as_slice).unwrap_or(b"");
+        let new = right_map.get(&path).map(Vec::as_slice).unwrap_or(b"");
+        if old == new {
+            continue;
+        }
+        let old_label = format!("{left_label}/{path}");
+        let new_label = format!("{right_label}/{path}");
+        match unified_diff(&old_label, &new_label, old, new, 3) {
+            DiffOutput::Text(text) => {
+                if !text.is_empty() {
+                    print!("{text}");
+                    printed += 1;
+                }
+            }
+            DiffOutput::Binary => {
+                println!("Binary files {old_label} and {new_label} differ");
+                printed += 1;
+            }
+            DiffOutput::TooLarge => {
+                println!("File {old_label} is too large to diff");
+                printed += 1;
+            }
+        }
+    }
+    if printed == 0 && !global.quiet {
+        // no output for a clean diff, matching common VCS behaviour
+    }
+    Ok(EXIT_OK)
+}
+
+fn side_map(repo: &Repository, side: &Side) -> Result<BTreeMap<String, Vec<u8>>, CliError> {
+    let entries: Vec<IndexEntry> = match side {
+        Side::Head => repo.head_tree_entries()?,
+        Side::Index => repo.read_index()?.entries().to_vec(),
+        Side::Revision(revision) => repo.revision_tree_entries(revision)?,
+        Side::Worktree => {
+            let mut map = BTreeMap::new();
+            for path in metro_core::worktree::list_files(repo.root())? {
+                let full = repo.root().join(&path);
+                let metadata = std::fs::symlink_metadata(&full).map_err(CoreError::from)?;
+                if metadata.file_type().is_symlink() {
+                    return Err(CoreError::SymlinkUnsupported(path).into());
+                }
+                let bytes = std::fs::read(&full).map_err(CoreError::from)?;
+                map.insert(path, bytes);
+            }
+            return Ok(map);
+        }
+    };
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        map.insert(entry.path, repo.blob_bytes(entry.blob_id)?);
+    }
+    Ok(map)
+}
+
+fn union_keys(left: &BTreeMap<String, Vec<u8>>, right: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    let mut keys: Vec<String> = left.keys().chain(right.keys()).cloned().collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn matches_filter(path: &str, filter: &str) -> bool {
+    if path == filter {
+        return true;
+    }
+    path.strip_prefix(filter)
+        .map(|rest| rest.starts_with('/'))
+        .unwrap_or(false)
+}
+
+fn cmd_fsck(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut rebuild = false;
+    let mut prune = false;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--rebuild-index" => rebuild = true,
+            "--prune-temp" => prune = true,
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown fsck option: {other}"))),
+        }
+    }
+    let repo = global.open()?;
+    if prune {
+        let removed = repo.prune_temp_files()?;
+        if !global.quiet {
+            eprintln!("removed {removed} temp file(s)");
+        }
+    }
+    if rebuild {
+        repo.rebuild_index_from_head()?;
+        if !global.quiet {
+            eprintln!("rebuilt index from HEAD");
+        }
+    }
+    let report = repo.fsck()?;
+    if json {
+        print_fsck_json(&report);
+    } else {
+        print_fsck_text(&report);
+    }
+    if report.ok() {
+        Ok(EXIT_OK)
+    } else {
+        Ok(EXIT_INTEGRITY)
+    }
+}
+
+fn print_fsck_text(report: &FsckReport) {
+    for issue in &report.errors {
+        println!("error: {} ({})", issue.message, issue.code);
+    }
+    for warning in &report.warnings {
+        println!("warning: {warning}");
+    }
+    for id in &report.unreachable {
+        println!("unreachable: {id}");
+    }
+    println!(
+        "{} error(s), {} warning(s), {} unreachable object(s)",
+        report.errors.len(),
+        report.warnings.len(),
+        report.unreachable.len()
+    );
+}
+
+fn print_fsck_json(report: &FsckReport) {
+    let errors: Vec<String> = report
+        .errors
+        .iter()
+        .map(|issue| {
+            format!(
+                "{{\"code\":{},\"message\":{}}}",
+                json_string(&issue.code),
+                json_string(&issue.message)
+            )
+        })
+        .collect();
+    let warnings: Vec<String> = report
+        .warnings
+        .iter()
+        .map(|value| json_string(value))
+        .collect();
+    let unreachable: Vec<String> = report
+        .unreachable
+        .iter()
+        .map(|id| json_string(&id.to_string()))
+        .collect();
+    println!(
+        "{{\"ok\":{},\"errors\":[{}],\"warnings\":[{}],\"unreachable\":[{}]}}",
+        report.ok(),
+        errors.join(","),
+        warnings.join(","),
+        unreachable.join(",")
+    );
+}
+
+fn short_id(id: ObjectId) -> String {
+    id.to_hex()[..8].to_owned()
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    let sniff = bytes.len().min(8_000);
+    bytes[..sniff].contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            value if (value as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", value as u32));
+            }
+            value => out.push(value),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_time(timestamp_ns: i64, tz_offset_min: i32) -> String {
+    let seconds = timestamp_ns.div_euclid(1_000_000_000) + i64::from(tz_offset_min) * 60;
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let sign = if tz_offset_min < 0 { '-' } else { '+' };
+    let offset = tz_offset_min.abs();
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{sign}{:02}{:02}",
+        remainder / 3_600,
+        (remainder % 3_600) / 60,
+        remainder % 60,
+        offset / 60,
+        offset % 60
+    )
+}
+
+/// Howard Hinnant's civil_from_days.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_epoch() {
+        assert_eq!(format_time(0, 0), "1970-01-01T00:00:00+0000");
+    }
+
+    #[test]
+    fn formats_offset() {
+        assert_eq!(format_time(0, 540), "1970-01-01T09:00:00+0900");
+    }
+
+    #[test]
+    fn escapes_json() {
+        assert_eq!(json_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+
+    #[test]
+    fn filters_match_directory_prefix() {
+        assert!(matches_filter("a/b.txt", "a"));
+        assert!(!matches_filter("ab/b.txt", "a"));
+        assert!(matches_filter("a/b.txt", "a/b.txt"));
     }
 }
