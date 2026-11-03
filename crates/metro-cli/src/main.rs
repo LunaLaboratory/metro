@@ -35,7 +35,7 @@ commands:
   log [-n <count>] [--oneline]
   diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
   show <rev>
-  checkout <rev>
+  checkout [--force] <rev>
   reset --soft|--mixed <rev>
   fsck [--rebuild-index] [--prune-temp]
   recover";
@@ -747,17 +747,41 @@ fn cmd_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
 }
 
 fn cmd_checkout(global: &Global, args: &[String]) -> Result<u8, CliError> {
-    let revision = match args {
-        [value] => value.clone(),
-        [] => return Err(usage("checkout requires a revision")),
-        _ => return Err(usage("checkout takes exactly one revision")),
-    };
+    let mut force = false;
+    let mut revision = None;
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown checkout option: {value}")))
+            }
+            value => {
+                if revision.is_some() {
+                    return Err(usage("checkout takes exactly one revision"));
+                }
+                revision = Some(value.to_owned());
+            }
+        }
+    }
+    let revision = revision.ok_or_else(|| usage("checkout requires a revision"))?;
     let repo = global.open()?;
-    repo.checkout(&revision)?;
+    if force {
+        repo.checkout_force(&revision)?;
+    } else {
+        repo.checkout(&revision)?;
+    }
     if global.json {
-        println!("{{\"checkout\":{}}}", json_string(&revision));
+        println!(
+            "{{\"checkout\":{},\"force\":{}}}",
+            json_string(&revision),
+            force
+        );
     } else if !global.quiet {
-        println!("switched working tree to {revision}");
+        if force {
+            println!("switched working tree to {revision} (forced)");
+        } else {
+            println!("switched working tree to {revision}");
+        }
     }
     Ok(EXIT_OK)
 }

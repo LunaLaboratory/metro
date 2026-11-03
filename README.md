@@ -72,7 +72,7 @@ metro status [--short] [--json]
 metro log [-n <count>] [--oneline]
 metro diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
 metro show <rev>
-metro checkout <rev>
+metro checkout [--force] <rev>
 metro reset --soft|--mixed <rev>
 metro fsck [--rebuild-index] [--prune-temp]
 metro recover

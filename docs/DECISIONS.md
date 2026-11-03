@@ -21,9 +21,9 @@
 
 ---
 
-## 2. v0.1.x の決議（D1–D4 決定済み、D5–D6 待ち）
+## 2. v0.1.x の決議（D1–D4, D3a 決定済み、D5–D6 待ち）
 
-> 2026-11-04: D1–D4 は推奨案で確定した。以下は決定の記録。D5–D6 は引き続き決議待ち。
+> 2026-11-04: D1–D4 と D3a は推奨案で確定した。以下は決定の記録。D5–D6 は引き続き決議待ち。
 
 ### D1. 電源断試験の合格条件（決定済み）
 
@@ -47,13 +47,13 @@
 - `--force` は v0.2。
 - 実装: `Repository::checkout_entries` で mutation 前に検査。テスト追加済み。
 
-### D3a. `checkout --force` を v0.1.x に前倒しするか（新規・決議待ち）
+### D3a. `checkout --force` の前倒し（決定済み）
 
-- 背景: D3 で staged 変更を拒否すると、古い rev へ checkout した後に HEAD へ戻る手段がなくなる（`reset --mixed` 後も worktree が古いまま）。
-- 選択肢:
-  - (a) `checkout --force` を v0.1.x に追加。staged / dirty を明示的に上書きするが、untracked は削除しない
-  - (b) v0.2 まで待ち、v0.1 では手動復旧のみ
-- 推奨: **(a)**。明示フラグ付きなら安全性を保てる。
+- 背景: D3 で staged 変更を拒否すると、古い rev へ checkout した後に HEAD へ戻る手段がなくなる。
+- **決定（2026-11-04）**: `checkout --force` を v0.1.x に追加する。
+  - staged / dirty な tracked file を明示的に上書きする。
+  - **untracked file は削除も上書きもしない**（`UntrackedConflict` は `--force` でも拒否）。
+- 実装: `Repository::checkout_force` / `metro checkout --force`。テスト追加済み。
 
 ### D4. 性能目標（決定済み）
 
@@ -138,7 +138,7 @@
 
 | 期限 | 決議 |
 |---|---|
-| v0.1.x 着手前 | D1, D2, D3, D4（**2026-11-04 決定済み**） |
+| v0.1.x 着手前 | D1, D2, D3, D3a, D4（**2026-11-04 決定済み**） |
 | v0.1.x 完了前 | D5, D6 |
 | v0.2 設計前 | D7, D8, D9, D10 |
 | v0.3 設計前 | D11, D12 |

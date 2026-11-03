@@ -155,6 +155,29 @@ fn json_init_and_add_are_machine_readable() {
 }
 
 #[test]
+fn checkout_force_overwrites_staged_changes() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    fs::write(dir.path().join("a.txt"), b"staged\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+
+    let output = metro(&dir, &["checkout", "HEAD"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("staged changes"));
+
+    let output = metro(&dir, &["checkout", "--force", "HEAD"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\n"
+    );
+}
+
+#[test]
 fn usage_errors_exit_two() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

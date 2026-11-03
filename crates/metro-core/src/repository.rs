@@ -593,6 +593,16 @@ impl Repository {
     /// Update the working tree and index to match `revision`. The ref is not
     /// moved. Untracked files are never deleted.
     pub fn checkout(&self, revision: &str) -> Result<(), CoreError> {
+        self.checkout_inner(revision, false)
+    }
+
+    /// Checkout that overwrites staged and dirty tracked files explicitly.
+    /// Untracked files are still never deleted or overwritten.
+    pub fn checkout_force(&self, revision: &str) -> Result<(), CoreError> {
+        self.checkout_inner(revision, true)
+    }
+
+    fn checkout_inner(&self, revision: &str, force: bool) -> Result<(), CoreError> {
         let _lock = self.lock()?;
         self.recover_locked()?;
         let target = self.resolve_revision(revision)?;
@@ -606,10 +616,14 @@ impl Repository {
                 )))
             }
         };
-        self.checkout_entries(&target_entries)
+        self.checkout_entries(&target_entries, force)
     }
 
-    fn checkout_entries(&self, target_entries: &[IndexEntry]) -> Result<(), CoreError> {
+    fn checkout_entries(
+        &self,
+        target_entries: &[IndexEntry],
+        force: bool,
+    ) -> Result<(), CoreError> {
         let index = self.read_index()?;
         let ref_state = self.ref_state()?;
         // Validate the target index (duplicates, case collisions, path rules)
@@ -656,7 +670,9 @@ impl Repository {
                         }
                         match index_map.get(prefix.as_str()) {
                             Some(previous) => {
-                                if self.hash_worktree_file(&prefix_path)? != previous.blob_id {
+                                if !force
+                                    && self.hash_worktree_file(&prefix_path)? != previous.blob_id
+                                {
                                     return Err(CoreError::DirtyWorktree(prefix.clone()));
                                 }
                             }
@@ -675,7 +691,7 @@ impl Repository {
                 }
                 Ok(metadata) if metadata.is_file() => {
                     if let Some(previous) = index_map.get(entry.path.as_str()) {
-                        if self.hash_worktree_file(&full)? != previous.blob_id {
+                        if !force && self.hash_worktree_file(&full)? != previous.blob_id {
                             return Err(CoreError::DirtyWorktree(entry.path.clone()));
                         }
                     } else if self.hash_worktree_file(&full)? != entry.blob_id {
@@ -692,7 +708,9 @@ impl Repository {
                         match index_map.get(file.as_str()) {
                             Some(previous) => {
                                 let file_path = worktree::safe_worktree_path(&self.root, &file)?;
-                                if self.hash_worktree_file(&file_path)? != previous.blob_id {
+                                if !force
+                                    && self.hash_worktree_file(&file_path)? != previous.blob_id
+                                {
                                     return Err(CoreError::DirtyWorktree(file));
                                 }
                             }
@@ -719,7 +737,7 @@ impl Repository {
                     return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
                 }
                 Ok(metadata) if metadata.is_file() => {
-                    if self.hash_worktree_file(&full)? != entry.blob_id {
+                    if !force && self.hash_worktree_file(&full)? != entry.blob_id {
                         return Err(CoreError::DirtyWorktree(entry.path.clone()));
                     }
                 }
@@ -729,23 +747,23 @@ impl Repository {
             }
         }
 
-        // Refuse to discard staged work. The index must match HEAD; after a
-        // previous checkout the user can `reset --mixed HEAD` to clear it.
-        let head_entries = self.tree_entries_at(ref_state.head)?;
-        let head_map: BTreeMap<&str, &IndexEntry> = head_entries
-            .iter()
-            .map(|entry| (entry.path.as_str(), entry))
-            .collect();
-        let staged = index.entries().len() != head_entries.len()
-            || index
-                .entries()
+        if !force {
+            let head_entries = self.tree_entries_at(ref_state.head)?;
+            let head_map: BTreeMap<&str, &IndexEntry> = head_entries
                 .iter()
-                .any(|entry| match head_map.get(entry.path.as_str()) {
-                    Some(head) => head.blob_id != entry.blob_id || head.mode != entry.mode,
-                    None => true,
-                });
-        if staged {
-            return Err(CoreError::StagedChanges);
+                .map(|entry| (entry.path.as_str(), entry))
+                .collect();
+            let staged = index.entries().len() != head_entries.len()
+                || index
+                    .entries()
+                    .iter()
+                    .any(|entry| match head_map.get(entry.path.as_str()) {
+                        Some(head) => head.blob_id != entry.blob_id || head.mode != entry.mode,
+                        None => true,
+                    });
+            if staged {
+                return Err(CoreError::StagedChanges);
+            }
         }
 
         // ----------------------------------------------------------- mutation
@@ -1526,6 +1544,80 @@ mod tests {
             Err(CoreError::StagedChanges)
         ));
         assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "staged\n");
+    }
+
+    #[test]
+    fn checkout_force_discards_staged_and_dirty_files() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        write(&dir, "a.txt", "staged\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+
+        assert!(matches!(
+            repo.checkout("HEAD"),
+            Err(CoreError::StagedChanges)
+        ));
+        repo.checkout_force("HEAD").unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "one\n");
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn checkout_force_still_refuses_untracked_files() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        write(&dir, "b.txt", "untracked\n");
+
+        let blob = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"target\n".to_vec())))
+            .unwrap();
+        let entries =
+            vec![IndexEntry::new("b.txt", FileMode::Regular, blob, 1, 0, 0, [0; 24], 0).unwrap()];
+        let tree = write_tree_from_index(repo.store(), &entries).unwrap();
+        let identity = Identity::new("Test", "test@example.com", 0, 0);
+        let commit = Commit::new(
+            Vec::new(),
+            tree,
+            identity.clone(),
+            identity,
+            "target",
+            repo.line_id(),
+        )
+        .unwrap();
+        let target = repo.store().write(&Object::Commit(commit)).unwrap();
+
+        assert!(matches!(
+            repo.checkout_force(&target.to_hex()),
+            Err(CoreError::UntrackedConflict(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.0.join("b.txt")).unwrap(),
+            "untracked\n"
+        );
+    }
+
+    #[test]
+    fn checkout_force_can_return_from_an_older_revision() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        commit_files(&repo, "second");
+
+        repo.checkout(&first.to_hex()).unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "one\n");
+        assert!(matches!(
+            repo.checkout("HEAD"),
+            Err(CoreError::StagedChanges)
+        ));
+        repo.checkout_force("HEAD").unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "two\n");
     }
 
     #[test]
