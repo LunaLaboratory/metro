@@ -141,6 +141,10 @@ pub fn run(
         }
     }
 
+    if crate::audit::has_incomplete_tail(metro_dir) {
+        report.warn("audit log has an incomplete trailing record");
+    }
+
     Ok(report)
 }
 
@@ -273,5 +277,31 @@ mod tests {
         let report = repo.fsck().unwrap();
         assert!(!report.ok());
         assert!(report.errors.iter().any(|issue| issue.code == "index"));
+    }
+
+    #[test]
+    fn commit_writes_audit_record() {
+        let dir = TestDir::new();
+        let repo = repo(&dir);
+        commit_one(&repo, &dir);
+        let text = fs::read_to_string(dir.0.join(".metro/audit/log.jsonl")).unwrap();
+        assert!(text.contains("\"action\":\"commit\""), "{text}");
+        assert!(text.ends_with('\n'));
+    }
+
+    #[test]
+    fn warns_on_incomplete_audit_tail() {
+        let dir = TestDir::new();
+        let repo = repo(&dir);
+        commit_one(&repo, &dir);
+        let path = dir.0.join(".metro/audit/log.jsonl");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("{\"ts\":1");
+        fs::write(&path, text).unwrap();
+        let report = repo.fsck().unwrap();
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("audit log")));
     }
 }

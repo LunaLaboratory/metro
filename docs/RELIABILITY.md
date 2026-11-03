@@ -31,7 +31,14 @@ v0.1 の Reliability は、次の 3 つを先に固める。
 
 `FsckReport { errors, warnings, unreachable }` を返す。`errors` が空なら `ok() == true`。
 
-### 2.2 状態ベースの crash test
+### 2.2 audit（best-effort）
+
+- `commit` / `reset` の成功後に `.metro/audit/log.jsonl` へ 1 行追記する。
+- 形式は `{"ts":<ns>,"action":"commit|reset","head":"b3:..."}`。
+- 追記失敗はコマンドを失敗させない（正しさに不要）。
+- `fsck` は末尾が改行で終わらない場合に warning を出す。
+
+### 2.3 状態ベースの crash test
 
 実際のプロセス kill ではなく、永続化境界の状態を直接作って復旧を検証する。
 

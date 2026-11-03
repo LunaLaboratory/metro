@@ -441,6 +441,7 @@ impl Repository {
         atomic_replace(&self.index_next_path(), &self.index_path())?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterIndexApply)?;
+        let _ = crate::audit::record(&self.metro_dir, "commit", commit_id);
         Ok(commit_id)
     }
 
@@ -664,6 +665,7 @@ impl Repository {
         next_index.write(&self.index_next_path())?;
         self.refs.update(ref_state.generation, target)?;
         atomic_replace(&self.index_next_path(), &self.index_path())?;
+        let _ = crate::audit::record(&self.metro_dir, "reset", target);
         Ok(())
     }
 
