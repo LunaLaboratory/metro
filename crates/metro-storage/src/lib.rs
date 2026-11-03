@@ -34,6 +34,7 @@ pub enum StorageError {
     PayloadTooLarge { len: usize, max: usize },
     CorruptObject(ObjectId),
     LockBusy,
+    Injected(&'static str),
 }
 
 impl From<io::Error> for StorageError {
@@ -59,6 +60,7 @@ impl std::fmt::Display for StorageError {
             }
             Self::CorruptObject(id) => write!(f, "corrupt object: {id}"),
             Self::LockBusy => f.write_str("repository is busy (writer lock held)"),
+            Self::Injected(point) => write!(f, "injected failure at {point}"),
         }
     }
 }
@@ -190,6 +192,9 @@ impl ObjectStore {
         let compressed = zstd::bulk::compress(payload, COMPRESSION_LEVEL)?;
         let temp = self.write_temp(&raw[..HEADER_LEN], &compressed)?;
 
+        #[cfg(feature = "fault")]
+        crate::fault::hit(crate::fault::FaultPoint::ObjectBeforeRename)?;
+
         match fs::rename(&temp, &final_path) {
             Ok(()) => {}
             Err(error) => {
@@ -201,6 +206,8 @@ impl ObjectStore {
                 return Err(error.into());
             }
         }
+        #[cfg(feature = "fault")]
+        crate::fault::hit(crate::fault::FaultPoint::ObjectAfterRename)?;
         fsync_dir(parent)?;
         Ok(id)
     }
@@ -290,8 +297,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         };
         file.write_all(bytes)?;
         file.sync_all()?;
+        #[cfg(feature = "fault")]
+        crate::fault::hit(crate::fault::FaultPoint::AtomicWriteBeforeRename)?;
         match fs::rename(&temp, path) {
             Ok(()) => {
+                #[cfg(feature = "fault")]
+                crate::fault::hit(crate::fault::FaultPoint::AtomicWriteAfterRename)?;
                 fsync_dir(parent)?;
                 return Ok(());
             }
@@ -313,7 +324,11 @@ pub fn atomic_replace(source: &Path, destination: &Path) -> Result<(), StorageEr
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    #[cfg(feature = "fault")]
+    crate::fault::hit(crate::fault::FaultPoint::AtomicReplaceBeforeRename)?;
     fs::rename(source, destination)?;
+    #[cfg(feature = "fault")]
+    crate::fault::hit(crate::fault::FaultPoint::AtomicReplaceAfterRename)?;
     fsync_dir(parent)?;
     Ok(())
 }
@@ -367,6 +382,74 @@ fn fsync_dir(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn fsync_dir(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(feature = "fault")]
+pub mod fault {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::StorageError;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FaultPoint {
+        ObjectBeforeRename,
+        ObjectAfterRename,
+        AtomicWriteBeforeRename,
+        AtomicWriteAfterRename,
+        AtomicReplaceBeforeRename,
+        AtomicReplaceAfterRename,
+        BeforeRefReplace,
+        AfterRefReplace,
+        BeforeIndexNextWrite,
+        AfterIndexNextWrite,
+        BeforeIndexApply,
+        AfterIndexApply,
+    }
+
+    impl FaultPoint {
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::ObjectBeforeRename => "object.before_rename",
+                Self::ObjectAfterRename => "object.after_rename",
+                Self::AtomicWriteBeforeRename => "atomic_write.before_rename",
+                Self::AtomicWriteAfterRename => "atomic_write.after_rename",
+                Self::AtomicReplaceBeforeRename => "atomic_replace.before_rename",
+                Self::AtomicReplaceAfterRename => "atomic_replace.after_rename",
+                Self::BeforeRefReplace => "ref.before_replace",
+                Self::AfterRefReplace => "ref.after_replace",
+                Self::BeforeIndexNextWrite => "index_next.before_write",
+                Self::AfterIndexNextWrite => "index_next.after_write",
+                Self::BeforeIndexApply => "index.before_apply",
+                Self::AfterIndexApply => "index.after_apply",
+            }
+        }
+    }
+
+    pub trait FaultInjector {
+        fn hit(&self, point: FaultPoint) -> Result<(), StorageError>;
+    }
+
+    thread_local! {
+        static INJECTOR: RefCell<Option<Rc<dyn FaultInjector>>> = RefCell::new(None);
+    }
+
+    pub fn set_injector(injector: Option<Rc<dyn FaultInjector>>) {
+        INJECTOR.with(|cell| {
+            *cell.borrow_mut() = injector;
+        });
+    }
+
+    pub fn clear() {
+        set_injector(None);
+    }
+
+    pub fn hit(point: FaultPoint) -> Result<(), StorageError> {
+        INJECTOR.with(|cell| match &*cell.borrow() {
+            Some(injector) => injector.hit(point),
+            None => Ok(()),
+        })
+    }
 }
 
 #[cfg(test)]

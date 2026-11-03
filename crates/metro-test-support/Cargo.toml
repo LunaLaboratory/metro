@@ -7,3 +7,4 @@ description = "Crash/failure test support for metro (not linked into the product
 publish = false
 
 [dependencies]
+metro-storage = { workspace = true, features = ["fault"] }

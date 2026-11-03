@@ -46,26 +46,41 @@ v0.1 の Reliability は、次の 3 つを先に固める。
 | 到達不能 object | `reports_unreachable_objects_without_failing` |
 | temp file 残骸 | `reports_temp_files` |
 
-## 3. まだやっていないこと
+## 3. fault injection
+
+`metro-storage` の `fault` feature と `metro-core` の `fault` feature で、
+thread-local の `FaultInjector` を注入できる。production build では feature を
+有効にしない。
+
+- `metro-storage`: `ObjectBeforeRename` / `AfterRename`、`AtomicWrite*`、`AtomicReplace*`
+- `metro-core`: `BeforeRefReplace` / `AfterRefReplace`、`BeforeIndexNextWrite` / `After`、`BeforeIndexApply` / `After`
+- `metro-test-support`: `FaultPlan`（one-shot）と `install` / `clear`
+- テスト: `crates/metro-core/tests/fault_injection.rs` が 8 境界を順に落とし、
+  各点で `fsck` が通り、`recover` 後も `fsck` が通ることを確認する
+
+実行:
+
+```sh
+cargo test -p metro-core --features fault --locked
+```
+
+## 4. まだやっていないこと
 
 - プロセスを実際に kill する crash injection
-- 永続化境界ごとの fault injection（`FailedWrite`, `FailedRename`, `FailedFsync`）
 - 電源断相当の検証（実ストレージ / VM）
 - Linux / ARM64 実機での fsck / crash test
 - 10 万ファイル規模の fsck 性能
 - malicious repository の fuzz
 
-## 4. 次の Reliability 作業
+## 5. 次の Reliability 作業
 
-1. `metro-test-support` に fault injection を追加する
-   - production binary にはリンクしない
-   - `BeforeObjectRename` / `AfterObjectRename` / `BeforeRefReplace` / `AfterRefReplace` / `BeforeIndexApply` など
-2. `Repository::commit` に failpoint を注入できる trait を追加する
-3. 各 failpoint で `fsck` が通ることを自動テストする
-4. `metro-cli` の `fsck` を接続する
-5. Linux / ARM64 の実機テストを追加する
+1. 実際のプロセス kill / 電源断相当のテストを追加する
+2. `metro-cli fsck` を接続する
+3. Linux / ARM64 の実機テストを追加する
+4. 大規模リポジトリでの fsck 性能を測る
+5. malicious repository の fuzz を追加する
 
-## 5. 設計上の制約
+## 6. 設計上の制約
 
 - v0.1 は単一 writer。複数 writer の競合は対象外。
 - `fsck` は自動修復しない。`index rebuild` / temp 削除は明示操作にする。

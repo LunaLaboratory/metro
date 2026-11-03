@@ -5,6 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use metro_domain::{Blob, Commit, FileMode, Identity, LineId, Object, ObjectId};
 use metro_format::object_id;
+#[cfg(feature = "fault")]
+use metro_storage::fault::{self, FaultPoint};
 use metro_storage::{atomic_replace, ObjectStore, WriterLock};
 
 use crate::config::RepoConfig;
@@ -208,10 +210,23 @@ impl Repository {
         next_index.head = commit_id;
         next_index.index_generation = next_generation;
         next_index.written_at_ns = now_ns();
+        #[cfg(feature = "fault")]
+        fault::hit(FaultPoint::BeforeIndexNextWrite)?;
         next_index.write(&self.index_next_path())?;
+        #[cfg(feature = "fault")]
+        fault::hit(FaultPoint::AfterIndexNextWrite)?;
 
+        #[cfg(feature = "fault")]
+        fault::hit(FaultPoint::BeforeRefReplace)?;
         self.refs.update(ref_state.generation, commit_id)?;
+        #[cfg(feature = "fault")]
+        fault::hit(FaultPoint::AfterRefReplace)?;
+
+        #[cfg(feature = "fault")]
+        fault::hit(FaultPoint::BeforeIndexApply)?;
         atomic_replace(&self.index_next_path(), &self.index_path())?;
+        #[cfg(feature = "fault")]
+        fault::hit(FaultPoint::AfterIndexApply)?;
         Ok(commit_id)
     }
 

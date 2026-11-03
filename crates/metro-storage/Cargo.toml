@@ -6,6 +6,10 @@ rust-version.workspace = true
 description = "Object storage for metro"
 publish = false
 
+[features]
+default = []
+fault = []
+
 [dependencies]
 metro-domain = { workspace = true }
 metro-format = { workspace = true }

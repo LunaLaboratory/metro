@@ -4,7 +4,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 ## 状態
 
-v0.1 は実装検証中。`metro-format` の object encode/decode、`metro-storage` の loose object store / writer lock、`metro-core` の init / ref / index / commit pipeline / fsck は実装済み。
+v0.1 は実装検証中。`metro-format` の object encode/decode、`metro-storage` の loose object store / writer lock、`metro-core` の init / ref / index / commit pipeline / fsck / fault injection は実装済み。
 
 - `crates/metro-domain`: 型・不変条件（std のみ）
 - `crates/metro-format`: wire format（blake3）
@@ -78,9 +78,9 @@ cargo test --workspace --locked
 1. `FORMAT.md` の test vector を固定（完了）
 2. object store / writer lock（完了）
 3. ref / index / init / commit pipeline / index.next（完了）
-4. fsck / 状態ベース crash test（完了）
+4. fsck / 状態ベース crash test / fault injection（完了）
 5. CLI の最小コマンド（次）
 6. status / log / diff / show / checkout / reset
-7. fault injection / Linux / ARM64 実機検証
+7. 実プロセス kill / Linux / ARM64 実機検証
 
 branchline / sideline / chunking / owners / policy / keys / merge / remote は v0.2 以降です。

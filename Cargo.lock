@@ -146,6 +146,7 @@ dependencies = [
  "metro-domain",
  "metro-format",
  "metro-storage",
+ "metro-test-support",
  "serde",
  "toml",
 ]
@@ -175,6 +176,9 @@ dependencies = [
 [[package]]
 name = "metro-test-support"
 version = "0.1.0"
+dependencies = [
+ "metro-storage",
+]
 
 [[package]]
 name = "pkg-config"
