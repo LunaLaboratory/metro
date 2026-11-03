@@ -385,6 +385,9 @@ impl Repository {
 
         let ref_state = self.ref_state()?;
         let index = self.read_index()?;
+        if index.entries().is_empty() {
+            return Err(CoreError::NoChanges);
+        }
         let tree_id = write_tree_from_index(&self.store, index.entries())?;
 
         let parents = if ref_state.head.is_zero() {
@@ -973,6 +976,13 @@ mod tests {
     }
 
     #[test]
+    fn commit_requires_a_non_empty_index() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        assert!(matches!(repo.commit("empty"), Err(CoreError::NoChanges)));
+    }
+
+    #[test]
     fn add_directory_recursively() {
         let dir = TestDir::new();
         let repo = init(&dir);
@@ -1071,6 +1081,7 @@ mod tests {
         let dir = TestDir::new();
         let repo = init(&dir);
         write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "keep\n");
         commit_files(&repo, "first");
         fs::remove_file(dir.0.join("a.txt")).unwrap();
         repo.add_all_tracked().unwrap();
