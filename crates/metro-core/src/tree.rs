@@ -1,0 +1,200 @@
+use std::collections::BTreeMap;
+
+use metro_domain::{FileMode, Object, ObjectId, Tree, TreeEntry, TreeEntryKind};
+use metro_storage::ObjectStore;
+
+use crate::error::CoreError;
+use crate::index::IndexEntry;
+
+#[derive(Clone, Debug)]
+enum Node {
+    File { mode: FileMode, id: ObjectId },
+    Dir(BTreeMap<String, Node>),
+}
+
+/// Build a nested tree from index entries and write it to the object store.
+pub fn write_tree_from_index(
+    store: &ObjectStore,
+    entries: &[IndexEntry],
+) -> Result<ObjectId, CoreError> {
+    let mut root = BTreeMap::new();
+    for entry in entries {
+        let components: Vec<&str> = entry.path.split('/').collect();
+        insert(&mut root, &components, entry)?;
+    }
+    write_dir(store, &root)
+}
+
+fn insert(
+    children: &mut BTreeMap<String, Node>,
+    components: &[&str],
+    entry: &IndexEntry,
+) -> Result<(), CoreError> {
+    let (name, rest) = components
+        .split_first()
+        .ok_or_else(|| CoreError::InvalidPath(entry.path.clone()))?;
+    if rest.is_empty() {
+        if children.contains_key(*name) {
+            return Err(CoreError::InvalidPath(entry.path.clone()));
+        }
+        children.insert(
+            (*name).to_owned(),
+            Node::File {
+                mode: entry.mode,
+                id: entry.blob_id,
+            },
+        );
+        return Ok(());
+    }
+    let child = children
+        .entry((*name).to_owned())
+        .or_insert_with(|| Node::Dir(BTreeMap::new()));
+    match child {
+        Node::Dir(children) => insert(children, rest, entry),
+        Node::File { .. } => Err(CoreError::InvalidPath(entry.path.clone())),
+    }
+}
+
+fn write_dir(
+    store: &ObjectStore,
+    children: &BTreeMap<String, Node>,
+) -> Result<ObjectId, CoreError> {
+    let mut entries = Vec::with_capacity(children.len());
+    for (name, node) in children {
+        match node {
+            Node::File { mode, id } => entries.push(TreeEntry::new(
+                name.clone(),
+                *mode,
+                TreeEntryKind::Blob,
+                *id,
+            )?),
+            Node::Dir(children) => {
+                let id = write_dir(store, children)?;
+                entries.push(TreeEntry::new(
+                    name.clone(),
+                    FileMode::Directory,
+                    TreeEntryKind::Tree,
+                    id,
+                )?);
+            }
+        }
+    }
+    let tree = Tree::new(entries)?;
+    Ok(store.write(&Object::Tree(tree))?)
+}
+
+/// Flatten a tree into index entries. Stat fields are zeroed and must be
+/// refreshed by `status` / `add`.
+pub fn flatten_tree(
+    store: &ObjectStore,
+    tree_id: ObjectId,
+    prefix: &str,
+    out: &mut Vec<IndexEntry>,
+) -> Result<(), CoreError> {
+    let object = store.read(tree_id)?;
+    let tree = match object {
+        Object::Tree(tree) => tree,
+        _ => {
+            return Err(CoreError::CorruptIndex(format!(
+                "expected tree, got {:?}: {tree_id}",
+                object.object_type()
+            )))
+        }
+    };
+    for entry in tree.entries() {
+        let path = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{prefix}/{}", entry.name)
+        };
+        match entry.kind {
+            TreeEntryKind::Blob => out.push(IndexEntry::new(
+                path, entry.mode, entry.id, 0, 0, 0, [0; 24], 0,
+            )?),
+            TreeEntryKind::Tree => flatten_tree(store, entry.id, &path, out)?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metro_domain::{Blob, FileMode, Object};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "metro-tree-test-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(dir: &TestDir) -> ObjectStore {
+        ObjectStore::new(dir.0.join(".metro"), 1 << 20)
+    }
+
+    fn blob(store: &ObjectStore, contents: &[u8]) -> ObjectId {
+        store
+            .write(&Object::Blob(Blob::new(contents.to_vec())))
+            .unwrap()
+    }
+
+    #[test]
+    fn builds_nested_tree_and_flattens_it() {
+        let dir = TestDir::new();
+        let store = store(&dir);
+        let a = blob(&store, b"a");
+        let b = blob(&store, b"b");
+        let entries = vec![
+            IndexEntry::new("a.txt", FileMode::Regular, a, 1, 0, 0, [0; 24], 0).unwrap(),
+            IndexEntry::new("dir/b.txt", FileMode::Regular, b, 1, 0, 0, [0; 24], 0).unwrap(),
+        ];
+        let root = write_tree_from_index(&store, &entries).unwrap();
+        let tree = match store.read(root).unwrap() {
+            Object::Tree(tree) => tree,
+            other => panic!("expected tree, got {other:?}"),
+        };
+        assert_eq!(tree.entries().len(), 2);
+        assert_eq!(tree.entries()[0].name, "a.txt");
+        assert_eq!(tree.entries()[1].name, "dir");
+        assert_eq!(tree.entries()[1].kind, TreeEntryKind::Tree);
+
+        let mut flattened = Vec::new();
+        flatten_tree(&store, root, "", &mut flattened).unwrap();
+        assert_eq!(flattened.len(), 2);
+        assert_eq!(flattened[0].path, "a.txt");
+        assert_eq!(flattened[0].blob_id, a);
+        assert_eq!(flattened[1].path, "dir/b.txt");
+        assert_eq!(flattened[1].blob_id, b);
+    }
+
+    #[test]
+    fn empty_index_builds_empty_tree() {
+        let dir = TestDir::new();
+        let store = store(&dir);
+        let root = write_tree_from_index(&store, &[]).unwrap();
+        let tree = match store.read(root).unwrap() {
+            Object::Tree(tree) => tree,
+            other => panic!("expected tree, got {other:?}"),
+        };
+        assert!(tree.entries().is_empty());
+    }
+}

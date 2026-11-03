@@ -21,3 +21,5 @@ metro-storage = { path = "crates/metro-storage" }
 metro-core = { path = "crates/metro-core" }
 metro-test-support = { path = "crates/metro-test-support" }
 blake3 = "=1.5.5"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

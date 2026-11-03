@@ -11,10 +11,13 @@
 | `blake3` | `=1.5.5` | ObjectId の BLAKE3-256 | Apache-2.0 OR CC0-1.0 OR Apache-2.0 WITH LLVM-exception | 1.8.7 は `cpufeatures 0.3.1`（edition2024）を引き、Cargo 1.80 で読めないため固定 |
 | `zstd` | `0.13.4` | object payload の圧縮 | MIT OR BSD-3-Clause OR GPL-2.0 | `zstd-sys` の C ビルド。C コンパイラ必須 |
 | `fs4` | `0.12.0` | `write.lock` の OS ファイルロック | MIT OR Apache-2.0 | persistent lock file。`fs2` は保守停滞のため不採用 |
+| `serde` | `1.0.229` | `config.toml` のシリアライズ | MIT OR Apache-2.0 | derive |
+| `toml` | `0.8.23` | `config.toml` の読み書き | MIT OR Apache-2.0 | 0.8 系に固定 |
 
 推移的依存の注意:
 
 - `cc` の build dependency である `jobserver` は `Cargo.lock` で `0.1.32` に固定している。`jobserver 0.1.35` は `getrandom 0.4.3`（edition2024）を引き、Cargo 1.80 で読めない。
+- `toml` の `indexmap` は `Cargo.lock` で `2.7.1` に固定している。`indexmap 2.14.2` は `hashbrown 0.17.1`（edition2024）を引き、Cargo 1.80 で読めない。
 - `cargo update` の後は `Cargo.lock` を確認し、1.80 で `cargo test --workspace --locked` を再実行する。
 - `blake3` / `zstd` / `cc` は C コンパイラを必要とする。**「追加のシステム依存なし」は v0.1 では成立しない**ため、CI と README に明記する。
 

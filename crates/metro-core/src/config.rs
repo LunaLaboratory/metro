@@ -1,0 +1,119 @@
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use metro_domain::LineId;
+use metro_storage::atomic_write;
+
+use crate::error::CoreError;
+
+pub const CONFIG_FORMAT_VERSION: u32 = 1;
+pub const DEFAULT_MAX_OBJECT_SIZE: u32 = 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_PATH_BYTES: usize = 32_767;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoConfig {
+    pub format_version: u32,
+    pub line_id: String,
+    pub max_object_size: u32,
+    pub max_path_bytes: usize,
+    pub durability: DurabilityConfig,
+    pub user: UserConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurabilityConfig {
+    pub mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserConfig {
+    pub name: String,
+    pub email: String,
+}
+
+impl RepoConfig {
+    pub fn new(line_id: LineId, name: impl Into<String>, email: impl Into<String>) -> Self {
+        Self {
+            format_version: CONFIG_FORMAT_VERSION,
+            line_id: line_id.to_hex(),
+            max_object_size: DEFAULT_MAX_OBJECT_SIZE,
+            max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+            durability: DurabilityConfig {
+                mode: "critical".to_owned(),
+            },
+            user: UserConfig {
+                name: name.into(),
+                email: email.into(),
+            },
+        }
+    }
+
+    pub fn line_id(&self) -> Result<LineId, CoreError> {
+        LineId::from_hex(&self.line_id).map_err(|_| CoreError::InvalidLineId)
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.format_version != CONFIG_FORMAT_VERSION {
+            return Err(CoreError::UnsupportedFormat(self.format_version));
+        }
+        if self.durability.mode != "critical" {
+            return Err(CoreError::Config(format!(
+                "unsupported durability mode: {}",
+                self.durability.mode
+            )));
+        }
+        if self.max_object_size == 0 {
+            return Err(CoreError::Config(
+                "max_object_size must be greater than zero".to_owned(),
+            ));
+        }
+        if self.max_path_bytes == 0 {
+            return Err(CoreError::Config(
+                "max_path_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        self.line_id()?;
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let text = fs::read_to_string(path)?;
+        let config: Self =
+            toml::from_str(&text).map_err(|error| CoreError::Config(error.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), CoreError> {
+        let text =
+            toml::to_string_pretty(self).map_err(|error| CoreError::Config(error.to_string()))?;
+        atomic_write(path, text.as_bytes())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_roundtrip() {
+        let config = RepoConfig::new(LineId::ZERO, "Test", "test@example.com");
+        let text = toml::to_string(&config).unwrap();
+        let parsed: RepoConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, config);
+        parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_unknown_format() {
+        let mut config = RepoConfig::new(LineId::ZERO, "Test", "test@example.com");
+        config.format_version = 2;
+        assert!(matches!(
+            config.validate(),
+            Err(CoreError::UnsupportedFormat(2))
+        ));
+    }
+}

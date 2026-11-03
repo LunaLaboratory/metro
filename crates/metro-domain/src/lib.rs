@@ -171,6 +171,7 @@ pub enum FileMode {
     Regular = 0o100644,
     Executable = 0o100755,
     Symlink = 0o120000,
+    Directory = 0o040000,
 }
 
 impl FileMode {
@@ -183,6 +184,7 @@ impl FileMode {
             0o100644 => Ok(Self::Regular),
             0o100755 => Ok(Self::Executable),
             0o120000 => Ok(Self::Symlink),
+            0o040000 => Ok(Self::Directory),
             other => Err(DomainError::InvalidFileMode(other)),
         }
     }
@@ -226,6 +228,14 @@ impl TreeEntry {
     ) -> Result<Self, DomainError> {
         let name = name.into();
         validate_entry_name(&name)?;
+        match (kind, mode) {
+            (TreeEntryKind::Tree, FileMode::Directory) => {}
+            (TreeEntryKind::Tree, _) => return Err(DomainError::InvalidTreeEntryMode),
+            (TreeEntryKind::Blob, FileMode::Directory) => {
+                return Err(DomainError::InvalidTreeEntryMode)
+            }
+            (TreeEntryKind::Blob, _) => {}
+        }
         Ok(Self {
             name,
             mode,
@@ -404,6 +414,7 @@ pub enum DomainError {
     UnsupportedObjectType(u8),
     UnsupportedTreeEntryKind(u8),
     InvalidFileMode(u32),
+    InvalidTreeEntryMode,
     InvalidTreeEntryName,
     TreeNotSorted,
     DuplicateTreeEntry,
@@ -424,6 +435,7 @@ impl fmt::Display for DomainError {
                 write!(f, "unsupported tree entry kind: {value}")
             }
             Self::InvalidFileMode(value) => write!(f, "invalid file mode: {value:o}"),
+            Self::InvalidTreeEntryMode => f.write_str("invalid tree entry mode"),
             Self::InvalidTreeEntryName => f.write_str("invalid tree entry name"),
             Self::TreeNotSorted => f.write_str("tree entries are not sorted"),
             Self::DuplicateTreeEntry => f.write_str("duplicate tree entry"),

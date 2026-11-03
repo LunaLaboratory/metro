@@ -217,6 +217,56 @@ impl ObjectStore {
     }
 }
 
+/// Atomically write `bytes` to `path` using a temp file in the same directory.
+///
+/// This is used for config / ref / index. On Unix the parent directory is
+/// fsynced after the rename. On Windows the directory fsync is a no-op.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    for _ in 0..100 {
+        let temp = parent.join(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        match fs::rename(&temp, path) {
+            Ok(()) => {
+                fsync_dir(parent)?;
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                return Err(error.into());
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temp file",
+    )
+    .into())
+}
+
+/// Atomically replace `destination` with an already-written `source` file.
+pub fn atomic_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    fs::rename(source, destination)?;
+    fsync_dir(parent)?;
+    Ok(())
+}
+
 /// Persistent, repo-wide writer lock.
 ///
 /// The lock file is never unlinked. The OS releases the lock when the process
@@ -398,6 +448,26 @@ mod tests {
             store.write(&hello_blob()),
             Err(StorageError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file() {
+        let dir = TestDir::new();
+        let path = dir.path().join("config.toml");
+        atomic_write(&path, b"first").unwrap();
+        atomic_write(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+    }
+
+    #[test]
+    fn atomic_replace_moves_file() {
+        let dir = TestDir::new();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        fs::write(&source, b"next").unwrap();
+        atomic_replace(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"next");
     }
 
     #[test]

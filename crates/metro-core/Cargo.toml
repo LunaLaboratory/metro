@@ -10,3 +10,5 @@ publish = false
 metro-domain = { workspace = true }
 metro-format = { workspace = true }
 metro-storage = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }

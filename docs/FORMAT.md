@@ -112,7 +112,7 @@ entries:     [TreeEntry; entry_count]   # name の UTF-8 バイト列で昇順
 
 ```text
 name: string
-mode: u32        # 100644 / 100755 / 120000
+mode: u32        # blob: 100644 / 100755 / 120000, tree: 040000
 kind: u8         # 1=blob, 2=tree, 3..15=予約, 16..255=予約
 id:   ObjectId
 ```
@@ -122,7 +122,7 @@ id:   ObjectId
 - `entry_count` は最大 1,000,000。
 - 重複 name は拒否する。
 - `kind=3..15` は予約。v0.1 の reader は未知 kind を `UnsupportedTreeEntryKind` として拒否する。
-- `mode` は 100644 / 100755 / 120000 のみ。それ以外は `InvalidFileMode`。
+- `mode` は blob が 100644 / 100755 / 120000、tree が 040000。kind と mode の組み合わせが不正なら `InvalidTreeEntryMode`。
 - tree の深さは最大 1024。
 - tree の総 path 長は `max_path_bytes`（既定 32,767）以下。
 

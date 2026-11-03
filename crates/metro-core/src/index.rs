@@ -1,0 +1,447 @@
+use std::fs;
+use std::path::Path;
+
+use metro_domain::{FileMode, LineId, ObjectId};
+use metro_format::object_id;
+use metro_storage::atomic_write;
+
+use crate::error::CoreError;
+
+const INDEX_MAGIC: &[u8; 8] = b"METROIDX";
+const INDEX_VERSION: u32 = 1;
+const INDEX_HEADER_LEN: usize = 8 + 4 + 16 + 32 + 8 + 8 + 4;
+const INDEX_CHECKSUM_LEN: usize = 32;
+const MAX_INDEX_PATH_BYTES: u32 = 32_767;
+const MAX_INDEX_ENTRIES: usize = 1_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexEntry {
+    pub path: String,
+    pub mode: FileMode,
+    pub blob_id: ObjectId,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub file_id: [u8; 24],
+    pub flags: u32,
+}
+
+impl IndexEntry {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        path: impl Into<String>,
+        mode: FileMode,
+        blob_id: ObjectId,
+        size: u64,
+        mtime_ns: i64,
+        ctime_ns: i64,
+        file_id: [u8; 24],
+        flags: u32,
+    ) -> Result<Self, CoreError> {
+        let path = path.into();
+        validate_index_path(&path)?;
+        if mode == FileMode::Directory {
+            return Err(CoreError::InvalidPath(format!(
+                "directory is not an index entry: {path}"
+            )));
+        }
+        Ok(Self {
+            path,
+            mode,
+            blob_id,
+            size,
+            mtime_ns,
+            ctime_ns,
+            file_id,
+            flags,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Index {
+    pub line_id: LineId,
+    pub head: ObjectId,
+    pub index_generation: u64,
+    pub written_at_ns: i64,
+    entries: Vec<IndexEntry>,
+}
+
+impl Index {
+    pub fn empty(line_id: LineId) -> Self {
+        Self {
+            line_id,
+            head: ObjectId::ZERO,
+            index_generation: 0,
+            written_at_ns: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn new(
+        line_id: LineId,
+        head: ObjectId,
+        index_generation: u64,
+        written_at_ns: i64,
+        mut entries: Vec<IndexEntry>,
+    ) -> Result<Self, CoreError> {
+        if entries.len() > MAX_INDEX_ENTRIES {
+            return Err(CoreError::CorruptIndex(format!(
+                "too many entries: {}",
+                entries.len()
+            )));
+        }
+        entries.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+        for pair in entries.windows(2) {
+            if pair[0].path == pair[1].path {
+                return Err(CoreError::CorruptIndex(format!(
+                    "duplicate entry: {}",
+                    pair[0].path
+                )));
+            }
+        }
+        Ok(Self {
+            line_id,
+            head,
+            index_generation,
+            written_at_ns,
+            entries,
+        })
+    }
+
+    pub fn entries(&self) -> &[IndexEntry] {
+        &self.entries
+    }
+
+    pub fn into_entries(self) -> Vec<IndexEntry> {
+        self.entries
+    }
+
+    pub fn upsert(&mut self, entry: IndexEntry) {
+        self.entries.retain(|existing| existing.path != entry.path);
+        self.entries.push(entry);
+        self.entries
+            .sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+    }
+
+    pub fn remove(&mut self, path: &str) {
+        self.entries.retain(|entry| entry.path != path);
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        let entry_count = u32::try_from(self.entries.len())
+            .map_err(|_| CoreError::CorruptIndex("too many entries".to_owned()))?;
+        let mut writer = Writer::default();
+        writer.put_bytes(INDEX_MAGIC);
+        writer.put_u32(INDEX_VERSION);
+        writer.put_bytes(self.line_id.as_bytes());
+        writer.put_bytes(self.head.as_bytes());
+        writer.put_u64(self.index_generation);
+        writer.put_i64(self.written_at_ns);
+        writer.put_u32(entry_count);
+        for entry in &self.entries {
+            writer.put_string(&entry.path);
+            writer.put_u32(entry.mode.as_u32());
+            writer.put_bytes(entry.blob_id.as_bytes());
+            writer.put_u64(entry.size);
+            writer.put_i64(entry.mtime_ns);
+            writer.put_i64(entry.ctime_ns);
+            writer.put_bytes(&entry.file_id);
+            writer.put_u32(entry.flags);
+        }
+        let mut bytes = writer.into_inner();
+        let checksum = object_id(&bytes);
+        bytes.extend_from_slice(checksum.as_bytes());
+        Ok(bytes)
+    }
+
+    pub fn decode(bytes: &[u8], line_id: LineId) -> Result<Self, CoreError> {
+        if bytes.len() < INDEX_HEADER_LEN + INDEX_CHECKSUM_LEN {
+            return Err(CoreError::CorruptIndex("index is too short".to_owned()));
+        }
+        let payload_len = bytes.len() - INDEX_CHECKSUM_LEN;
+        let expected_checksum = object_id(&bytes[..payload_len]);
+        if expected_checksum.as_bytes() != &bytes[payload_len..] {
+            return Err(CoreError::CorruptIndex("checksum mismatch".to_owned()));
+        }
+        let mut reader = Reader::new(&bytes[..payload_len]);
+        if reader.read_bytes(8)? != INDEX_MAGIC {
+            return Err(CoreError::CorruptIndex("bad magic".to_owned()));
+        }
+        let version = reader.read_u32()?;
+        if version != INDEX_VERSION {
+            return Err(CoreError::CorruptIndex(format!(
+                "unsupported version: {version}"
+            )));
+        }
+        let stored_line_id = reader.read_line_id()?;
+        if stored_line_id != line_id {
+            return Err(CoreError::CorruptIndex("line id mismatch".to_owned()));
+        }
+        let head = reader.read_object_id()?;
+        let index_generation = reader.read_u64()?;
+        let written_at_ns = reader.read_i64()?;
+        let entry_count = reader.read_u32()? as usize;
+        if entry_count > MAX_INDEX_ENTRIES {
+            return Err(CoreError::CorruptIndex(format!(
+                "too many entries: {entry_count}"
+            )));
+        }
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let path = reader.read_string()?;
+            let mode = FileMode::from_u32(reader.read_u32()?)?;
+            let blob_id = reader.read_object_id()?;
+            let size = reader.read_u64()?;
+            let mtime_ns = reader.read_i64()?;
+            let ctime_ns = reader.read_i64()?;
+            let mut file_id = [0u8; 24];
+            file_id.copy_from_slice(reader.read_bytes(24)?);
+            let flags = reader.read_u32()?;
+            entries.push(IndexEntry::new(
+                path, mode, blob_id, size, mtime_ns, ctime_ns, file_id, flags,
+            )?);
+        }
+        reader.finish()?;
+        let index = Self::new(line_id, head, index_generation, written_at_ns, entries)?;
+        Ok(index)
+    }
+
+    pub fn read(path: &Path, line_id: LineId) -> Result<Self, CoreError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::empty(line_id))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Self::decode(&bytes, line_id)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), CoreError> {
+        atomic_write(path, &self.encode()?)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_index_path(path: &str) -> Result<(), CoreError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.starts_with(".metro")
+    {
+        return Err(CoreError::InvalidPath(path.to_owned()));
+    }
+    for component in path.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(CoreError::InvalidPath(path.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Writer {
+    bytes: Vec<u8>,
+}
+
+impl Writer {
+    fn into_inner(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    fn put_bytes(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn put_u32(&mut self, value: u32) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(&mut self, value: u64) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_i64(&mut self, value: i64) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_string(&mut self, value: &str) {
+        let bytes = value.as_bytes();
+        self.put_u32(bytes.len() as u32);
+        self.put_bytes(bytes);
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn finish(&self) -> Result<(), CoreError> {
+        if self.position == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(CoreError::CorruptIndex(format!(
+                "trailing bytes: {}",
+                self.bytes.len() - self.position
+            )))
+        }
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], CoreError> {
+        let end = self
+            .position
+            .checked_add(len)
+            .ok_or_else(|| CoreError::CorruptIndex("length overflow".to_owned()))?;
+        if end > self.bytes.len() {
+            return Err(CoreError::CorruptIndex("index is too short".to_owned()));
+        }
+        let slice = &self.bytes[self.position..end];
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, CoreError> {
+        let bytes = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, CoreError> {
+        let bytes = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, CoreError> {
+        let bytes = self.read_bytes(8)?;
+        Ok(i64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn read_string(&mut self) -> Result<String, CoreError> {
+        let len = self.read_u32()?;
+        if len > MAX_INDEX_PATH_BYTES {
+            return Err(CoreError::CorruptIndex("path too long".to_owned()));
+        }
+        let bytes = self.read_bytes(len as usize)?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| CoreError::CorruptIndex("invalid UTF-8 path".to_owned()))
+    }
+
+    fn read_object_id(&mut self) -> Result<ObjectId, CoreError> {
+        let bytes = self.read_bytes(32)?;
+        let mut id = [0u8; 32];
+        id.copy_from_slice(bytes);
+        Ok(ObjectId::from_bytes(id))
+    }
+
+    fn read_line_id(&mut self) -> Result<LineId, CoreError> {
+        let bytes = self.read_bytes(16)?;
+        let mut id = [0u8; 16];
+        id.copy_from_slice(bytes);
+        Ok(LineId::from_bytes(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "metro-index-test-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn entry(path: &str) -> IndexEntry {
+        IndexEntry::new(
+            path,
+            FileMode::Regular,
+            ObjectId::from_bytes([1; 32]),
+            3,
+            10,
+            11,
+            [0; 24],
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let index = Index::new(
+            LineId::ZERO,
+            ObjectId::from_bytes([2; 32]),
+            3,
+            100,
+            vec![entry("a.txt"), entry("dir/b.txt")],
+        )
+        .unwrap();
+        let bytes = index.encode().unwrap();
+        assert_eq!(Index::decode(&bytes, LineId::ZERO).unwrap(), index);
+    }
+
+    #[test]
+    fn write_read_and_upsert() {
+        let dir = TestDir::new();
+        let path = dir.0.join("index");
+        let mut index = Index::empty(LineId::ZERO);
+        index.upsert(entry("a.txt"));
+        index.upsert(entry("a.txt"));
+        index.write(&path).unwrap();
+        let mut loaded = Index::read(&path, LineId::ZERO).unwrap();
+        assert_eq!(loaded.entries().len(), 1);
+        loaded.remove("a.txt");
+        assert!(loaded.entries().is_empty());
+    }
+
+    #[test]
+    fn detects_checksum_corruption() {
+        let index = Index::new(LineId::ZERO, ObjectId::ZERO, 0, 0, vec![entry("a.txt")]).unwrap();
+        let mut bytes = index.encode().unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        assert!(matches!(
+            Index::decode(&bytes, LineId::ZERO),
+            Err(CoreError::CorruptIndex(message)) if message == "checksum mismatch"
+        ));
+    }
+
+    #[test]
+    fn rejects_unsafe_paths() {
+        for path in ["", "/a", "a/", "../a", "a/../../b", "a\\b", ".metro/x"] {
+            assert!(
+                IndexEntry::new(path, FileMode::Regular, ObjectId::ZERO, 0, 0, 0, [0; 24], 0)
+                    .is_err()
+            );
+        }
+    }
+}

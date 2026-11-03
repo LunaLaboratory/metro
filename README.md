@@ -4,12 +4,12 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 ## 状態
 
-v0.1 は実装検証中。`metro-format` の object encode/decode と `metro-storage` の loose object store / writer lock は実装済み。
+v0.1 は実装検証中。`metro-format` の object encode/decode、`metro-storage` の loose object store / writer lock、`metro-core` の init / ref / index / commit pipeline は実装済み。
 
 - `crates/metro-domain`: 型・不変条件（std のみ）
 - `crates/metro-format`: wire format（blake3）
 - `crates/metro-storage`: loose object store / zstd / writer lock
-- `crates/metro-core`: repository / index / ref / commit pipeline
+- `crates/metro-core`: init / ref / index / commit pipeline / recovery
 - `crates/metro-cli`: `metro` バイナリ
 - `crates/metro-test-support`: crash/failure test support（dev only）
 - `addon/` / `package/`: v0.2 以降（README のみ）
@@ -75,9 +75,10 @@ cargo test --workspace --locked
 ## 実装順
 
 1. `FORMAT.md` の test vector を固定（完了）
-2. object store / fsck（完了）
-3. ref / index / commit / index.next（次）
-4. add / status / log / diff / show / checkout / reset
-5. crash / Windows / Linux / ARM64 検証
+2. object store / writer lock（完了）
+3. ref / index / init / commit pipeline / index.next（完了）
+4. CLI の最小コマンド（次）
+5. status / log / diff / show / checkout / reset
+6. crash / Windows / Linux / ARM64 検証
 
 branchline / sideline / chunking / owners / policy / keys / merge / remote は v0.2 以降です。
