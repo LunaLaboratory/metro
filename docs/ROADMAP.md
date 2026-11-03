@@ -1,0 +1,253 @@
+# metro ロードマップ
+
+- 版: 1.0
+- 日付: 2026-11-04
+- 現在地: v0.1 ローカル最小核を実装・負荷試験済み
+- 関連: `VERIFICATION.md` / `STRESS-TEST-2026-11-04.md` / `SPEC.md` / `TECH.md` / `LINES.md`
+
+---
+
+## 0. 方針
+
+1. **format を凍結するのは最後**。v0.2 の chunking / Mount / 署名を入れるまで v1 を freeze しない。
+2. **安全性 > 機能**。電源断・移植性・破損検出が通らない限り、branch / merge / remote を積まない。
+3. **v0.1 の約束を壊さない**。untracked を消さない、dirty を上書きしない、ref は存在しない object を指さない。
+4. 各段階に **測定可能な完了条件**を置く。機能一覧ではなく、テストと数値で判定する。
+
+---
+
+## 1. 現在地（v0.1）
+
+実装済み:
+
+- `init` / `add`（再帰・`-A`） / `commit` / `status` / `log` / `diff` / `show` / `checkout` / `reset --soft|--mixed` / `fsck` / `recover`
+- 単一 line、single writer / multiple reader、critical durability、`index.next`、audit（plain append）
+- fault injection（in-process 8 境界）と実プロセスクラッシュ（add/commit 12 回）
+- 仕様適合マトリクスと外部レビュー Blocker/High の修正
+
+負荷試験の結果:
+
+- 並列 120 commit / 120 add / 720 read で破損なし
+- 実 kill 12 回で `fsck` 0
+- `.metro` 破壊 7 種を検出
+- `status` 約 299 ms / 3,184 files、`fsck` 約 423 ms
+
+残っている v0.1 課題:
+
+| ID | 課題 | 優先 |
+|---|---|---|
+| R1 | 電源断（ディスクキャッシュ消失）試験がない | 最高 |
+| R2 | Linux / ARM64 実機・CI がない | 最高 |
+| R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 高 |
+| R4 | CLI が非 UTF-8 argv で panic し得る（M9） | 中 |
+| R5 | `--all-features` で fault hook が production に入る（M13） | 中 |
+| R6 | `max_path_bytes` が config 値でなく 32,767 固定（M7） | 中 |
+| R7 | format の厳密性（timestamp 範囲、NUL、未ソート index、flags） | 中 |
+| R8 | staged 変更がある checkout の扱いが暗黙（M4） | 高（仕様判断） |
+| R9 | 性能: status は全ファイルをハッシュ、commit は新 tree を全読み | 中 |
+| R10 | merge / branch は未実装 | v0.2 |
+
+---
+
+## 2. フェーズ
+
+### v0.1.x — Hardening（次）
+
+目的: 「大事なデータの唯一のコピー」にできる最低線を作る。
+
+| 作業 | 完了条件 |
+|---|---|
+| 電源断試験 | VM または実ストレージで 30 分の電源断ループ。毎回 `fsck` 0、ref→object 欠落なし |
+| R3 fanout fsync | `objects/` の親ディレクトリ fsync。電源断試験で object 消失 0 |
+| Linux / ARM64 CI | x86_64 Linux と RPi4 ARM64 で init→commit→checkout→fsck が通る |
+| R4 args_os | 非 UTF-8 argv で panic せず `UnsupportedPathEncoding` |
+| R5 feature 分離 | release バイナリに fault symbol がないことを CI で検査 |
+| R8 checkout 方針 | staged 変更を「拒否」するか「stash 相当」にするか決定し、仕様と実装を一致 |
+| R9 性能 | 10k files で status < 1 s、commit < 1 s。stat cache か差分検証を導入 |
+| R10 fuzz | 1M 回の object/index/ref decode で panic / OOM なし |
+| 外部再レビュー | Blocker 0、High 0 または受容記録 |
+
+**Exit gate**: 上記がすべて通り、`VERIFICATION.md` の未対応表が「意図的」だけになる。
+
+---
+
+### v0.2 — Line model / branchline / sideline
+
+目的: 「複数 line を 1 リポジトリで扱う」という metro の核を作る。
+
+#### v0.2.0 line 基本
+
+- `tag`（軽量 tag）
+- `line add/list/show/rename/move`
+- `change` / `end` / `close`
+- tombstone ref（削除 line を GC root として保持）
+- line ごとの `line.toml` / tombstone
+- `--line` と `METRO_LINE` の優先順位を固定
+- line 単位 lock（repo-wide から移行）
+
+完了条件:
+
+- line の作成・切替・終了・削除が crash-safe
+- tombstone を消しても `fsck` が通る
+- 2 line の並列 commit が ref CAS で競合しない
+
+#### v0.2.1 branchline（external checkout）
+
+- `.metro_branchline`、`checkouts/<line-id>`
+- 共有 object store、worktree のみ複製
+- branchline 作成時の fork sideline 複製
+- branchline の `HEAD` を持たない（ref が唯一の head）
+
+完了条件:
+
+- branchline の checkout / commit / fsck が central と独立して動く
+- branchline 削除で central の object が消えない
+
+#### v0.2.2 sideline（nested repo + Mount）
+
+- `.metro_sideline`、Mount tree entry（kind=3）
+- fork ID `[BranchlineID]-[SidelineID]`
+- 間接登録、central pack
+- cross-repo の検出と拒否（v0.2 では transaction を広げない）
+
+完了条件:
+
+- sideline 単体の commit / fsck
+- branchline 作成時の fork と ID 再割当
+- Mount を含む tree の checkout が安全（symlink 親子と同様の検査）
+
+#### v0.2.3 規模
+
+- chunking（content-defined chunk、chunklist object）
+- pack / 圧縮の改善
+- GC（tombstone を root、未到達 object 削除）
+- 100k files / 10 GB の bench
+- `max_path_bytes` の config 貫通
+
+完了条件:
+
+- 100k files で status < 200 ms、commit < 500 ms（stretch）
+- GC 後に `fsck` 0、削除してはいけない object が残る
+- chunking の parameter を format に固定し、再現可能
+
+**Exit gate**: branchline / sideline / GC / chunking の e2e が通り、format v1 の変更点が文書化される。
+
+---
+
+### v0.2.5 — 所有権・署名（任意だが推奨）
+
+- Ed25519 署名（commit v2）
+- key generate/list/trust/revoke
+- owners / policy（line 名でなく line ID）
+- `verify`
+- audit hash chain
+
+完了条件:
+
+- 署名付き commit の検証、改ざん検出
+- revoke / trust の状態が commit にスナップショットされる
+- policy 違反が warn / strict で再現
+
+> 複数人・CI で使うなら v0.3 より前に必要。単独利用なら v0.3 の後でもよい。
+
+---
+
+### v0.3 — Collaboration
+
+- merge（3-way、conflict marker、`merge --abort`）
+- remote / clone / push / pull（metro 独自 wire、Git 非互換）
+- view / pinned
+- `reset --hard`（明示的な危険操作として）
+- addon / package
+- `metro-sync`
+
+完了条件:
+
+- 2 line の merge が conflict を含めて再現可能
+- push / pull で object 欠落がなく、`fsck` が通る
+- merge 競合の自動テスト
+
+---
+
+### v1.0 — 安定版
+
+- format v1 freeze（object / tree / index / ref / config / Mount / chunklist / signature）
+- アップグレード・マイグレーション手順
+- Windows / Linux / ARM64 のサポート宣言
+- 電源断・fuzz・malicious repo の継続試験
+- 100k files / 10 GB の性能保証
+- バックアップ / 復元手順
+
+**Exit gate**: 3 OS、電源断、破損、merge、remote、移行のすべてが通り、format を変えないと宣言できる。
+
+---
+
+## 3. 依存関係
+
+```text
+v0.1.x hardening
+   ├── power-loss / fsync
+   ├── Linux / ARM64
+   └── checkout policy
+        │
+        ▼
+v0.2.0 line 基本
+        │
+        ├── v0.2.1 branchline
+        │        │
+        │        ▼
+        │   v0.2.2 sideline / Mount
+        │        │
+        │        ▼
+        │   v0.2.3 chunking / GC / 100k
+        │
+        └── v0.2.5 keys / policy / audit chain
+                 │
+                 ▼
+            v0.3 merge / remote
+                 │
+                 ▼
+              v1.0 format freeze
+```
+
+- **merge は line と branchline の後**。line が安定しないと merge の意味が定まらない。
+- **format freeze は chunking / Mount / 署名の後**。先に freeze すると移行が地獄になる。
+- **GC は tombstone の後**。tombstone がないと「削除した line の object」を消してしまう。
+
+---
+
+## 4. 直近 10 タスク（優先順）
+
+1. 電源断試験の環境を作る（Hyper-V / VirtualBox + 強制電源断）
+2. `objects/` 親ディレクトリ fsync（R3）
+3. Linux x86_64 / ARM64 の CI を追加（R2）
+4. `status` / `commit` の 10k files 計測と stat cache 設計（R9）
+5. staged checkout の方針決定（R8）
+6. `args_os` 対応（R4）
+7. fault feature の release 分離（R5）
+8. decode fuzz（R10）
+9. line 基本（tag / line add/change/end）の設計確定
+10. branchline / sideline の最小 e2e
+
+---
+
+## 5. リスク
+
+| リスク | 影響 | 対策 |
+|---|---|---|
+| format を早く freeze する | 移行不能 | chunking / Mount / 署名まで freeze しない |
+| branchline と line の二重モデル | 実装分裂 | v0.2.0 で line を確定してから branchline |
+| Windows の FS 差異 | 破損・性能 | 電源断 + NTFS + reparse + long path を CI |
+| 性能（全ハッシュ / 全 tree 検証） | 大規模で使えない | stat cache、差分検証、bench gate |
+| 複数人利用 | 署名・policy 不足 | v0.2.5 を前倒しする判断 |
+| merge の複雑さ | v0.3 が終わらない | 3-way のみ、rename detection は後回し |
+
+---
+
+## 6. 非ゴール
+
+- Git の wire / storage / index 互換
+- リアルタイム同期
+- クラウドホスト型のサービス
+- GUI（CLI と API のみ）
+- rename detection（v1.0 まで不要）
