@@ -47,10 +47,12 @@ pub fn run(
 ) -> Result<FsckReport, CoreError> {
     let mut report = FsckReport::default();
 
+    let mut ref_ok = true;
     let reference = match refs.read() {
         Ok(reference) => reference.unwrap_or(crate::refs::Ref::UNBORN),
         Err(error) => {
             report.error("ref", error.to_string());
+            ref_ok = false;
             crate::refs::Ref::UNBORN
         }
     };
@@ -99,7 +101,7 @@ pub fn run(
 
     let all_objects = store.list_object_ids()?;
     for id in all_objects {
-        if !reachable.contains(&id) {
+        if ref_ok && !reachable.contains(&id) {
             report.unreachable.push(id);
         }
         if let Err(error) = store.verify(id) {

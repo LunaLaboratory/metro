@@ -196,7 +196,7 @@ impl ObjectStore {
         #[cfg(feature = "fault")]
         crate::fault::hit(crate::fault::FaultPoint::ObjectBeforeRename)?;
 
-        match fs::rename(&temp, &final_path) {
+        match rename_with_retry(&temp, &final_path) {
             Ok(()) => {}
             Err(error) => {
                 let _ = fs::remove_file(&temp);
@@ -303,7 +303,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         file.sync_all()?;
         #[cfg(feature = "fault")]
         crate::fault::hit(crate::fault::FaultPoint::AtomicWriteBeforeRename)?;
-        match fs::rename(&temp, path) {
+        match rename_with_retry(&temp, path) {
             Ok(()) => {
                 #[cfg(feature = "fault")]
                 crate::fault::hit(crate::fault::FaultPoint::AtomicWriteAfterRename)?;
@@ -330,7 +330,7 @@ pub fn atomic_replace(source: &Path, destination: &Path) -> Result<(), StorageEr
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     #[cfg(feature = "fault")]
     crate::fault::hit(crate::fault::FaultPoint::AtomicReplaceBeforeRename)?;
-    fs::rename(source, destination)?;
+    rename_with_retry(source, destination)?;
     #[cfg(feature = "fault")]
     crate::fault::hit(crate::fault::FaultPoint::AtomicReplaceAfterRename)?;
     fsync_dir(parent)?;
@@ -396,6 +396,24 @@ impl Drop for WriterLock {
 
 fn is_lock_busy(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
+}
+
+/// Windows virus scanners and indexers can hold a file briefly and make
+/// `rename` fail with a sharing violation. Retry a few times before giving up.
+fn rename_with_retry(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut last = None;
+    for attempt in 0..5 {
+        match fs::rename(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last = Some(error);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
 fn is_hex(value: &str) -> bool {

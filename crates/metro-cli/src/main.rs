@@ -992,8 +992,15 @@ fn print_fsck_text(report: &FsckReport) {
     for warning in &report.warnings {
         println!("warning: {warning}");
     }
-    for id in &report.unreachable {
+    const MAX_LIST: usize = 100;
+    for id in report.unreachable.iter().take(MAX_LIST) {
         println!("unreachable: {id}");
+    }
+    if report.unreachable.len() > MAX_LIST {
+        println!(
+            "... {} more unreachable object(s)",
+            report.unreachable.len() - MAX_LIST
+        );
     }
     println!(
         "{} error(s), {} warning(s), {} unreachable object(s)",

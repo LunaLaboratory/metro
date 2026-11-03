@@ -147,6 +147,8 @@ impl CoreError {
                 | Self::UnsupportedFormat(_)
                 | Self::Format(_)
                 | Self::Storage(metro_storage::StorageError::CorruptObject(_))
+                | Self::Storage(metro_storage::StorageError::ObjectNotFound(_))
+                | Self::Storage(metro_storage::StorageError::Format(_))
         )
     }
 }
