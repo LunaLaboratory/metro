@@ -40,10 +40,11 @@ commands:
   fsck [--rebuild-index] [--prune-temp]";
 
 fn main() -> ExitCode {
+    let json_requested = std::env::args().any(|arg| arg == "--json");
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            report_error(&error);
+            report_error(&error, json_requested);
             ExitCode::from(error.exit_code())
         }
     }
@@ -77,10 +78,41 @@ impl CliError {
     }
 }
 
-fn report_error(error: &CliError) {
+fn report_error(error: &CliError, json: bool) {
+    if json {
+        let (code, retryable) = match error {
+            CliError::Usage(_) => ("usage", false),
+            CliError::Core(core) => (
+                if core.is_retryable() {
+                    "retryable"
+                } else if core.is_integrity() {
+                    "corrupt_repository"
+                } else {
+                    "error"
+                },
+                core.is_retryable(),
+            ),
+        };
+        eprintln!(
+            "{{\"error\":{{\"code\":{},\"message\":{},\"retryable\":{}}}}}",
+            json_string(code),
+            json_string(&error.to_string()),
+            retryable
+        );
+        return;
+    }
     match error {
         CliError::Usage(message) => eprintln!("metro: {message}\n\n{USAGE}"),
         CliError::Core(error) => eprintln!("metro: {error}"),
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage(message) => f.write_str(message),
+            Self::Core(error) => write!(f, "{error}"),
+        }
     }
 }
 
@@ -106,6 +138,7 @@ fn run() -> Result<u8, CliError> {
             "--json" => global.json = true,
             "--quiet" => global.quiet = true,
             "--no-color" => {}
+            "-v" | "-vv" => {}
             "--lock-timeout" => {
                 index += 1;
                 let value = args

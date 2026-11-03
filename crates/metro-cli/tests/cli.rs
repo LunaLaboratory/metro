@@ -113,6 +113,24 @@ fn usage_errors_exit_two() {
 }
 
 #[test]
+fn json_errors_are_structured() {
+    let dir = TestDir::new();
+    let output = metro(&dir, &["--json", "status"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = stderr(&output);
+    assert!(error.contains("\"error\":"), "{error}");
+    assert!(error.contains("\"code\":\"error\""), "{error}");
+    assert!(error.contains("\"retryable\":false"), "{error}");
+}
+
+#[test]
+fn verbose_flags_are_accepted() {
+    let dir = TestDir::new();
+    let output = metro(&dir, &["-vv", "init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
 fn json_status_is_machine_readable() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

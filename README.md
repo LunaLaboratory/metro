@@ -27,6 +27,7 @@ v0.1 の規範:
 - `docs/FILESYSTEM.md`: OS / FS ごとの保証とテスト対象
 - `docs/SECURITY.md`: 脅威モデルと必須対策
 - `docs/RELIABILITY.md`: fsck / crash 状態テスト / 次の reliability 作業
+- `docs/VERIFICATION.md`: v0.1 仕様適合マトリクスとクラッシュ検証
 - `DEPENDENCIES.md`: 依存と MSRV
 
 構想・v0.2 以降:

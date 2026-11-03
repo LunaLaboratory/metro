@@ -169,12 +169,12 @@
 | `checkout <rev>` | OK | `checkout_entries` | |
 | `reset --soft` / `--mixed` | OK | CLI / core | |
 | `fsck` / `--rebuild-index` / `--prune-temp` | OK | CLI / core | |
-| `--repo` / `--json` / `--quiet` / `--no-color` / `--lock-timeout` | PARTIAL | `--no-color` は no-op、`-v` は未実装 | |
+| `--repo` / `--json` / `--quiet` / `--no-color` / `--lock-timeout` / `-v` | OK | `--no-color` と `-v` は no-op | |
 | repo 解決（`--repo` → 親方向） | OK | `discover_root` | |
 | revision grammar（HEAD/@/full/short 8+） | OK | `resolve_revision` / test | tag は v0.2 |
 | 省略 ID の一意性 | OK | `AmbiguousRevision` | |
 | 終了コード 0/1/2/3/4 | OK | CLI | |
-| JSON エラー形式 | MISSING | stderr はテキストのみ | |
+| JSON エラー形式 | OK | `--json` 時に stderr へ code/message/retryable | |
 | status / log / show / fsck の JSON schema | PARTIAL | 実装済み、`show` は tree/blob も返す | |
 | untracked を暗黙削除しない | OK | checkout / test | |
 | `.metro` を entry にしない | OK | `is_ignored_name` | |
