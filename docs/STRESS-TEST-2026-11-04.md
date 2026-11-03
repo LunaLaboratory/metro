@@ -12,7 +12,7 @@
 |---|---|
 | 初期ファイル数 | 1,401 |
 | 現在の worktree ファイル数 | 3,184 |
-| 最終 commit 数 | 105 |
+| 最終 commit 数 | 106 |
 | `.metro` サイズ | 951,038 bytes |
 | 初期 init + add + commit | 4,142 ms |
 | `status` | 約 299 ms |
@@ -109,7 +109,7 @@
 | 同一 path への 10 並列 add | 全 exit 0、`fsck` 0、commit 0 |
 | 2 並列 checkout（異なる rev） | 1 件 exit 0、もう 1 件は測定上 null（`fsck` 0、最終 checkout 0） |
 | 追記中のファイルを 21 回 add | 全 exit 0、`fsck` 0、ファイル 3,496 bytes |
-| 最終状態 | `fsck` 0、`status --short` 3 行（意図的な dirty/untracked） |
+| 最終状態 | `fsck` 0、`status --short` 0 行（stress cleanup commit 後） |
 
 ### 所見
 
@@ -120,7 +120,7 @@
 
 ## 8. 総合判定
 
-- **小規模〜中規模のローカル利用**: 実用範囲。120 並列 commit、120 並列 add、720 読取、6 回の実 kill で破損なし。
+- **小規模〜中規模のローカル利用**: 実用範囲。120 並列 commit、120 並列 add、720 読取、6 回の実 kill で破損なし。最終状態は 106 commits、`fsck` 0、working tree clean、unreachable 1（kill 由来の orphan）。
 - **branch / merge / CI 連携**: v0.1 の範囲外。merge 競合試験は未実施（機能がない）。
 - **大事なデータの唯一のコピー**: 電源断試験が未実施のため非推奨。
 - **改善候補**:
