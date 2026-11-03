@@ -12,7 +12,7 @@
 //! decompression. Object IDs are computed over the uncompressed header+payload.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -158,7 +158,8 @@ impl ObjectStore {
         let mut files = Vec::new();
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_file() && name.ends_with(".tmp") {
                 files.push(entry.path());
             }
         }
@@ -227,13 +228,16 @@ impl ObjectStore {
             return Err(StorageError::CorruptObject(id));
         }
         let compressed = &bytes[HEADER_LEN..];
-        let payload = if header.payload_len == 0 {
-            Vec::new()
-        } else {
-            zstd::bulk::decompress(compressed, header.payload_len as usize)
-                .map_err(|_| StorageError::CorruptObject(id))?
-        };
-        if payload.len() != header.payload_len as usize {
+        let limit = u64::from(header.payload_len);
+        let mut decoder = zstd::stream::read::Decoder::new(compressed)
+            .map_err(|_| StorageError::CorruptObject(id))?;
+        let mut payload = Vec::new();
+        decoder
+            .by_ref()
+            .take(limit + 1)
+            .read_to_end(&mut payload)
+            .map_err(|_| StorageError::CorruptObject(id))?;
+        if payload.len() as u64 != limit {
             return Err(StorageError::CorruptObject(id));
         }
 

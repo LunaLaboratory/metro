@@ -23,6 +23,7 @@ metro show <rev>
 metro checkout <rev>
 metro reset --soft|--mixed <rev>
 metro fsck [--rebuild-index] [--prune-temp]
+metro recover
 ```
 
 v0.1 に含めない:
@@ -115,7 +116,8 @@ metro commit -m <msg>
 ```
 
 - index を tree に変換し、ref の head を親とする commit を作る。
-- index が空なら `NothingToCommit`。
+- index が空で HEAD が unborn なら `NothingToCommit`。
+- HEAD がある場合、index が空なら空 tree の commit を許可する（全ファイル削除を commit できる）。
 - `-m` は必須。editor は v0.2。
 - message は UTF-8、1 MiB 以下。
 - author / committer は `config.toml` の `[user]`。未設定なら `UserNotConfigured`。
@@ -231,6 +233,15 @@ metro fsck --prune-temp
 - 検査項目は `RECOVERY.md` §6。
 - 破損があれば exit 3。
 - 到達不能 object は report のみ。削除しない。
+
+### 5.11 recover
+
+```text
+metro recover
+```
+
+- writer lock の下で `index.next` の apply / discard、index の再構築を行う。
+- `fsck` の警告から案内される復旧コマンド。
 
 ---
 

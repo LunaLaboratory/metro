@@ -5,6 +5,7 @@
 
 pub const DEFAULT_CONTEXT: usize = 3;
 const MAX_LCS_CELLS: usize = 4_000_000;
+const MAX_DIFF_BYTES: usize = 16 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,12 +49,17 @@ pub fn unified_diff(
         Err(_) => return DiffOutput::Binary,
     };
 
-    let old_lines: Vec<&str> = old_text.split_inclusive('\n').collect();
-    let new_lines: Vec<&str> = new_text.split_inclusive('\n').collect();
-
-    if old_lines.len().saturating_mul(new_lines.len()) > MAX_LCS_CELLS {
+    if old.len() > MAX_DIFF_BYTES || new.len() > MAX_DIFF_BYTES {
         return DiffOutput::TooLarge;
     }
+    let old_count = count_lines(old);
+    let new_count = count_lines(new);
+    if old_count.saturating_mul(new_count) > MAX_LCS_CELLS {
+        return DiffOutput::TooLarge;
+    }
+
+    let old_lines: Vec<&str> = old_text.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new_text.split_inclusive('\n').collect();
 
     let ops = lcs_ops(&old_lines, &new_lines);
     let tagged = tag_lines(&ops, &old_lines, &new_lines);
@@ -74,6 +80,13 @@ pub fn unified_diff(
 struct Tagged {
     tag: char,
     line: String,
+}
+
+fn count_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    bytes.iter().filter(|byte| **byte == b'\n').count() + 1
 }
 
 fn lcs_ops(old: &[&str], new: &[&str]) -> Vec<Op> {

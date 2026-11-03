@@ -41,7 +41,9 @@ fn walk(root: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), CoreErro
     };
     for entry in fs::read_dir(&directory)? {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name().into_string().map_err(|name| {
+            CoreError::UnsupportedPathEncoding(name.to_string_lossy().into_owned())
+        })?;
         if is_ignored_name(&name) {
             continue;
         }
@@ -125,9 +127,11 @@ pub fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 pub fn read_all_files(
     root: &Path,
 ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, CoreError> {
+    const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
     let mut map = std::collections::BTreeMap::new();
+    let mut total = 0u64;
     for path in list_files(root)? {
-        let full = root.join(&path);
+        let full = safe_worktree_path(root, &path)?;
         let metadata = fs::symlink_metadata(&full)?;
         if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
             return Err(CoreError::SymlinkUnsupported(path));
@@ -135,9 +139,65 @@ pub fn read_all_files(
         if !metadata.is_file() {
             continue;
         }
+        total += metadata.len();
+        if total > MAX_TOTAL_BYTES {
+            return Err(CoreError::DiffTooLarge(format!(
+                "working tree exceeds {MAX_TOTAL_BYTES} bytes"
+            )));
+        }
         map.insert(path, fs::read(&full)?);
     }
     Ok(map)
+}
+
+/// Resolve `relative` under `root` while rejecting any symlink or reparse
+/// point in an existing prefix. This prevents checkout/add from walking out of
+/// the repository through a replaced directory.
+pub fn safe_worktree_path(root: &Path, relative: &str) -> Result<std::path::PathBuf, CoreError> {
+    if relative.is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    let mut current = root.to_path_buf();
+    for component in relative.split('/') {
+        if component.is_empty() {
+            return Err(CoreError::InvalidPath(relative.to_owned()));
+        }
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() || is_reparse_point(&metadata) => {
+                return Err(CoreError::SymlinkUnsupported(relative.to_owned()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(root.join(relative))
+}
+
+/// Recursively list `*.tmp` files under a directory (used for metadata temp
+/// leftovers in every `.metro` subdirectory).
+pub fn list_temp_files(dir: &Path) -> Result<Vec<std::path::PathBuf>, CoreError> {
+    let mut out = Vec::new();
+    collect_temp_files(dir, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn collect_temp_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), CoreError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_temp_files(&entry.path(), out)?;
+        } else if file_type.is_file() && entry.file_name().to_string_lossy().ends_with(".tmp") {
+            out.push(entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// Read blob bytes from a file, returning `None` when the file is gone.

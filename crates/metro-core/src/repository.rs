@@ -67,13 +67,13 @@ impl Repository {
         let root = root.as_ref().to_path_buf();
         let metro_dir = root.join(".metro");
         let config_path = metro_dir.join("config.toml");
+        let lock = WriterLock::acquire(&metro_dir)?;
         if config_path.is_file() {
             return Err(CoreError::AlreadyInitialized);
         }
 
         let line_id = generate_line_id();
         let config = RepoConfig::new(line_id, user_name, user_email);
-        let lock = WriterLock::acquire(&metro_dir)?;
 
         fs::create_dir_all(metro_dir.join("objects").join("tmp"))?;
         fs::create_dir_all(metro_dir.join("locks"))?;
@@ -188,6 +188,27 @@ impl Repository {
         worktree::read_all_files(&self.root)
     }
 
+    fn hash_worktree_file(&self, path: &Path) -> Result<ObjectId, CoreError> {
+        let metadata = fs::symlink_metadata(path)?;
+        let size = metadata.len();
+        if size > u64::from(self.store.max_object_size()) {
+            return Err(CoreError::Storage(
+                metro_storage::StorageError::PayloadTooLarge {
+                    len: size as usize,
+                    max: self.store.max_object_size() as usize,
+                },
+            ));
+        }
+        let payload_len = u32::try_from(size).map_err(|_| {
+            CoreError::Storage(metro_storage::StorageError::PayloadTooLarge {
+                len: size as usize,
+                max: u32::MAX as usize,
+            })
+        })?;
+        let mut file = fs::File::open(path)?;
+        Ok(metro_format::hash_blob_stream(&mut file, payload_len)?)
+    }
+
     // ---------------------------------------------------------------- staging
 
     pub fn stage_file(&self, relative_path: &str) -> Result<IndexEntry, CoreError> {
@@ -209,7 +230,7 @@ impl Repository {
         let mut count = 0;
         for path in paths {
             let relative = worktree::normalize_relative(path)?;
-            let full = self.root.join(&relative);
+            let full = worktree::safe_worktree_path(&self.root, &relative)?;
             let metadata = match fs::symlink_metadata(&full) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -245,7 +266,7 @@ impl Repository {
         let paths: Vec<String> = index.entries().iter().map(|e| e.path.clone()).collect();
         let mut count = 0;
         for path in paths {
-            let full = self.root.join(&path);
+            let full = worktree::safe_worktree_path(&self.root, &path)?;
             match fs::symlink_metadata(&full) {
                 Ok(metadata)
                     if metadata.file_type().is_symlink()
@@ -255,6 +276,12 @@ impl Repository {
                 }
                 Ok(metadata) if metadata.is_file() => {
                     self.stage_into_index(&mut index, &path)?;
+                    count += 1;
+                }
+                Ok(metadata) if metadata.is_dir() => {
+                    // A tracked file was replaced by a directory; stage the
+                    // deletion, then the caller can add the new directory.
+                    index.remove(&path);
                     count += 1;
                 }
                 Ok(_) => return Err(CoreError::InvalidPath(path)),
@@ -271,13 +298,21 @@ impl Repository {
 
     fn stage_into_index(&self, index: &mut Index, relative: &str) -> Result<IndexEntry, CoreError> {
         validate_index_path(relative)?;
-        let full = self.root.join(relative);
+        let full = worktree::safe_worktree_path(&self.root, relative)?;
         let metadata = fs::symlink_metadata(&full)?;
         if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) {
             return Err(CoreError::SymlinkUnsupported(relative.to_owned()));
         }
         if !metadata.is_file() {
             return Err(CoreError::InvalidPath(relative.to_owned()));
+        }
+        if metadata.len() > u64::from(self.store.max_object_size()) {
+            return Err(CoreError::Storage(
+                metro_storage::StorageError::PayloadTooLarge {
+                    len: metadata.len() as usize,
+                    max: self.store.max_object_size() as usize,
+                },
+            ));
         }
         let contents = fs::read(&full)?;
         let blob_id = self.store.write(&Object::Blob(Blob::new(contents)))?;
@@ -310,11 +345,11 @@ impl Repository {
     pub fn status(&self) -> Result<Status, CoreError> {
         let head = self.head()?;
         let index = self.read_index()?;
-        let head_entries = self.head_tree_entries()?;
+        let head_entries = self.tree_entries_at(head)?;
 
-        let head_map: BTreeMap<&str, ObjectId> = head_entries
+        let head_map: BTreeMap<&str, &IndexEntry> = head_entries
             .iter()
-            .map(|entry| (entry.path.as_str(), entry.blob_id))
+            .map(|entry| (entry.path.as_str(), entry))
             .collect();
         let index_map: BTreeMap<&str, &IndexEntry> = index
             .entries()
@@ -336,20 +371,24 @@ impl Repository {
                     path: path.to_owned(),
                     kind: ChangeKind::Deleted,
                 }),
-                (Some(old), Some(new)) if *old != new.blob_id => staged.push(StatusEntry {
-                    path: path.to_owned(),
-                    kind: ChangeKind::Modified,
-                }),
+                (Some(old), Some(new)) if old.blob_id != new.blob_id || old.mode != new.mode => {
+                    staged.push(StatusEntry {
+                        path: path.to_owned(),
+                        kind: ChangeKind::Modified,
+                    })
+                }
                 _ => {}
             }
         }
 
         let mut unstaged = Vec::new();
         for entry in index.entries() {
-            let full = self.root.join(&entry.path);
+            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
             match fs::symlink_metadata(&full) {
                 Ok(metadata) if metadata.is_file() => {
-                    if worktree::hash_file(&full)? != entry.blob_id {
+                    if self.hash_worktree_file(&full)? != entry.blob_id
+                        || file_mode(&metadata) != entry.mode
+                    {
                         unstaged.push(StatusEntry {
                             path: entry.path.clone(),
                             kind: ChangeKind::Modified,
@@ -394,7 +433,7 @@ impl Repository {
 
         let ref_state = self.ref_state()?;
         let index = self.read_index()?;
-        if index.entries().is_empty() {
+        if index.entries().is_empty() && ref_state.head.is_zero() {
             return Err(CoreError::NoChanges);
         }
         let tree_id = write_tree_from_index(&self.store, index.entries())?;
@@ -424,7 +463,7 @@ impl Repository {
             self.line_id,
         )?;
         let commit_id = self.store.write(&Object::Commit(commit))?;
-        self.verify_object_graph(commit_id)?;
+        self.verify_new_commit(commit_id, tree_id)?;
 
         let next_generation = ref_state
             .generation
@@ -516,10 +555,15 @@ impl Repository {
     // ----------------------------------------------------------------- trees
 
     pub fn head_tree_entries(&self) -> Result<Vec<IndexEntry>, CoreError> {
-        match self.head_commit()? {
-            Some(commit) => self.flatten_tree(commit.tree()),
-            None => Ok(Vec::new()),
+        self.tree_entries_at(self.head()?)
+    }
+
+    fn tree_entries_at(&self, head: ObjectId) -> Result<Vec<IndexEntry>, CoreError> {
+        if head.is_zero() {
+            return Ok(Vec::new());
         }
+        let commit = self.read_commit(head)?;
+        self.flatten_tree(commit.tree())
     }
 
     pub fn revision_tree_entries(&self, revision: &str) -> Result<Vec<IndexEntry>, CoreError> {
@@ -567,6 +611,17 @@ impl Repository {
 
     fn checkout_entries(&self, target_entries: &[IndexEntry]) -> Result<(), CoreError> {
         let index = self.read_index()?;
+        let ref_state = self.ref_state()?;
+        // Validate the target index (duplicates, case collisions, path rules)
+        // before touching the working tree.
+        let next_index = Index::new(
+            self.line_id,
+            ref_state.head,
+            ref_state.generation,
+            now_ns(),
+            target_entries.to_vec(),
+        )?;
+
         let target_map: BTreeMap<&str, &IndexEntry> = target_entries
             .iter()
             .map(|entry| (entry.path.as_str(), entry))
@@ -577,11 +632,40 @@ impl Repository {
             .map(|entry| (entry.path.as_str(), entry))
             .collect();
 
+        // ---------------------------------------------------------- preflight
         for entry in target_entries {
             if entry.mode == FileMode::Symlink {
                 return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
             }
-            let full = self.root.join(&entry.path);
+            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
+
+            // A parent component may currently be a tracked file that the
+            // target replaces with a directory.
+            let components: Vec<&str> = entry.path.split('/').collect();
+            let mut prefix = String::new();
+            for component in &components[..components.len() - 1] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(component);
+                let prefix_path = worktree::safe_worktree_path(&self.root, &prefix)?;
+                if let Ok(metadata) = fs::symlink_metadata(&prefix_path) {
+                    if metadata.is_file() {
+                        if target_map.contains_key(prefix.as_str()) {
+                            return Err(CoreError::InvalidPath(entry.path.clone()));
+                        }
+                        match index_map.get(prefix.as_str()) {
+                            Some(previous) => {
+                                if self.hash_worktree_file(&prefix_path)? != previous.blob_id {
+                                    return Err(CoreError::DirtyWorktree(prefix.clone()));
+                                }
+                            }
+                            None => return Err(CoreError::UntrackedConflict(prefix.clone())),
+                        }
+                    }
+                }
+            }
+
             match fs::symlink_metadata(&full) {
                 Ok(metadata)
                     if metadata.file_type().is_symlink()
@@ -591,11 +675,29 @@ impl Repository {
                 }
                 Ok(metadata) if metadata.is_file() => {
                     if let Some(previous) = index_map.get(entry.path.as_str()) {
-                        if worktree::hash_file(&full)? != previous.blob_id {
+                        if self.hash_worktree_file(&full)? != previous.blob_id {
                             return Err(CoreError::DirtyWorktree(entry.path.clone()));
                         }
-                    } else if worktree::hash_file(&full)? != entry.blob_id {
+                    } else if self.hash_worktree_file(&full)? != entry.blob_id {
                         return Err(CoreError::UntrackedConflict(entry.path.clone()));
+                    }
+                }
+                Ok(metadata) if metadata.is_dir() => {
+                    // A tracked directory becomes a file. Every path below it
+                    // must be tracked, clean, and absent from the target.
+                    for file in worktree::list_files_under(&self.root, &entry.path)? {
+                        if target_map.contains_key(file.as_str()) {
+                            return Err(CoreError::InvalidPath(entry.path.clone()));
+                        }
+                        match index_map.get(file.as_str()) {
+                            Some(previous) => {
+                                let file_path = worktree::safe_worktree_path(&self.root, &file)?;
+                                if self.hash_worktree_file(&file_path)? != previous.blob_id {
+                                    return Err(CoreError::DirtyWorktree(file));
+                                }
+                            }
+                            None => return Err(CoreError::UntrackedConflict(file)),
+                        }
                     }
                 }
                 Ok(_) => return Err(CoreError::InvalidPath(entry.path.clone())),
@@ -604,21 +706,11 @@ impl Repository {
             }
         }
 
-        for entry in target_entries {
-            let full = self.root.join(&entry.path);
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let bytes = self.blob_bytes(entry.blob_id)?;
-            atomic_write(&full, &bytes)?;
-            apply_mode(&full, entry.mode)?;
-        }
-
         for entry in index.entries() {
             if target_map.contains_key(entry.path.as_str()) {
                 continue;
             }
-            let full = self.root.join(&entry.path);
+            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
             match fs::symlink_metadata(&full) {
                 Ok(metadata)
                     if metadata.file_type().is_symlink()
@@ -627,7 +719,7 @@ impl Repository {
                     return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
                 }
                 Ok(metadata) if metadata.is_file() => {
-                    if worktree::hash_file(&full)? != entry.blob_id {
+                    if self.hash_worktree_file(&full)? != entry.blob_id {
                         return Err(CoreError::DirtyWorktree(entry.path.clone()));
                     }
                 }
@@ -635,6 +727,14 @@ impl Repository {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+
+        // ----------------------------------------------------------- mutation
+        for entry in index.entries() {
+            if target_map.contains_key(entry.path.as_str()) {
+                continue;
+            }
+            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
             match fs::remove_file(&full) {
                 Ok(()) => {
                     if let Some(parent) = full.parent() {
@@ -646,15 +746,17 @@ impl Repository {
             }
         }
 
-        let ref_state = self.ref_state()?;
-        let next = Index::new(
-            self.line_id,
-            ref_state.head,
-            ref_state.generation,
-            now_ns(),
-            target_entries.to_vec(),
-        )?;
-        next.write(&self.index_path())?;
+        for entry in target_entries {
+            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let bytes = self.blob_bytes(entry.blob_id)?;
+            atomic_write(&full, &bytes)?;
+            apply_mode(&full, entry.mode)?;
+        }
+
+        next_index.write(&self.index_path())?;
         Ok(())
     }
 
@@ -713,6 +815,7 @@ impl Repository {
     pub fn rebuild_index_from_head(&self) -> Result<(), CoreError> {
         let _lock = self.lock()?;
         let ref_state = self.ref_state()?;
+        remove_if_exists(&self.index_next_path())?;
         let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
         rebuilt.write(&self.index_path())?;
         Ok(())
@@ -722,19 +825,9 @@ impl Repository {
     pub fn prune_temp_files(&self) -> Result<usize, CoreError> {
         let _lock = self.lock()?;
         let mut count = 0;
-        for path in self.store.list_temp_files()? {
+        for path in worktree::list_temp_files(&self.metro_dir)? {
             fs::remove_file(path)?;
             count += 1;
-        }
-        let tmp = self.metro_dir.join("tmp");
-        if tmp.is_dir() {
-            for entry in fs::read_dir(tmp)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    fs::remove_file(entry.path())?;
-                    count += 1;
-                }
-            }
         }
         Ok(count)
     }
@@ -770,7 +863,19 @@ impl Repository {
             None
         };
         let next = if self.index_next_path().is_file() {
-            Some(Index::read(&self.index_next_path(), self.line_id)?)
+            match Index::read(&self.index_next_path(), self.line_id) {
+                Ok(index) => Some(index),
+                Err(CoreError::CorruptIndex(_)) => {
+                    remove_if_exists(&self.index_next_path())?;
+                    let _ = crate::audit::record(
+                        &self.metro_dir,
+                        "recover.discard-index-next",
+                        ref_state.head,
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -826,27 +931,30 @@ impl Repository {
         Index::new(self.line_id, head, generation, now_ns(), entries)
     }
 
-    /// Verify every object reachable from `root` by reading and hashing it.
-    fn verify_object_graph(&self, root: ObjectId) -> Result<(), CoreError> {
-        let mut stack = vec![root];
+    /// Verify the commit object and its tree graph (not the whole history).
+    ///
+    /// Parents are verified by `read_commit` in the commit path; deep history
+    /// verification is `fsck`'s job.
+    fn verify_new_commit(&self, commit_id: ObjectId, tree_id: ObjectId) -> Result<(), CoreError> {
+        self.store.verify(commit_id)?;
+        let mut stack = vec![tree_id];
         let mut visited = HashSet::new();
         while let Some(id) = stack.pop() {
             if !visited.insert(id) {
                 continue;
             }
             match self.store.read(id)? {
-                Object::Commit(commit) => {
-                    stack.push(commit.tree());
-                    for parent in commit.parents() {
-                        stack.push(*parent);
-                    }
-                }
                 Object::Tree(tree) => {
                     for entry in tree.entries() {
                         stack.push(entry.id);
                     }
                 }
                 Object::Blob(_) => {}
+                Object::Commit(_) => {
+                    return Err(CoreError::CorruptIndex(format!(
+                        "tree points at a commit: {id}"
+                    )))
+                }
             }
         }
         Ok(())
@@ -956,7 +1064,7 @@ fn apply_mode(_path: &Path, _mode: FileMode) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metro_domain::TreeEntryKind;
+    use metro_domain::{Tree, TreeEntry, TreeEntryKind};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1046,6 +1154,230 @@ mod tests {
         let dir = TestDir::new();
         let repo = init(&dir);
         assert!(matches!(repo.commit("empty"), Err(CoreError::NoChanges)));
+    }
+
+    #[test]
+    fn can_commit_an_empty_tree_after_deleting_everything() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        fs::remove_file(dir.0.join("a.txt")).unwrap();
+        repo.add_all_tracked().unwrap();
+        let second = repo.commit("delete all").unwrap();
+        let commit = repo.head_commit().unwrap().unwrap();
+        assert_eq!(repo.head().unwrap(), second);
+        let tree = match repo.store().read(commit.tree()).unwrap() {
+            Object::Tree(tree) => tree,
+            other => panic!("expected tree, got {other:?}"),
+        };
+        assert!(tree.entries().is_empty());
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn checkout_handles_file_directory_transitions() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "node", "file\n");
+        let first = commit_files(&repo, "file");
+
+        fs::remove_file(dir.0.join("node")).unwrap();
+        write(&dir, "node/x", "inside\n");
+        repo.add_all_tracked().unwrap();
+        repo.add_paths(&["node".to_owned()]).unwrap();
+        let second = repo.commit("directory").unwrap();
+
+        repo.checkout(&first.to_hex()).unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("node")).unwrap(), "file\n");
+        repo.checkout(&second.to_hex()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.0.join("node/x")).unwrap(),
+            "inside\n"
+        );
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn fsck_rejects_a_ref_pointing_at_a_blob() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        let blob = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"x".to_vec())))
+            .unwrap();
+        let reference = repo.ref_state().unwrap();
+        assert!(reference.is_unborn());
+        repo.refs()
+            .write(
+                None,
+                Ref {
+                    head: blob,
+                    generation: reference.generation + 1,
+                },
+            )
+            .unwrap();
+        let report = repo.fsck().unwrap();
+        assert!(!report.ok());
+        assert!(report
+            .errors
+            .iter()
+            .any(|issue| issue.code == "ref_not_commit"));
+    }
+
+    #[test]
+    fn corrupt_index_next_is_discarded_by_recovery() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        fs::write(repo.index_next_path(), b"broken").unwrap();
+        let report = repo.fsck().unwrap();
+        assert!(report.errors.iter().any(|issue| issue.code == "index_next"));
+        repo.recover().unwrap();
+        assert!(!repo.index_next_path().exists());
+        write(&dir, "a.txt", "two\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+        repo.commit("second").unwrap();
+    }
+
+    #[test]
+    fn rebuild_index_discards_a_pending_index_next() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let ref_state = repo.ref_state().unwrap();
+        let mut next = repo.read_index().unwrap();
+        next.head = ref_state.head;
+        next.index_generation = ref_state.generation + 1;
+        next.write(&repo.index_next_path()).unwrap();
+        repo.rebuild_index_from_head().unwrap();
+        assert!(!repo.index_next_path().exists());
+        write(&dir, "b.txt", "b\n");
+        repo.add_paths(&["b.txt".to_owned()]).unwrap();
+        let index = repo.read_index().unwrap();
+        assert!(!index.entries().iter().any(|entry| entry.path == "c.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_reports_mode_only_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "run.sh", "echo\n");
+        commit_files(&repo, "first");
+        let path = dir.0.join("run.sh");
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        let status = repo.status().unwrap();
+        assert_eq!(status.unstaged.len(), 1);
+        repo.add_paths(&["run.sh".to_owned()]).unwrap();
+        let status = repo.status().unwrap();
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.staged[0].kind, ChangeKind::Modified);
+        repo.commit("mode").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_rejects_symlinked_parent() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "keep.txt", "keep\n");
+        let first = commit_files(&repo, "first");
+
+        let blob = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"x".to_vec())))
+            .unwrap();
+        let entries =
+            vec![IndexEntry::new("dir/x", FileMode::Regular, blob, 1, 0, 0, [0; 24], 0).unwrap()];
+        let tree = write_tree_from_index(repo.store(), &entries).unwrap();
+        let identity = Identity::new("Test", "test@example.com", 0, 0);
+        let commit = Commit::new(
+            vec![first],
+            tree,
+            identity.clone(),
+            identity,
+            "target",
+            repo.line_id(),
+        )
+        .unwrap();
+        let target = repo.store().write(&Object::Commit(commit)).unwrap();
+
+        let outside = std::env::temp_dir().join(format!(
+            "metro-outside-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.0.join("dir")).unwrap();
+
+        let result = repo.checkout(&target.to_hex());
+        assert!(matches!(result, Err(CoreError::SymlinkUnsupported(_))));
+        assert!(!outside.join("x").exists());
+        assert!(dir.0.join("keep.txt").is_file());
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn add_rejects_case_collision_without_bricking_the_index() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+        let result = repo.add_paths(&["A.txt".to_owned()]);
+        assert!(matches!(result, Err(CoreError::CorruptIndex(_))));
+        // The index file must still be readable and contain only a.txt.
+        let index = repo.read_index().unwrap();
+        assert_eq!(index.entries().len(), 1);
+        assert_eq!(index.entries()[0].path, "a.txt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkout_validates_target_before_mutating_the_worktree() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "keep.txt", "keep\n");
+        let first = commit_files(&repo, "first");
+
+        let a = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"A".to_vec())))
+            .unwrap();
+        let b = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"a".to_vec())))
+            .unwrap();
+        let upper = TreeEntry::new("A.txt", FileMode::Regular, TreeEntryKind::Blob, a).unwrap();
+        let lower = TreeEntry::new("a.txt", FileMode::Regular, TreeEntryKind::Blob, b).unwrap();
+        let tree = Tree::new(vec![upper, lower]).unwrap();
+        let tree_id = repo.store().write(&Object::Tree(tree)).unwrap();
+        let identity = Identity::new("Test", "test@example.com", 0, 0);
+        let commit = Commit::new(
+            vec![first],
+            tree_id,
+            identity.clone(),
+            identity,
+            "case collision",
+            repo.line_id(),
+        )
+        .unwrap();
+        let target = repo.store().write(&Object::Commit(commit)).unwrap();
+
+        let result = repo.checkout(&target.to_hex());
+        assert!(matches!(result, Err(CoreError::CorruptIndex(_))));
+        assert_eq!(
+            fs::read_to_string(dir.0.join("keep.txt")).unwrap(),
+            "keep\n"
+        );
+        assert!(!dir.0.join("A.txt").exists());
+        assert!(!dir.0.join("a.txt").exists());
     }
 
     #[test]

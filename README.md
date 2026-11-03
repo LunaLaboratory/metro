@@ -71,6 +71,7 @@ metro show <rev>
 metro checkout <rev>
 metro reset --soft|--mixed <rev>
 metro fsck [--rebuild-index] [--prune-temp]
+metro recover
 ```
 
 - `<rev>` は `HEAD` / `@` / `b3:<hex>` / 8 文字以上の一意な hex 省略形。

@@ -101,19 +101,7 @@ impl Index {
             }
         }
         if cfg!(windows) {
-            let mut seen: std::collections::HashMap<String, &str> =
-                std::collections::HashMap::new();
-            for entry in &entries {
-                let key = entry.path.to_lowercase();
-                if let Some(previous) = seen.insert(key, entry.path.as_str()) {
-                    if previous != entry.path {
-                        return Err(CoreError::CorruptIndex(format!(
-                            "case collision: {previous} and {}",
-                            entry.path
-                        )));
-                    }
-                }
-            }
+            check_case_collisions(&entries)?;
         }
         Ok(Self {
             line_id,
@@ -144,6 +132,7 @@ impl Index {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        check_case_collisions(&self.entries)?;
         let entry_count = u32::try_from(self.entries.len())
             .map_err(|_| CoreError::CorruptIndex("too many entries".to_owned()))?;
         let mut writer = Writer::default();
@@ -237,6 +226,25 @@ impl Index {
         atomic_write(path, &self.encode()?)?;
         Ok(())
     }
+}
+
+fn check_case_collisions(entries: &[IndexEntry]) -> Result<(), CoreError> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for entry in entries {
+        let key = entry.path.to_lowercase();
+        if let Some(previous) = seen.insert(key, entry.path.as_str()) {
+            if previous != entry.path {
+                return Err(CoreError::CorruptIndex(format!(
+                    "case collision: {previous} and {}",
+                    entry.path
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_index_path(path: &str) -> Result<(), CoreError> {

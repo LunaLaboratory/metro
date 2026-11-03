@@ -103,6 +103,34 @@ pub fn verify_object_id(expected: ObjectId, bytes: &[u8]) -> Result<(), FormatEr
     }
 }
 
+/// Hash a blob of known length from a reader without buffering the whole file.
+pub fn hash_blob_stream<R: std::io::Read>(
+    reader: &mut R,
+    payload_len: u32,
+) -> std::io::Result<ObjectId> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(MAGIC);
+    hasher.update(&[ObjectType::Blob.as_u8(), FORMAT_VERSION]);
+    hasher.update(&payload_len.to_le_bytes());
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        hasher.update(&buffer[..read]);
+    }
+    if total != u64::from(payload_len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file size changed while hashing",
+        ));
+    }
+    Ok(ObjectId::from_bytes(*hasher.finalize().as_bytes()))
+}
+
 pub fn encode_object(object: &Object) -> Result<Vec<u8>, FormatError> {
     let payload = encode_payload(object);
     let payload_len = u32::try_from(payload.len()).map_err(|_| FormatError::PayloadTooLarge {

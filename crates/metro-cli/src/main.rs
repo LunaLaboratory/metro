@@ -37,7 +37,8 @@ commands:
   show <rev>
   checkout <rev>
   reset --soft|--mixed <rev>
-  fsck [--rebuild-index] [--prune-temp]";
+  fsck [--rebuild-index] [--prune-temp]
+  recover";
 
 fn main() -> ExitCode {
     let json_requested = std::env::args().any(|arg| arg == "--json");
@@ -66,7 +67,7 @@ impl CliError {
         match self {
             Self::Usage(_) => EXIT_USAGE,
             Self::Core(error) => {
-                if error.is_retryable() {
+                if error.is_retryable() || error.is_unsupported() {
                     EXIT_RETRYABLE
                 } else if error.is_integrity() {
                     EXIT_INTEGRITY
@@ -147,7 +148,10 @@ fn run() -> Result<u8, CliError> {
                 let seconds: f64 = value
                     .parse()
                     .map_err(|_| usage("--lock-timeout must be a number"))?;
-                global.lock_timeout = Duration::from_secs_f64(seconds.max(0.0));
+                if !seconds.is_finite() || !(0.0..=3600.0).contains(&seconds) {
+                    return Err(usage("--lock-timeout must be between 0 and 3600"));
+                }
+                global.lock_timeout = Duration::from_secs_f64(seconds);
             }
             "--version" | "-V" => {
                 println!("metro {}", metro_core::VERSION);
@@ -190,6 +194,7 @@ fn run() -> Result<u8, CliError> {
         "checkout" => cmd_checkout(&global, rest),
         "reset" => cmd_reset(&global, rest),
         "fsck" => cmd_fsck(&global, rest),
+        "recover" => cmd_recover(&global, rest),
         other => Err(usage(format!("unknown command: {other}"))),
     }
 }
@@ -248,6 +253,45 @@ fn discover_root(start: &Path) -> Result<PathBuf, CliError> {
     }
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Convert a user-supplied path (relative to the current directory) into a
+/// repository-root-relative path.
+fn repo_relative(repo: &Repository, arg: &str) -> Result<String, CliError> {
+    let cwd = std::env::current_dir().map_err(CoreError::from)?;
+    let cwd = std::fs::canonicalize(&cwd).unwrap_or_else(|_| normalize_lexical(&cwd));
+    let root =
+        std::fs::canonicalize(repo.root()).unwrap_or_else(|_| normalize_lexical(repo.root()));
+    let raw = Path::new(arg);
+    let target = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        cwd.join(raw)
+    };
+    let target = std::fs::canonicalize(&target).unwrap_or_else(|_| normalize_lexical(&target));
+    let relative = target
+        .strip_prefix(&root)
+        .map_err(|_| CoreError::InvalidPath(arg.to_owned()))?;
+    let text = relative.to_string_lossy().replace('\\', "/");
+    if text.is_empty() {
+        Ok(".".to_owned())
+    } else {
+        Ok(text)
+    }
+}
+
 fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
     if args.len() > 1 {
         return Err(usage("init takes at most one directory"));
@@ -276,7 +320,12 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .unwrap_or_else(|| format!("{name}@localhost"));
     warn_if_onedrive(&target);
     Repository::init(&target, name, email)?;
-    if !global.quiet {
+    if global.json {
+        println!(
+            "{{\"initialized\":true,\"path\":{}}}",
+            json_string(&target.display().to_string())
+        );
+    } else if !global.quiet {
         println!("Initialized empty metro repository in {}", target.display());
     }
     Ok(EXIT_OK)
@@ -310,7 +359,9 @@ fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let repo = global.open()?;
     if args.len() == 1 && args[0] == "-A" {
         let count = repo.add_all_tracked()?;
-        if !global.quiet {
+        if global.json {
+            println!("{{\"staged\":{count}}}");
+        } else if !global.quiet {
             println!("staged {count} tracked path(s)");
         }
         return Ok(EXIT_OK);
@@ -318,8 +369,14 @@ fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
     if args.iter().any(|arg| arg == "-A") {
         return Err(usage("-A cannot be combined with explicit paths"));
     }
-    let count = repo.add_paths(args)?;
-    if !global.quiet {
+    let paths: Vec<String> = args
+        .iter()
+        .map(|arg| repo_relative(&repo, arg))
+        .collect::<Result<_, _>>()?;
+    let count = repo.add_paths(&paths)?;
+    if global.json {
+        println!("{{\"staged\":{count}}}");
+    } else if !global.quiet {
         println!("staged {count} path(s)");
     }
     Ok(EXIT_OK)
@@ -575,6 +632,15 @@ fn print_commit(id: &ObjectId, commit: &Commit) {
         "Date:   {}",
         format_time(commit.author().timestamp_ns, commit.author().tz_offset_min)
     );
+    if commit.committer().name != commit.author().name
+        || commit.committer().email != commit.author().email
+    {
+        println!(
+            "Committer: {} <{}>",
+            commit.committer().name,
+            commit.committer().email
+        );
+    }
     println!();
     for line in commit.message().lines() {
         println!("    {line}");
@@ -680,7 +746,9 @@ fn cmd_checkout(global: &Global, args: &[String]) -> Result<u8, CliError> {
     };
     let repo = global.open()?;
     repo.checkout(&revision)?;
-    if !global.quiet {
+    if global.json {
+        println!("{{\"checkout\":{}}}", json_string(&revision));
+    } else if !global.quiet {
         println!("switched working tree to {revision}");
     }
     Ok(EXIT_OK)
@@ -712,7 +780,13 @@ fn cmd_reset(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "soft" => repo.reset_soft(&revision)?,
         _ => repo.reset_mixed(&revision)?,
     }
-    if !global.quiet {
+    if global.json {
+        println!(
+            "{{\"reset\":{},\"revision\":{}}}",
+            json_string(mode),
+            json_string(&revision)
+        );
+    } else if !global.quiet {
         println!("reset ({mode}) to {revision}");
     }
     Ok(EXIT_OK)
@@ -752,6 +826,10 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
 
     let repo = global.open()?;
+    let filters: Vec<String> = filters
+        .iter()
+        .map(|filter| repo_relative(&repo, filter))
+        .collect::<Result<_, _>>()?;
     let (left, right, left_label, right_label) = match positionals.len() {
         0 if staged => (
             Side::Head,
@@ -853,6 +931,20 @@ fn matches_filter(path: &str, filter: &str) -> bool {
     path.strip_prefix(filter)
         .map(|rest| rest.starts_with('/'))
         .unwrap_or(false)
+}
+
+fn cmd_recover(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    if !args.is_empty() {
+        return Err(usage("recover takes no arguments"));
+    }
+    let repo = global.open()?;
+    repo.recover()?;
+    if global.json {
+        println!("{{\"recovered\":true}}");
+    } else if !global.quiet {
+        println!("recovery complete");
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_fsck(global: &Global, args: &[String]) -> Result<u8, CliError> {

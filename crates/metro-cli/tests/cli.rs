@@ -37,6 +37,14 @@ fn metro(dir: &TestDir, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn metro_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -100,6 +108,50 @@ fn full_local_workflow() {
     let output = metro(&dir, &["fsck"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("0 error(s)"));
+}
+
+#[test]
+fn add_resolves_paths_relative_to_the_current_directory() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("root.txt"), b"root\n").unwrap();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/file.txt"), b"sub\n").unwrap();
+
+    let output = metro_in(&dir.path().join("sub"), &["add", "."]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = metro(&dir, &["status", "--short"]);
+    let text = stdout(&output);
+    assert!(text.contains("A  sub/file.txt"), "{text}");
+    assert!(!text.contains("A  root.txt"), "{text}");
+    assert!(text.contains("?? root.txt"), "{text}");
+}
+
+#[test]
+fn rejects_non_finite_lock_timeout() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let output = metro(&dir, &["--lock-timeout", "inf", "status"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+}
+
+#[test]
+fn recover_command_succeeds() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let output = metro(&dir, &["recover"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn json_init_and_add_are_machine_readable() {
+    let dir = TestDir::new();
+    let output = metro(&dir, &["--json", "init"]);
+    assert!(stdout(&output).contains("\"initialized\":true"));
+    fs::write(dir.path().join("a.txt"), b"a\n").unwrap();
+    let output = metro(&dir, &["--json", "add", "."]);
+    assert!(stdout(&output).contains("\"staged\":1"));
 }
 
 #[test]

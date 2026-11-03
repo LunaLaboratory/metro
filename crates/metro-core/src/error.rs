@@ -30,6 +30,8 @@ pub enum CoreError {
     InvalidRevision(String),
     RevisionNotFound(String),
     AmbiguousRevision(String),
+    UnsupportedPathEncoding(String),
+    DiffTooLarge(String),
     DirtyWorktree(String),
     UntrackedConflict(String),
     SymlinkUnsupported(String),
@@ -92,6 +94,10 @@ impl std::fmt::Display for CoreError {
             Self::InvalidRevision(value) => write!(f, "invalid revision: {value}"),
             Self::RevisionNotFound(value) => write!(f, "revision not found: {value}"),
             Self::AmbiguousRevision(value) => write!(f, "ambiguous revision: {value}"),
+            Self::UnsupportedPathEncoding(value) => {
+                write!(f, "path is not valid UTF-8: {value}")
+            }
+            Self::DiffTooLarge(value) => write!(f, "diff is too large: {value}"),
             Self::DirtyWorktree(path) => {
                 write!(f, "local changes would be overwritten: {path}")
             }
@@ -125,6 +131,11 @@ impl CoreError {
             self,
             Self::Storage(metro_storage::StorageError::LockBusy) | Self::RefConflict { .. }
         )
+    }
+
+    /// Unsupported or unreadable formats use exit code 4.
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, Self::UnsupportedFormat(_))
     }
 
     /// Errors that mean the repository is corrupt or unsupported.

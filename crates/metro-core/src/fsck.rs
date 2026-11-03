@@ -1,8 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
-use std::fs;
 use std::path::Path;
 
-use metro_domain::{LineId, Object, ObjectId};
+use metro_domain::{LineId, Object, ObjectId, TreeEntryKind, MAX_TREE_DEPTH};
 use metro_storage::ObjectStore;
 
 use crate::error::CoreError;
@@ -14,7 +13,6 @@ pub struct FsckIssue {
     pub code: String,
     pub message: String,
 }
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FsckReport {
     pub errors: Vec<FsckIssue>,
@@ -68,14 +66,22 @@ pub fn run(
         report.warn("index file is missing");
     }
     if index_next_path.is_file() {
-        report.warn("index.next is pending; run metro recover");
+        match Index::read(index_next_path, line_id) {
+            Ok(_) => report.warn("index.next is pending; run metro recover"),
+            Err(error) => report.error("index_next", error.to_string()),
+        }
     }
 
     let mut reachable = BTreeSet::new();
     let mut visited = HashSet::new();
-    let mut stack = Vec::new();
     if !reference.head.is_zero() {
-        stack.push(reference.head);
+        walk_commit(
+            store,
+            reference.head,
+            &mut report,
+            &mut reachable,
+            &mut visited,
+        );
     }
     for entry in index.entries() {
         if !store.exists(entry.blob_id) {
@@ -91,33 +97,6 @@ pub fn run(
         }
     }
 
-    while let Some(id) = stack.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        match store.read(id) {
-            Ok(Object::Commit(commit)) => {
-                reachable.insert(id);
-                stack.push(commit.tree());
-                for parent in commit.parents() {
-                    stack.push(*parent);
-                }
-            }
-            Ok(Object::Tree(tree)) => {
-                reachable.insert(id);
-                for entry in tree.entries() {
-                    stack.push(entry.id);
-                }
-            }
-            Ok(Object::Blob(_)) => {
-                reachable.insert(id);
-            }
-            Err(error) => {
-                report.error("object", format!("{id}: {error}"));
-            }
-        }
-    }
-
     let all_objects = store.list_object_ids()?;
     for id in all_objects {
         if !reachable.contains(&id) {
@@ -128,17 +107,8 @@ pub fn run(
         }
     }
 
-    for path in store.list_temp_files()? {
-        report.warn(format!("leftover object temp file: {}", path.display()));
-    }
-    let metro_tmp = metro_dir.join("tmp");
-    if metro_tmp.is_dir() {
-        for entry in fs::read_dir(metro_tmp)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                report.warn(format!("leftover temp file: {}", entry.path().display()));
-            }
-        }
+    for path in crate::worktree::list_temp_files(metro_dir)? {
+        report.warn(format!("leftover temp file: {}", path.display()));
     }
 
     if crate::audit::has_incomplete_tail(metro_dir) {
@@ -146,6 +116,94 @@ pub fn run(
     }
 
     Ok(report)
+}
+
+const MAX_PATH_BYTES: usize = 32_767;
+
+fn walk_commit(
+    store: &ObjectStore,
+    id: ObjectId,
+    report: &mut FsckReport,
+    reachable: &mut BTreeSet<ObjectId>,
+    visited: &mut HashSet<ObjectId>,
+) {
+    if !visited.insert(id) {
+        return;
+    }
+    match store.read(id) {
+        Ok(Object::Commit(commit)) => {
+            reachable.insert(id);
+            walk_tree(store, commit.tree(), "", 0, report, reachable, visited);
+            for parent in commit.parents() {
+                walk_commit(store, *parent, report, reachable, visited);
+            }
+        }
+        Ok(other) => report.error(
+            "ref_not_commit",
+            format!("{id} is {:?}, expected commit", other.object_type()),
+        ),
+        Err(error) => report.error("object", format!("{id}: {error}")),
+    }
+}
+
+fn walk_tree(
+    store: &ObjectStore,
+    id: ObjectId,
+    prefix: &str,
+    depth: usize,
+    report: &mut FsckReport,
+    reachable: &mut BTreeSet<ObjectId>,
+    visited: &mut HashSet<ObjectId>,
+) {
+    if depth > MAX_TREE_DEPTH {
+        report.error("tree_depth", format!("tree depth exceeds {MAX_TREE_DEPTH}"));
+        return;
+    }
+    if !visited.insert(id) {
+        return;
+    }
+    match store.read(id) {
+        Ok(Object::Tree(tree)) => {
+            reachable.insert(id);
+            for entry in tree.entries() {
+                let path = if prefix.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{prefix}/{}", entry.name)
+                };
+                if path.len() > MAX_PATH_BYTES {
+                    report.error("path_too_long", format!("{path}: {} bytes", path.len()));
+                    continue;
+                }
+                match entry.kind {
+                    TreeEntryKind::Tree => walk_tree(
+                        store,
+                        entry.id,
+                        &path,
+                        depth + 1,
+                        report,
+                        reachable,
+                        visited,
+                    ),
+                    TreeEntryKind::Blob => match store.read(entry.id) {
+                        Ok(Object::Blob(_)) => {
+                            reachable.insert(entry.id);
+                        }
+                        Ok(other) => report.error(
+                            "tree_entry_type",
+                            format!("{path}: expected blob, got {:?}", other.object_type()),
+                        ),
+                        Err(error) => report.error("object", format!("{path}: {error}")),
+                    },
+                }
+            }
+        }
+        Ok(other) => report.error(
+            "expected_tree",
+            format!("{id} is {:?}, expected tree", other.object_type()),
+        ),
+        Err(error) => report.error("object", format!("{id}: {error}")),
+    }
 }
 
 #[cfg(test)]
@@ -261,7 +319,7 @@ mod tests {
         assert!(report
             .warnings
             .iter()
-            .any(|warning| warning.contains("leftover object temp file")));
+            .any(|warning| warning.contains("leftover temp file")));
     }
 
     #[test]

@@ -53,39 +53,33 @@ v0.1 の Reliability は、次の 3 つを先に固める。
 | 到達不能 object | `reports_unreachable_objects_without_failing` |
 | temp file 残骸 | `reports_temp_files` |
 
-## 3. fault injection
+## 3. 実プロセスクラッシュ
 
-`metro-storage` の `fault` feature と `metro-core` の `fault` feature で、
-thread-local の `FaultInjector` を注入できる。production build では feature を
-有効にしない。
+`crates/metro-core/tests/process_crash.rs` が、子プロセスを commit の 8 境界と add の index 書込前で `process::exit(134)` させる。unwind も Drop も走らない。
 
-- `metro-storage`: `ObjectBeforeRename` / `AfterRename`、`AtomicWrite*`、`AtomicReplace*`
-- `metro-core`: `BeforeRefReplace` / `AfterRefReplace`、`BeforeIndexNextWrite` / `After`、`BeforeIndexApply` / `After`
-- `metro-test-support`: `FaultPlan`（one-shot）と `install` / `clear`
-- テスト: `crates/metro-core/tests/fault_injection.rs` が 8 境界を順に落とし、
-  各点で `fsck` が通り、`recover` 後も `fsck` が通ることを確認する
+各境界で確認する:
 
-実行:
+- ref の到達状態（ref 前は head 0、ref 後は非 0）
+- `fsck` が errors なし
+- `recover` 後も `fsck` が errors なし
+- staged した user file が消えない
 
-```sh
-cargo test -p metro-core --features fault --locked
-```
+これは電源断ではなく「プロセスが境界で即死する」テスト。
 
 ## 4. まだやっていないこと
 
-- プロセスを実際に kill する crash injection
-- 電源断相当の検証（実ストレージ / VM）
+- 電源断相当の検証（実ストレージ / VM、ディスクキャッシュ消失）
 - Linux / ARM64 実機での fsck / crash test
 - 10 万ファイル規模の fsck 性能
 - malicious repository の fuzz
 
 ## 5. 次の Reliability 作業
 
-1. 実際のプロセス kill / 電源断相当のテストを追加する
-2. `metro-cli fsck` を接続する
-3. Linux / ARM64 の実機テストを追加する
-4. 大規模リポジトリでの fsck 性能を測る
-5. malicious repository の fuzz を追加する
+1. 電源断相当のテスト（VM / 実ストレージ）
+2. Linux / ARM64 の実機テスト
+3. 大規模リポジトリでの fsck / status / commit 性能
+4. malicious repository の fuzz
+5. `objects/<xx>/` 新規作成時の親ディレクトリ fsync
 
 ## 6. 設計上の制約
 

@@ -258,3 +258,58 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 8. **malicious repo fuzz**: 未実施。
 
 外部レビューの結果は次節に追記する。
+
+---
+
+## 10. 外部レビュー（2026-11-03）と対応
+
+外部レビュアー（read-only サブエージェント）による指摘と、その後の対応。
+
+### 10.1 Blocker / High
+
+| ID | 指摘 | 対応 |
+|---|---|---|
+| B1 | checkout / add が中間 symlink を辿り、repo 外へ書き込み・削除できる | **修正**: `worktree::safe_worktree_path` で全 prefix を lstat し、symlink / reparse を拒否。checkout / add / status / diff に適用。Unix の symlink escape テスト追加 |
+| B2 | checkout が index 検証より先に worktree を変更する | **修正**: `Index::new` と削除対象の dirty 検査を全 mutation の前に実施。Windows の case collision テストで「失敗時に何も書き換えない」ことを確認 |
+| H1 | file ↔ directory 遷移ができない | **修正**: 削除 → prune → 書込の順に変更し、両方向の遷移テストを追加 |
+| H2 | commit が全履歴を再検証して O(history) | **修正**: `verify_new_commit` は新 commit + 新 tree のみ検証。親は `read_commit` で存在/type を確認 |
+| H3 | 大きいファイルを読む前に上限検査していない | **部分修正**: `metadata.len()` を `fs::read` 前に検査。status は `hash_blob_stream` でストリームハッシュ。stage は上限内のみ全読み |
+| H4 | diff が全行・全 blob をメモリに載せる | **部分修正**: 行数と総バイトを収集前に検査（16 MiB / 4M cells）。worktree は 64 MiB 上限。side_map は依然として side 全体を保持 |
+| H5 | `Index::upsert` 経由で case collision を書ける | **修正**: `Index::encode` でも検査。Windows の add テスト追加 |
+| H6 | fsck が ref→blob や型不一致を healthy と判定する | **修正**: ref→commit、commit→tree/parents、tree entry kind↔type、深さ/path 長を検証。ref→blob テスト追加 |
+| H7 | 壊れた index.next が全 write を永久に塞ぐ | **修正**: recovery が `CorruptIndex` の index.next を削除して続行。fsck は error として報告。`metro recover` を追加 |
+
+### 10.2 Medium / Low（対応したもの）
+
+| ID | 対応 |
+|---|---|
+| M1 | status が blob_id と mode の両方を比較。chmod テスト追加 |
+| M2 | status は ref を 1 回だけ読み、その head で tree を展開 |
+| M3 | `--rebuild-index` が index.next を削除。テスト追加 |
+| M5 | zstd を stream decoder に変更し、展開長と frame 終端を検査 |
+| M6 | temp file を `.metro` 配下全体から再帰的に検出・削除（`*.tmp` のみ） |
+| M11 | CLI が argv を cwd 基準で解決し、repo root 相対に変換。subdir からの add テスト追加 |
+| M12 | 空 tree の commit を許可（unborn のみ拒否）。仕様も更新 |
+| L1 | init は lock 取得後に config の存在を再検査 |
+| L2 | `--lock-timeout` は finite かつ 0..=3600 のみ許可 |
+| L3 | `--prune-temp` は `*.tmp` のみ削除 |
+| L5 | committer 表示、UnsupportedFormat → exit 4、init/add/checkout/reset の `--json` を実装 |
+
+### 10.3 未対応（意図的または v0.2）
+
+| ID | 内容 | 理由 |
+|---|---|---|
+| M4 | staged 変更がある checkout で index が置き換わる | `COMMANDS.md` の checkout 仕様（index を target に更新し、差を staged として見せる）を維持 |
+| M7 | `max_path_bytes` が config 値ではなく 32,767 固定 | 実装簡略化。config 値の貫通は v0.2 |
+| M8 | 新しい `objects/<xx>/` の親ディレクトリ fsync がない | 電源断時の消失リスク。次回修正候補 |
+| M9 | CLI が `std::env::args()` を使い、非 UTF-8 argv で panic | 列挙は `UnsupportedPathEncoding` を返す。argv は未対応 |
+| M10 | Windows 予約名を全 OS で拒否 | 可搬性のための意図的 policy。Unix の合法名は拒否される |
+| M13 | `--all-features` で fault hook が production に入る | feature 設計の課題。release では `--all-features` を使わない運用 |
+| L4 | timestamp 範囲、NUL 文字列、index の未ソート拒否、flags=0 | 未対応。FORMAT の厳密化は v0.2 |
+
+### 10.4 レビュー後の検証
+
+- `cargo test --workspace --locked`: 103 tests
+- `cargo test -p metro-core --features fault --locked`: 65 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
+- `cargo clippy --workspace --all-targets -- -D warnings`: OK
+- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、JSON 出力。
