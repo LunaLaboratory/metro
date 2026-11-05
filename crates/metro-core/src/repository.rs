@@ -233,7 +233,7 @@ impl Repository {
             let full = worktree::safe_worktree_path(&self.root, &relative)?;
             let metadata = match fs::symlink_metadata(&full) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if worktree::is_missing(&error) => {
                     return Err(CoreError::PathNotFound(relative))
                 }
                 Err(error) => return Err(error.into()),
@@ -285,7 +285,7 @@ impl Repository {
                     count += 1;
                 }
                 Ok(_) => return Err(CoreError::InvalidPath(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if worktree::is_missing(&error) => {
                     index.remove(&path);
                     count += 1;
                 }
@@ -399,7 +399,7 @@ impl Repository {
                     path: entry.path.clone(),
                     kind: ChangeKind::Modified,
                 }),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if worktree::is_missing(&error) => {
                     unstaged.push(StatusEntry {
                         path: entry.path.clone(),
                         kind: ChangeKind::Deleted,
@@ -719,7 +719,7 @@ impl Repository {
                     }
                 }
                 Ok(_) => return Err(CoreError::InvalidPath(entry.path.clone())),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if worktree::is_missing(&error) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -742,7 +742,7 @@ impl Repository {
                     }
                 }
                 Ok(_) => return Err(CoreError::UntrackedConflict(entry.path.clone())),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if worktree::is_missing(&error) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -778,7 +778,7 @@ impl Repository {
                         prune_empty_dirs(&self.root, parent)?;
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if worktree::is_missing(&error) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1015,7 +1015,7 @@ impl Repository {
 fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if worktree::is_missing(&error) => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
@@ -1101,7 +1101,7 @@ fn apply_mode(_path: &Path, _mode: FileMode) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metro_domain::{Tree, TreeEntry, TreeEntryKind};
+    use metro_domain::TreeEntryKind;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1397,6 +1397,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn checkout_validates_target_before_mutating_the_worktree() {
+        use metro_domain::{Tree, TreeEntry};
         let dir = TestDir::new();
         let repo = init(&dir);
         write(&dir, "keep.txt", "keep\n");

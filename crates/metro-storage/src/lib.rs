@@ -184,10 +184,13 @@ impl ObjectStore {
             return Ok(id);
         }
 
+        let objects_dir = self.metro_dir.join("objects");
+        let objects_existed = objects_dir.is_dir();
         self.init_layout()?;
         let parent = final_path.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "object path has no parent")
         })?;
+        let fanout_existed = parent.is_dir();
         fs::create_dir_all(parent)?;
 
         let compressed = zstd::bulk::compress(payload, COMPRESSION_LEVEL)?;
@@ -210,6 +213,17 @@ impl ObjectStore {
         #[cfg(feature = "fault")]
         crate::fault::hit(crate::fault::FaultPoint::ObjectAfterRename)?;
         fsync_dir(parent)?;
+        // A newly created fanout directory is a new entry in `objects/`.
+        // Without syncing the parent, a power loss can drop the directory
+        // (and the object inside it) while the later, synced ref survives.
+        if !fanout_existed {
+            fsync_dir(&objects_dir)?;
+            if !objects_existed {
+                if let Some(metro_dir) = objects_dir.parent() {
+                    fsync_dir(metro_dir)?;
+                }
+            }
+        }
         Ok(id)
     }
 

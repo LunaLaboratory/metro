@@ -1,0 +1,24 @@
+param(
+    [string]$Distro = "Ubuntu-24.04",
+    [string]$TargetDir = "/home/nekomakura/metro-target"
+)
+$ErrorActionPreference = "Stop"
+
+$root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ($root -notmatch '^([A-Za-z]):\\(.*)$') {
+    throw "unsupported path: $root"
+}
+$wslPath = "/mnt/" + $Matches[1].ToLower() + "/" + ($Matches[2] -replace '\\', '/')
+
+Write-Output "WSL distro: $Distro"
+Write-Output "source: $wslPath"
+Write-Output "target: $TargetDir"
+
+wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && rustup toolchain install 1.80 --profile minimal >/dev/null 2>&1 || true; cargo test --workspace --locked"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && cargo test -p metro-core --features fault --locked"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && cargo clippy --workspace --all-targets -- -D warnings"
+exit $LASTEXITCODE

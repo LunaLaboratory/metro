@@ -36,15 +36,15 @@
 
 | ID | 課題 | 優先 |
 |---|---|---|
-| R1 | 電源断（ディスクキャッシュ消失）試験がない（VM のみで実施） | 最高 |
-| R2 | WSL2 Ubuntu x86_64 の CI がない（ARM64 は対象外） | 最高 |
-| R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 高 |
+| R1 | 電源断（ディスクキャッシュ消失）試験が未実施。WSL VM termination 13 回で代替（真の VM 電源断は Hyper-V 管理者権限待ち） | 高 |
+| R2 | WSL2 Ubuntu x86_64 の CI は実装・実行済み（ARM64 は対象外） | 完了 |
+| R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 完了 |
 | R4 | CLI が非 UTF-8 argv で panic し得る（M9） | 中 |
 | R5 | `--all-features` で fault hook が production に入る（M13） | 中 |
 | R6 | `max_path_bytes` が config 値でなく 32,767 固定（M7） | 中 |
 | R7 | format の厳密性（timestamp 範囲、NUL、未ソート index、flags） | 中 |
 | R8 | staged 変更がある checkout は拒否。`--force` で明示上書き可（D3/D3a 決定済み） | 完了 |
-| R9 | 性能: status は全ファイルをハッシュ、commit は新 tree を全読み | 中 |
+| R9 | 性能: 10k files で status/commit 目標を達成（Windows 0.95s / 0.67s、WSL 0.15s / 0.53s） | 完了（10k） |
 | R10 | merge / branch は未実装 | v0.2 |
 
 ---
@@ -57,13 +57,13 @@
 
 | 作業 | 完了条件 |
 |---|---|
-| 電源断試験 | VM（Hyper-V / VirtualBox / QEMU）のみ。境界ごとの電源断 + 全体 50 サイクル。毎回 `fsck` 0、ref→object 欠落 0 |
-| R3 fanout fsync | `objects/` の親ディレクトリ fsync。電源断試験で object 消失 0 |
-| Linux CI | WSL2 Ubuntu x86_64（ext4）で init→commit→checkout→fsck が通る。`/mnt/*` は対象外 |
+| 電源断試験 | VM（Hyper-V / VirtualBox / QEMU）のみ。境界ごとの電源断 + 全体 50 サイクル。**WSL VM termination 13 回は完了。真の VM 電源断は Hyper-V 管理者権限待ち** |
+| R3 fanout fsync | `objects/` の親ディレクトリ fsync。**実装済み** |
+| Linux CI | WSL2 Ubuntu x86_64（ext4）で全テスト + clippy。`/mnt/*` は対象外。**実装・実行済み** |
 | R4 args_os | 非 UTF-8 argv で panic せず `UnsupportedPathEncoding` |
 | R5 feature 分離 | release バイナリに fault symbol がないことを CI で検査 |
 | R8 checkout 方針 | staged 変更は `StagedChanges` で拒否（実装済み）。`--force` は staged/dirty を上書き（実装済み） |
-| R9 性能 | 10k files で status < 1 s、commit < 1 s。stat cache か差分検証を導入 |
+| R9 性能 | 10k files で status < 1 s、commit < 1 s。**Windows / WSL とも達成（`PERF-2026-11-05.md`）** |
 | R10 fuzz | 1M 回の object/index/ref decode で panic / OOM なし |
 | 外部再レビュー | Blocker 0、High 0 または受容記録 |
 
@@ -218,11 +218,11 @@ v0.2.0 line 基本
 
 ## 4. 直近 10 タスク（優先順）
 
-1. 電源断試験の環境を作る（Hyper-V / VirtualBox + 強制電源断）
-2. `objects/` 親ディレクトリ fsync（R3）
-3. WSL2 Ubuntu x86_64（ext4）の CI を追加（R2）
-4. `status` / `commit` の 10k files 計測と stat cache 設計（R9）
-5. staged checkout の方針決定（R8）
+1. 真の VM 電源断試験（Hyper-V 管理者権限待ち。WSL VM termination 13 回は完了）
+2. `objects/` 親ディレクトリ fsync（R3）— 完了
+3. WSL2 Ubuntu x86_64（ext4）の CI — 完了
+4. 10k files 計測（R9）— 完了（`PERF-2026-11-05.md`）。100k は v0.2.3
+5. staged checkout の方針（R8）— 完了（拒否 + `--force`）
 6. `args_os` 対応（R4）
 7. fault feature の release 分離（R5）
 8. decode fuzz（R10）

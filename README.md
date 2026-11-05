@@ -32,6 +32,8 @@ v0.1 の規範:
 - `docs/VERIFICATION.md`: v0.1 仕様適合マトリクスとクラッシュ検証
 - `docs/ROADMAP.md`: v0.1.x hardening から v1.0 までの計画
 - `docs/DECISIONS.md`: 決定済み事項と決議待ち事項
+- `docs/HANDOVER.md`: 引き継ぎ資料（環境・再現手順・既知の制約）
+- `docs/PERF-2026-11-05.md`: 10k files 性能
 - `DEPENDENCIES.md`: 依存と MSRV
 
 構想・v0.2 以降:

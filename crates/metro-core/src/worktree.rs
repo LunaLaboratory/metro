@@ -150,6 +150,13 @@ pub fn read_all_files(
     Ok(map)
 }
 
+pub fn is_missing(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(20) // ENOTDIR (Unix)
+        || error.raw_os_error() == Some(267) // ERROR_DIRECTORY (Windows)
+        || error.raw_os_error() == Some(3) // ERROR_PATH_NOT_FOUND (Windows)
+}
+
 /// Resolve `relative` under `root` while rejecting any symlink or reparse
 /// point in an existing prefix. This prevents checkout/add from walking out of
 /// the repository through a replaced directory.
@@ -168,7 +175,11 @@ pub fn safe_worktree_path(root: &Path, relative: &str) -> Result<std::path::Path
                 return Err(CoreError::SymlinkUnsupported(relative.to_owned()));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if is_missing(&error) => {
+                // A missing or non-directory prefix means the rest does not
+                // exist either; the final metadata call will decide.
+                return Ok(root.join(relative));
+            }
             Err(error) => return Err(error.into()),
         }
     }
