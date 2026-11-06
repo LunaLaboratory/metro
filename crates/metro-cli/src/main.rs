@@ -423,7 +423,10 @@ fn cmd_line_sideline_add(global: &Global, args: &[String]) -> Result<u8, CliErro
         }
     }
     let path = path.ok_or_else(|| usage("sideline add requires a path"))?;
-    let repo = global.open()?;
+    let mut repo = global.open()?;
+    if repo.config().format_version < 2 {
+        repo.migrate_format()?;
+    }
     let entry = repo.add_sideline(&path)?;
     if json {
         println!(
@@ -1141,12 +1144,27 @@ fn print_status_json(status: &Status) {
         json_string(&status.head.to_string())
     };
     println!(
-        "{{\"line\":\"central\",\"head\":{},\"staged\":{},\"unstaged\":{},\"untracked\":{}}}",
+        "{{\"line\":\"central\",\"head\":{},\"staged\":{},\"unstaged\":{},\"untracked\":{},\"mounts\":{}}}",
         head,
         json_entries(&status.staged),
         json_entries(&status.unstaged),
-        json_paths(&status.untracked)
+        json_paths(&status.untracked),
+        json_mounts(&status.mounts)
     );
+}
+
+fn json_mounts(mounts: &[metro_core::tree::MountEntry]) -> String {
+    let items: Vec<String> = mounts
+        .iter()
+        .map(|mount| {
+            format!(
+                "{{\"path\":{},\"head\":{}}}",
+                json_string(&mount.path),
+                json_string(&mount.head.to_string())
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
 }
 
 fn json_entries(entries: &[StatusEntry]) -> String {
@@ -1210,7 +1228,18 @@ fn print_status_long(status: &Status) {
         }
         println!();
     }
-    if status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty() {
+    if !status.mounts.is_empty() {
+        println!("Sideline mounts:");
+        for mount in &status.mounts {
+            println!("  {: <12} {}", short_id(mount.head), mount.path);
+        }
+        println!();
+    }
+    if status.staged.is_empty()
+        && status.unstaged.is_empty()
+        && status.untracked.is_empty()
+        && status.mounts.is_empty()
+    {
         println!("nothing to commit, working tree clean");
     }
 }
@@ -1234,6 +1263,9 @@ fn print_status_short(status: &Status) {
     }
     for path in &status.untracked {
         println!("?? {path}");
+    }
+    for mount in &status.mounts {
+        println!("mm {}", mount.path);
     }
 }
 

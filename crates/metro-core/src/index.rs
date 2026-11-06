@@ -151,6 +151,14 @@ impl Index {
         self.entries.retain(|entry| entry.path != path);
     }
 
+    /// Remove an exact path and everything below it (used when a directory
+    /// becomes a sideline Mount).
+    pub fn remove_prefix(&mut self, prefix: &str) {
+        let with_slash = format!("{prefix}/");
+        self.entries
+            .retain(|entry| entry.path != prefix && !entry.path.starts_with(&with_slash));
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
         if self.entries.len() > MAX_INDEX_ENTRIES {
             return Err(CoreError::CorruptIndex(format!(

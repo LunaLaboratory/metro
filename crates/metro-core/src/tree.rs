@@ -8,16 +8,32 @@ use crate::index::IndexEntry;
 
 const MAX_PATH_BYTES: usize = 32_767;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountEntry {
+    pub path: String,
+    pub head: ObjectId,
+}
+
 #[derive(Clone, Debug)]
 enum Node {
     File { mode: FileMode, id: ObjectId },
     Dir(BTreeMap<String, Node>),
+    Mount { head: ObjectId },
 }
 
 /// Build a nested tree from index entries and write it to the object store.
 pub fn write_tree_from_index(
     store: &ObjectStore,
     entries: &[IndexEntry],
+) -> Result<ObjectId, CoreError> {
+    write_tree_with_mounts(store, entries, &[])
+}
+
+/// Build a tree from index entries plus Mount entries (sidelines).
+pub fn write_tree_with_mounts(
+    store: &ObjectStore,
+    entries: &[IndexEntry],
+    mounts: &[MountEntry],
 ) -> Result<ObjectId, CoreError> {
     let mut root = BTreeMap::new();
     for entry in entries {
@@ -29,6 +45,16 @@ pub fn write_tree_from_index(
             return Err(CoreError::InvalidPath(entry.path.clone()));
         }
         insert(&mut root, &components, entry)?;
+    }
+    for mount in mounts {
+        if mount.path.len() > MAX_PATH_BYTES {
+            return Err(CoreError::InvalidPath(mount.path.clone()));
+        }
+        let components: Vec<&str> = mount.path.split('/').collect();
+        if components.len() > MAX_TREE_DEPTH {
+            return Err(CoreError::InvalidPath(mount.path.clone()));
+        }
+        insert_mount(&mut root, &components, mount)?;
     }
     write_dir(store, &root, 0)
 }
@@ -59,7 +85,31 @@ fn insert(
         .or_insert_with(|| Node::Dir(BTreeMap::new()));
     match child {
         Node::Dir(children) => insert(children, rest, entry),
-        Node::File { .. } => Err(CoreError::InvalidPath(entry.path.clone())),
+        Node::File { .. } | Node::Mount { .. } => Err(CoreError::InvalidPath(entry.path.clone())),
+    }
+}
+
+fn insert_mount(
+    children: &mut BTreeMap<String, Node>,
+    components: &[&str],
+    mount: &MountEntry,
+) -> Result<(), CoreError> {
+    let (name, rest) = components
+        .split_first()
+        .ok_or_else(|| CoreError::InvalidPath(mount.path.clone()))?;
+    if rest.is_empty() {
+        if children.contains_key(*name) {
+            return Err(CoreError::InvalidPath(mount.path.clone()));
+        }
+        children.insert((*name).to_owned(), Node::Mount { head: mount.head });
+        return Ok(());
+    }
+    let child = children
+        .entry((*name).to_owned())
+        .or_insert_with(|| Node::Dir(BTreeMap::new()));
+    match child {
+        Node::Dir(children) => insert_mount(children, rest, mount),
+        Node::File { .. } | Node::Mount { .. } => Err(CoreError::InvalidPath(mount.path.clone())),
     }
 }
 
@@ -91,6 +141,12 @@ fn write_dir(
                     id,
                 )?);
             }
+            Node::Mount { head } => entries.push(TreeEntry::new(
+                name.clone(),
+                FileMode::Directory,
+                TreeEntryKind::Mount,
+                *head,
+            )?),
         }
     }
     let tree = Tree::new(entries)?;
@@ -98,14 +154,26 @@ fn write_dir(
 }
 
 /// Flatten a tree into index entries. Stat fields are zeroed and must be
-/// refreshed by `status` / `add`.
+/// refreshed by `status` / `add`. Mount entries are skipped.
 pub fn flatten_tree(
     store: &ObjectStore,
     tree_id: ObjectId,
     prefix: &str,
     out: &mut Vec<IndexEntry>,
 ) -> Result<(), CoreError> {
-    flatten_tree_at(store, tree_id, prefix, 0, out)
+    let mut mounts = Vec::new();
+    flatten_tree_at(store, tree_id, prefix, 0, out, &mut mounts)
+}
+
+/// Flatten a tree into files and Mount entries.
+pub fn flatten_tree_with_mounts(
+    store: &ObjectStore,
+    tree_id: ObjectId,
+) -> Result<(Vec<IndexEntry>, Vec<MountEntry>), CoreError> {
+    let mut files = Vec::new();
+    let mut mounts = Vec::new();
+    flatten_tree_at(store, tree_id, "", 0, &mut files, &mut mounts)?;
+    Ok((files, mounts))
 }
 
 fn flatten_tree_at(
@@ -114,6 +182,7 @@ fn flatten_tree_at(
     prefix: &str,
     depth: usize,
     out: &mut Vec<IndexEntry>,
+    mounts: &mut Vec<MountEntry>,
 ) -> Result<(), CoreError> {
     if depth > MAX_TREE_DEPTH {
         return Err(CoreError::CorruptIndex(
@@ -146,12 +215,11 @@ fn flatten_tree_at(
             TreeEntryKind::Blob => out.push(IndexEntry::new(
                 path, entry.mode, entry.id, 0, 0, 0, [0; 24], 0,
             )?),
-            TreeEntryKind::Tree => flatten_tree_at(store, entry.id, &path, depth + 1, out)?,
-            TreeEntryKind::Mount => {
-                return Err(CoreError::NotImplemented(
-                    "sideline mount checkout is not implemented",
-                ))
-            }
+            TreeEntryKind::Tree => flatten_tree_at(store, entry.id, &path, depth + 1, out, mounts)?,
+            TreeEntryKind::Mount => mounts.push(MountEntry {
+                path,
+                head: entry.id,
+            }),
         }
     }
     Ok(())
@@ -236,6 +304,44 @@ mod tests {
             vec![IndexEntry::new(path, FileMode::Regular, a, 1, 0, 0, [0; 24], 0).unwrap()];
         assert!(matches!(
             write_tree_from_index(&store, &entries),
+            Err(CoreError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn writes_and_flattens_mount_entries() {
+        let dir = TestDir::new();
+        let store = store(&dir);
+        let a = blob(&store, b"a");
+        let entries =
+            vec![IndexEntry::new("a.txt", FileMode::Regular, a, 1, 0, 0, [0; 24], 0).unwrap()];
+        let head = ObjectId::from_bytes([7; 32]);
+        let mounts = vec![MountEntry {
+            path: "sub".to_owned(),
+            head,
+        }];
+        let root = write_tree_with_mounts(&store, &entries, &mounts).unwrap();
+        let (files, found_mounts) = flatten_tree_with_mounts(&store, root).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "a.txt");
+        assert_eq!(found_mounts.len(), 1);
+        assert_eq!(found_mounts[0].path, "sub");
+        assert_eq!(found_mounts[0].head, head);
+    }
+
+    #[test]
+    fn mount_and_file_paths_conflict() {
+        let dir = TestDir::new();
+        let store = store(&dir);
+        let a = blob(&store, b"a");
+        let entries =
+            vec![IndexEntry::new("sub/a.txt", FileMode::Regular, a, 1, 0, 0, [0; 24], 0).unwrap()];
+        let mounts = vec![MountEntry {
+            path: "sub".to_owned(),
+            head: ObjectId::from_bytes([7; 32]),
+        }];
+        assert!(matches!(
+            write_tree_with_mounts(&store, &entries, &mounts),
             Err(CoreError::InvalidPath(_))
         ));
     }

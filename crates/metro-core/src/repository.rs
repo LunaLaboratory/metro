@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use metro_domain::{Blob, Commit, FileMode, Identity, LineId, Object, ObjectId};
+use metro_domain::{Blob, Commit, FileMode, Identity, LineId, Object, ObjectId, TreeEntryKind};
 use metro_format::object_id;
 #[cfg(feature = "fault")]
 use metro_storage::fault::{self, FaultPoint};
@@ -18,7 +18,7 @@ use crate::line::{self, LineMeta, LineStore};
 use crate::recovery::{self, IndexRecovery, IndexState, RefState};
 use crate::refs::{Ref, RefStore};
 use crate::sideline::{self, SidelineEntry, Sidelines};
-use crate::tree::{flatten_tree, write_tree_from_index};
+use crate::tree::{flatten_tree, flatten_tree_with_mounts, write_tree_with_mounts, MountEntry};
 use crate::worktree;
 
 static LINE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -42,6 +42,7 @@ pub struct Status {
     pub staged: Vec<StatusEntry>,
     pub unstaged: Vec<StatusEntry>,
     pub untracked: Vec<String>,
+    pub mounts: Vec<MountEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -433,6 +434,11 @@ impl Repository {
         if full.join(sideline::SIDELINE_DIR).exists() {
             return Err(CoreError::SidelineExists(relative));
         }
+        if self.config.format_version < crate::config::CONFIG_FORMAT_VERSION_V2 {
+            return Err(CoreError::Config(
+                "run `metro migrate` before adding a sideline".to_owned(),
+            ));
+        }
         let _repo = self.repo_lock()?;
         let mut registry = Sidelines::read(&self.metro_dir)?;
         if registry
@@ -449,21 +455,37 @@ impl Repository {
             self.config.user.name.clone(),
             self.config.user.email.clone(),
         )?;
-        let mut head = ObjectId::ZERO;
-        if !worktree::list_files(&full)?.is_empty() {
+        let head = if !worktree::list_files(&full)?.is_empty() {
             nested.add_paths(&[".".to_owned()])?;
-            head = nested.commit("sideline init")?;
-        }
+            nested.commit("sideline init")?
+        } else {
+            nested.commit_empty("sideline init")?
+        };
 
         let id = generate_line_id();
         let entry = SidelineEntry {
             id: id.to_hex(),
             name: relative.clone(),
-            path: relative,
+            path: relative.clone(),
             created_ns: now_ns(),
         };
         registry.sidelines.insert(entry.id.clone(), entry.clone());
         registry.write(&self.metro_dir)?;
+
+        // Replace the directory's files with a single Mount entry in the
+        // parent line. The index drops everything under the path.
+        let _line_lock = self.lock()?;
+        let mut index = self.read_index()?;
+        index.remove_prefix(&relative);
+        index.write(&self.index_path())?;
+        self.commit_locked(
+            &format!("sideline add {relative}"),
+            &[MountEntry {
+                path: relative.clone(),
+                head,
+            }],
+            true,
+        )?;
         let _ = crate::audit::record(&self.metro_dir, "sideline.add", head);
         Ok(entry)
     }
@@ -831,7 +853,7 @@ impl Repository {
     pub fn status(&self) -> Result<Status, CoreError> {
         let head = self.head()?;
         let index = self.read_index()?;
-        let head_entries = self.tree_entries_at(head)?;
+        let (head_entries, mounts) = self.tree_entries_and_mounts_at(head)?;
 
         let head_map: BTreeMap<&str, &IndexEntry> = head_entries
             .iter()
@@ -898,6 +920,7 @@ impl Repository {
         let untracked = worktree::list_files(&self.root)?
             .into_iter()
             .filter(|path| !index_map.contains_key(path.as_str()))
+            .filter(|path| !path_under_mount(path, &mounts))
             .collect();
 
         Ok(Status {
@@ -905,25 +928,64 @@ impl Repository {
             staged,
             unstaged,
             untracked,
+            mounts,
         })
     }
 
     // ---------------------------------------------------------------- commit
 
     pub fn commit(&self, message: &str) -> Result<ObjectId, CoreError> {
+        self.commit_internal(message, &[], false)
+    }
+
+    /// Create a commit even when the tree is empty (used to seed an empty
+    /// sideline so its Mount has a valid head).
+    pub fn commit_empty(&self, message: &str) -> Result<ObjectId, CoreError> {
+        self.commit_internal(message, &[], true)
+    }
+
+    fn commit_internal(
+        &self,
+        message: &str,
+        extra_mounts: &[MountEntry],
+        allow_empty: bool,
+    ) -> Result<ObjectId, CoreError> {
+        let _lock = self.lock()?;
+        self.commit_locked(message, extra_mounts, allow_empty)
+    }
+
+    fn commit_locked(
+        &self,
+        message: &str,
+        extra_mounts: &[MountEntry],
+        allow_empty: bool,
+    ) -> Result<ObjectId, CoreError> {
         if message.trim().is_empty() {
             return Err(CoreError::EmptyCommitMessage);
         }
-        let _lock = self.lock()?;
         self.ensure_line_open()?;
         self.recover_locked()?;
 
         let ref_state = self.ref_state()?;
         let index = self.read_index()?;
-        if index.entries().is_empty() && ref_state.head.is_zero() {
+        let mut mounts = self.tree_entries_and_mounts_at(ref_state.head)?.1;
+        for extra in extra_mounts {
+            mounts.retain(|mount| mount.path != extra.path);
+            mounts.push(extra.clone());
+        }
+        for entry in index.entries() {
+            if path_under_mount(&entry.path, &mounts) {
+                return Err(CoreError::InvalidPath(entry.path.clone()));
+            }
+        }
+        if index.entries().is_empty()
+            && mounts.is_empty()
+            && ref_state.head.is_zero()
+            && !allow_empty
+        {
             return Err(CoreError::NoChanges);
         }
-        let tree_id = write_tree_from_index(&self.store, index.entries())?;
+        let tree_id = write_tree_with_mounts(&self.store, index.entries(), &mounts)?;
 
         let parents = if ref_state.head.is_zero() {
             Vec::new()
@@ -1051,6 +1113,17 @@ impl Repository {
         }
         let commit = self.read_commit(head)?;
         self.flatten_tree(commit.tree())
+    }
+
+    fn tree_entries_and_mounts_at(
+        &self,
+        head: ObjectId,
+    ) -> Result<(Vec<IndexEntry>, Vec<MountEntry>), CoreError> {
+        if head.is_zero() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let commit = self.read_commit(head)?;
+        flatten_tree_with_mounts(&self.store, commit.tree())
     }
 
     pub fn revision_tree_entries(&self, revision: &str) -> Result<Vec<IndexEntry>, CoreError> {
@@ -1545,6 +1618,10 @@ impl Repository {
             match self.store.read(id)? {
                 Object::Tree(tree) => {
                     for entry in tree.entries() {
+                        if entry.kind == TreeEntryKind::Mount {
+                            // The sideline head lives in its own store.
+                            continue;
+                        }
                         stack.push(entry.id);
                     }
                 }
@@ -1572,6 +1649,12 @@ impl Repository {
     fn line_dir(&self) -> PathBuf {
         self.metro_dir.join("lines").join(self.line_id.to_hex())
     }
+}
+
+fn path_under_mount(path: &str, mounts: &[MountEntry]) -> bool {
+    mounts
+        .iter()
+        .any(|mount| path == mount.path || path.starts_with(&format!("{}/", mount.path)))
 }
 
 fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
@@ -1663,6 +1746,7 @@ fn apply_mode(_path: &Path, _mode: FileMode) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree::write_tree_from_index;
     use metro_domain::TreeEntryKind;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1991,9 +2075,10 @@ mod tests {
     #[test]
     fn sideline_gets_an_independent_repository() {
         let dir = TestDir::new();
-        let repo = init(&dir);
+        let mut repo = init(&dir);
         write(&dir, "sub/a.txt", "one\n");
         commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
 
         let entry = repo.add_sideline("sub").unwrap();
         assert_eq!(entry.path, "sub");
@@ -2001,14 +2086,47 @@ mod tests {
         let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
         assert!(!nested.head().unwrap().is_zero());
 
-        // The parent never tracks `.metro_sideline`.
-        repo.add_paths(&[".".to_owned()]).unwrap();
+        // The parent's tree now holds a Mount and the worktree files are
+        // ignored by status (they belong to the sideline).
         let status = repo.status().unwrap();
+        assert!(status.mounts.iter().any(|mount| mount.path == "sub"));
         assert!(!status
             .untracked
             .iter()
-            .any(|path| path.contains(".metro_sideline")));
+            .any(|path| path.contains(".metro_sideline") || path.starts_with("sub/")));
         assert_eq!(repo.list_sidelines().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn commit_preserves_sideline_mounts() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+
+        write(&dir, "b.txt", "two\n");
+        repo.add_paths(&["b.txt".to_owned()]).unwrap();
+        repo.commit("second").unwrap();
+
+        let status = repo.status().unwrap();
+        assert!(status.mounts.iter().any(|mount| mount.path == "sub"));
+        assert!(!repo
+            .read_index()
+            .unwrap()
+            .entries()
+            .iter()
+            .any(|entry| entry.path.starts_with("sub/")));
+        assert!(repo.fsck().unwrap().ok());
+
+        // Files under a mount cannot be staged into the parent line.
+        fs::write(dir.0.join("sub/a.txt"), b"changed\n").unwrap();
+        repo.add_paths(&["sub/a.txt".to_owned()]).unwrap();
+        assert!(matches!(
+            repo.commit("conflict"),
+            Err(CoreError::InvalidPath(_))
+        ));
     }
 
     #[test]
