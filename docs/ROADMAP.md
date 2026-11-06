@@ -80,7 +80,7 @@
 
 #### v0.2.0 line 基本
 
-設計: `docs/V0.2-LINE.md`（2026-11-07）。
+設計: `docs/V0.2-LINE.md`（2026-11-07）。**実装済み（2026-11-07）**。
 
 - `tag`（軽量 tag）
 - `line add/list/show/rename`（`line move` は意味未決のため v0.2.0 では提供しない）

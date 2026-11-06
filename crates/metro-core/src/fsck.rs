@@ -241,6 +241,92 @@ fn walk_tree(
     }
 }
 
+pub fn run_all(
+    store: &ObjectStore,
+    metro_dir: &Path,
+    lines: &[(LineId, String)],
+    tags: &[(String, ObjectId)],
+    tombstones: &[(String, ObjectId)],
+) -> Result<FsckReport, CoreError> {
+    let mut merged = FsckReport::default();
+    let mut warnings = BTreeSet::new();
+
+    for (id, label) in lines {
+        let refs = RefStore::new(metro_dir, *id);
+        let index_path = metro_dir.join("lines").join(id.to_hex()).join("index");
+        let index_next_path = metro_dir.join("lines").join(id.to_hex()).join("index.next");
+        let report = run(store, &refs, metro_dir, &index_path, &index_next_path, *id)?;
+        for issue in report.errors {
+            merged.errors.push(FsckIssue {
+                code: issue.code,
+                message: format!("{label}: {}", issue.message),
+            });
+        }
+        for warning in report.warnings {
+            warnings.insert(warning);
+        }
+    }
+
+    // Tags and tombstones must point at commits.
+    for (name, head) in tags {
+        match store.read(*head) {
+            Ok(Object::Commit(_)) => {}
+            Ok(other) => merged.errors.push(FsckIssue {
+                code: "tag_not_commit".to_owned(),
+                message: format!("tag {name}: {head} is {:?}", other.object_type()),
+            }),
+            Err(error) => merged.errors.push(FsckIssue {
+                code: "tag".to_owned(),
+                message: format!("tag {name}: {head}: {error}"),
+            }),
+        }
+    }
+    for (id, head) in tombstones {
+        match store.read(*head) {
+            Ok(Object::Commit(_)) => {}
+            Ok(other) => merged.errors.push(FsckIssue {
+                code: "tombstone_not_commit".to_owned(),
+                message: format!("tombstone {id}: {head} is {:?}", other.object_type()),
+            }),
+            Err(error) => merged.errors.push(FsckIssue {
+                code: "tombstone".to_owned(),
+                message: format!("tombstone {id}: {head}: {error}"),
+            }),
+        }
+    }
+
+    // Unreachable objects are relative to all lines, tags and tombstones.
+    let mut reachable = BTreeSet::new();
+    let mut visited = HashSet::new();
+    let mut ignored = FsckReport::default();
+    for (id, _) in lines {
+        if let Ok(Some(reference)) = RefStore::new(metro_dir, *id).read() {
+            if !reference.head.is_zero() {
+                walk_commit(
+                    store,
+                    reference.head,
+                    &mut ignored,
+                    &mut reachable,
+                    &mut visited,
+                );
+            }
+        }
+    }
+    for (_, head) in tags.iter().chain(tombstones.iter()) {
+        if !head.is_zero() {
+            walk_commit(store, *head, &mut ignored, &mut reachable, &mut visited);
+        }
+    }
+    for id in store.list_object_ids()? {
+        if !reachable.contains(&id) {
+            merged.unreachable.push(id);
+        }
+    }
+
+    merged.warnings = warnings.into_iter().collect();
+    Ok(merged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

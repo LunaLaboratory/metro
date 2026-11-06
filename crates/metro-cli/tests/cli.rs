@@ -434,3 +434,23 @@ fn tag_create_list_and_delete() {
         stdout(&output)
     );
 }
+
+#[test]
+fn fsck_all_lines_is_clean_after_tag_and_end() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+    metro(&dir, &["tag", "v0.1"]);
+    metro(&dir, &["line", "add", "feature"]);
+    assert!(metro(&dir, &["end", "feature"]).status.success());
+
+    let output = metro(&dir, &["fsck", "--all-lines"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("0 error(s)"),
+        "{}",
+        stdout(&output)
+    );
+}

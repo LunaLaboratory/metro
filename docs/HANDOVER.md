@@ -237,10 +237,10 @@ Start-VM -Name metro-test
 
 ## 9. 直近の次タスク
 
-1. v0.2.0 line 基本の実装（設計確定済み: `docs/V0.2-LINE.md`）
+1. v0.2.1 branchline（external checkout）の設計詳細と実装
 2. fault feature の crate 分離（R5、v0.2）
 3. 初回 `add .` の性能改善（batch / 圧縮 / fsync のまとめ）
-4. v0.2.1 branchline / v0.2.2 sideline の設計詳細
+4. v0.2.2 sideline / Mount の設計詳細
 
 ---
 

@@ -1442,11 +1442,13 @@ fn cmd_recover(global: &Global, args: &[String]) -> Result<u8, CliError> {
 fn cmd_fsck(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut rebuild = false;
     let mut prune = false;
+    let mut all_lines = false;
     let mut json = global.json;
     for arg in args {
         match arg.as_str() {
             "--rebuild-index" => rebuild = true,
             "--prune-temp" => prune = true,
+            "--all-lines" => all_lines = true,
             "--json" => json = true,
             other => return Err(usage(format!("unknown fsck option: {other}"))),
         }
@@ -1464,7 +1466,11 @@ fn cmd_fsck(global: &Global, args: &[String]) -> Result<u8, CliError> {
             eprintln!("rebuilt index from HEAD");
         }
     }
-    let report = repo.fsck()?;
+    let report = if all_lines {
+        repo.fsck_all_lines()?
+    } else {
+        repo.fsck()?
+    };
     if json {
         print_fsck_json(&report);
     } else {

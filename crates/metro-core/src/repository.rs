@@ -1184,6 +1184,23 @@ impl Repository {
         )
     }
 
+    /// Check every line, tag and tombstone in the repository.
+    pub fn fsck_all_lines(&self) -> Result<crate::fsck::FsckReport, CoreError> {
+        let mut lines = Vec::new();
+        for meta in self.list_lines()? {
+            let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
+            lines.push((id, meta.name));
+        }
+        let tags = self.list_tags()?;
+        let mut tombstones = Vec::new();
+        for (id, tombstone) in self.lines.read_tombstones()?.lines {
+            let head = ObjectId::from_hex(&tombstone.head)
+                .map_err(|_| CoreError::CorruptRef(format!("invalid tombstone head for {id}")))?;
+            tombstones.push((id, head));
+        }
+        crate::fsck::run_all(&self.store, &self.metro_dir, &lines, &tags, &tombstones)
+    }
+
     /// Rebuild the index from the current ref head. Staged changes are lost.
     pub fn rebuild_index_from_head(&self) -> Result<(), CoreError> {
         let _lock = self.lock()?;
@@ -1656,6 +1673,93 @@ mod tests {
             repo.delete_tag("v0.1"),
             Err(CoreError::TagNotFound(_))
         ));
+    }
+
+    #[test]
+    fn fsck_all_lines_covers_lines_tags_and_tombstones() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        repo.create_tag("v0.1", None).unwrap();
+        assert_eq!(repo.list_tags().unwrap()[0].1, first);
+
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature_id = LineId::from_hex(&meta.id).unwrap();
+        let feature = repo.select_line(feature_id).unwrap();
+        write(&dir, "b.txt", "two\n");
+        let second = commit_files(&feature, "second");
+
+        let central = Repository::open(dir.0.as_path()).unwrap();
+        central.end_line("feature", "done").unwrap();
+        let report = central.fsck_all_lines().unwrap();
+        assert!(report.ok(), "errors: {:?}", report.errors);
+        assert!(report.unreachable.is_empty());
+
+        // The ended line's commit is still reachable through its tombstone.
+        let tombstones = central.line_store().read_tombstones().unwrap();
+        assert_eq!(
+            tombstones.lines[&feature_id.to_hex()].head,
+            format!("{second}")
+        );
+    }
+
+    #[test]
+    fn recover_completes_a_pending_change() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature_id = LineId::from_hex(&meta.id).unwrap();
+
+        // Simulate a crash after checkout but before `current` was replaced.
+        repo.line_store().write_current_next(feature_id).unwrap();
+        repo.recover().unwrap();
+
+        let reopened = Repository::open(dir.0.as_path()).unwrap();
+        assert_eq!(reopened.line_id(), feature_id);
+        assert!(!dir.0.join(".metro/current.next").exists());
+    }
+
+    #[test]
+    fn commits_on_two_lines_run_concurrently() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let one = LineId::from_hex(&repo.add_line("one", None).unwrap().id).unwrap();
+        let two = LineId::from_hex(&repo.add_line("two", None).unwrap().id).unwrap();
+
+        let repo_one = Repository::open(dir.0.as_path())
+            .unwrap()
+            .select_line(one)
+            .unwrap();
+        let repo_two = Repository::open(dir.0.as_path())
+            .unwrap()
+            .select_line(two)
+            .unwrap();
+        let root_one = dir.0.clone();
+        let root_two = dir.0.clone();
+
+        let handle_one = std::thread::spawn(move || {
+            fs::write(root_one.join("one.txt"), b"one\n").unwrap();
+            repo_one.add_paths(&["one.txt".to_owned()]).unwrap();
+            repo_one.commit("one").unwrap()
+        });
+        let handle_two = std::thread::spawn(move || {
+            fs::write(root_two.join("two.txt"), b"two\n").unwrap();
+            repo_two.add_paths(&["two.txt".to_owned()]).unwrap();
+            repo_two.commit("two").unwrap()
+        });
+
+        let first = handle_one.join().unwrap();
+        let second = handle_two.join().unwrap();
+        assert_ne!(first, second);
+
+        let reopened = Repository::open(dir.0.as_path()).unwrap();
+        assert_eq!(reopened.line_head(one).unwrap(), first);
+        assert_eq!(reopened.line_head(two).unwrap(), second);
     }
 
     #[test]
