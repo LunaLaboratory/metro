@@ -10,6 +10,11 @@ publish = false
 default = []
 fault = ["metro-storage/fault"]
 
+[[bin]]
+name = "metro-boundary"
+path = "src/bin/metro-boundary.rs"
+required-features = ["fault"]
+
 [dependencies]
 metro-domain = { workspace = true }
 metro-format = { workspace = true }
