@@ -53,7 +53,7 @@
 | ID | 内容 | 備考 |
 |---|---|---|
 | R5 | fault feature の release 分離 | v0.1.x は CI 検査済み（D5）。crate 分離は v0.2 |
-| R6 | `max_path_bytes` の config 貫通 | 32,767 固定（D8） |
+| R6 | `max_path_bytes` の config 貫通 | v0.1.x は 32,767 固定 + 非既定値拒否（完了）。貫通は v0.2.3（D8） |
 | R10 | 100k files / repo 全体の fuzz | decode fuzz は完了（`metro-fuzz`、1M 回）。100k は v0.2.3 |
 | — | branch / merge / remote / tag / team features | v0.2 / v0.3 |
 
@@ -217,7 +217,7 @@ Start-VM -Name metro-test
 3. **初回 `add .` が遅い**（10k で Windows 18.6 s / WSL 44 s）。
 4. `status` は全ファイルをハッシュする。大規模化には stat cache が必要。
 5. `--all-features` で fault hook が production に入り得る。
-6. `max_path_bytes` は config 値でなく 32,767 固定。
+6. `max_path_bytes` は 32,767 固定。異なる config 値は `Config` エラー（D8、貫通は v0.2.3）。
 7. branch / merge / remote / tag は未実装（v0.2 / v0.3）。
 8. Windows の directory fsync は no-op、`ReplaceFileW` のメタデータ保持は未使用。
 
@@ -225,10 +225,9 @@ Start-VM -Name metro-test
 
 ## 8. 決議待ち（次に決める）
 
-決定済み: D1–D6（D5 = v0.1.x は CI 検査 / v0.2 で crate 分離、D6 = v0.1 は v1 凍結 / v0.2 で v2 + migrate）。
+決定済み: D1–D6, D8（D5 = v0.1.x は CI 検査 / v0.2 で crate 分離、D6 = v0.1 は v1 凍結 / v0.2 で v2 + migrate、D8 = v0.1.x は 32,767 固定 / v0.2.3 で貫通）。
 
 - D7: branchline モデル
-- D8: `max_path_bytes` の貫通
 - D9: GC の安全規則
 - D10: 署名・policy の時期
 - D11: merge の範囲

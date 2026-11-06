@@ -301,7 +301,7 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 | ID | 内容 | 理由 |
 |---|---|---|
 | M4 | staged 変更がある checkout で index が置き換わる | `COMMANDS.md` の checkout 仕様（index を target に更新し、差を staged として見せる）を維持 |
-| M7 | `max_path_bytes` が config 値ではなく 32,767 固定 | 実装簡略化。config 値の貫通は v0.2 |
+| M7 | `max_path_bytes` が config 値ではなく 32,767 固定 | v0.1.x は固定値を明示し、異なる config 値は `Config` エラー（D8）。値の貫通は v0.2.3 | |
 | M8 | 新しい `objects/<xx>/` の親ディレクトリ fsync がない | 電源断時の消失リスク。次回修正候補 |
 | M10 | Windows 予約名を全 OS で拒否 | 可搬性のための意図的 policy。Unix の合法名は拒否される |
 | M13 | `--all-features` で fault hook が production に入る | v0.1.x は `scripts/check-no-fault.*` を CI で実行して release 混入を検出（D5）。crate 分離は v0.2 |

@@ -69,14 +69,9 @@ impl RepoConfig {
                 "max_object_size must be greater than zero".to_owned(),
             ));
         }
-        if self.max_path_bytes == 0 {
-            return Err(CoreError::Config(
-                "max_path_bytes must be greater than zero".to_owned(),
-            ));
-        }
-        if self.max_path_bytes > DEFAULT_MAX_PATH_BYTES {
+        if self.max_path_bytes != DEFAULT_MAX_PATH_BYTES {
             return Err(CoreError::Config(format!(
-                "max_path_bytes must not exceed {DEFAULT_MAX_PATH_BYTES}"
+                "max_path_bytes is fixed at {DEFAULT_MAX_PATH_BYTES} in v0.1 (D8); a configurable value arrives in v0.2.3"
             )));
         }
         self.line_id()?;
@@ -123,9 +118,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_excessive_max_path_bytes() {
+    fn rejects_non_default_max_path_bytes() {
         let mut config = RepoConfig::new(LineId::ZERO, "Test", "test@example.com");
         config.max_path_bytes = DEFAULT_MAX_PATH_BYTES + 1;
         assert!(matches!(config.validate(), Err(CoreError::Config(_))));
+        config.max_path_bytes = 4096;
+        assert!(matches!(config.validate(), Err(CoreError::Config(_))));
+        config.max_path_bytes = DEFAULT_MAX_PATH_BYTES;
+        config.validate().unwrap();
     }
 }
