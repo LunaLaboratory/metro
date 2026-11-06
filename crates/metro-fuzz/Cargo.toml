@@ -1,0 +1,16 @@
+[package]
+name = "metro-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Deterministic decode fuzzing for metro (not shipped)"
+publish = false
+
+[[bin]]
+name = "metro-fuzz"
+path = "src/main.rs"
+
+[dependencies]
+metro-domain = { workspace = true }
+metro-format = { workspace = true }
+metro-core = { workspace = true }

@@ -253,6 +253,16 @@ fn decode_payload(object_type: ObjectType, payload: &[u8]) -> Result<Object, For
                     entry_count,
                 )));
             }
+            // Each entry needs at least 42 bytes (name len + 1 name byte + mode +
+            // kind + id). Reject impossible counts before allocating.
+            const MIN_TREE_ENTRY_BYTES: usize = 4 + 1 + 4 + 1 + 32;
+            let needed = entry_count.saturating_mul(MIN_TREE_ENTRY_BYTES);
+            if needed > reader.remaining() {
+                return Err(FormatError::TooShort {
+                    need: needed,
+                    got: reader.remaining(),
+                });
+            }
             let mut entries = Vec::with_capacity(entry_count);
             for _ in 0..entry_count {
                 let name = reader.read_string()?;
@@ -342,6 +352,10 @@ impl<'a> Reader<'a> {
                 remaining: self.bytes.len() - self.position,
             })
         }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.position)
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], FormatError> {
@@ -702,6 +716,23 @@ mod tests {
             decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap_err(),
             FormatError::Domain(DomainError::InvalidTimestamp(-1))
         );
+    }
+
+    #[test]
+    fn rejects_impossible_tree_entry_count_before_allocating() {
+        let mut writer = Writer::default();
+        writer.put_u32(1_000_000);
+        let payload = writer.into_inner();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC);
+        raw.push(ObjectType::Tree.as_u8());
+        raw.push(FORMAT_VERSION);
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        assert!(matches!(
+            decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap_err(),
+            FormatError::TooShort { .. }
+        ));
     }
 
     #[test]

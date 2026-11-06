@@ -14,6 +14,7 @@ v0.1 のローカル最小核は実装済みです。`metro-format` の object e
 - `crates/metro-core`: repository / index / ref / commit / status / diff / worktree / recovery / fsck
 - `crates/metro-cli`: `metro` バイナリ
 - `crates/metro-test-support`: crash/failure test support（dev only）
+- `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
 - `addon/` / `package/`: v0.2 以降（README のみ）
 
 ## ドキュメント
@@ -92,6 +93,7 @@ metro recover
 cargo check --workspace
 cargo test --workspace --locked
 cargo test -p metro-core --features fault --locked
+cargo run --release -p metro-fuzz -- 1000000
 ```
 
 ## 設計の要点

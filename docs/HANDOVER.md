@@ -41,7 +41,7 @@
 
 ### 検証済み
 
-- workspace **116 tests**、fault **73 tests**（Windows）
+- workspace **118 tests**、fault **74 tests**（Windows）
 - WSL2 Ubuntu 24.04 / ext4 でも同じテストが通る（`scripts/ci-wsl.ps1`）
 - 10k files: status 0.95 s（Windows）/ 0.15 s（WSL）、commit 0.67 s / 0.53 s
 - 並列 120 commit / 120 add / 720 read、実プロセス kill 12 回、`.metro` 破壊 7 種（`STRESS-TEST-2026-11-04.md`）
@@ -54,7 +54,7 @@
 |---|---|---|
 | R5 | fault feature の release 分離 | v0.1.x は CI 検査済み（D5）。crate 分離は v0.2 |
 | R6 | `max_path_bytes` の config 貫通 | 32,767 固定（D8） |
-| R10 | 100k files / fuzz | v0.2 / v0.1.x 後半 |
+| R10 | 100k files / repo 全体の fuzz | decode fuzz は完了（`metro-fuzz`、1M 回）。100k は v0.2.3 |
 | — | branch / merge / remote / tag / team features | v0.2 / v0.3 |
 
 ---

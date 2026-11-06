@@ -165,6 +165,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "metro-fuzz"
+version = "0.1.0"
+dependencies = [
+ "metro-core",
+ "metro-domain",
+ "metro-format",
+]
+
+[[package]]
 name = "metro-storage"
 version = "0.1.0"
 dependencies = [

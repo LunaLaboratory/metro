@@ -192,6 +192,16 @@ impl Index {
                 "too many entries: {entry_count}"
             )));
         }
+        // Minimum encoded entry: path len (4) + 1 path byte + mode (4) +
+        // blob (32) + size (8) + mtime (8) + ctime (8) + file_id (24) + flags (4).
+        const MIN_ENTRY_BYTES: usize = 4 + 1 + 4 + 32 + 8 + 8 + 8 + 24 + 4;
+        let needed = entry_count.saturating_mul(MIN_ENTRY_BYTES);
+        if needed > reader.remaining() {
+            return Err(CoreError::CorruptIndex(format!(
+                "entry count {entry_count} needs {needed} bytes, {} left",
+                reader.remaining()
+            )));
+        }
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
             let path = reader.read_string()?;
@@ -344,6 +354,10 @@ impl<'a> Reader<'a> {
                 self.bytes.len() - self.position
             )))
         }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.position)
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], CoreError> {
@@ -548,6 +562,25 @@ mod tests {
         assert!(matches!(
             Index::decode(&bytes, LineId::ZERO),
             Err(CoreError::CorruptIndex(message)) if message.contains("flags")
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_impossible_entry_count() {
+        let mut writer = Writer::default();
+        writer.put_bytes(INDEX_MAGIC);
+        writer.put_u32(INDEX_VERSION);
+        writer.put_bytes(LineId::ZERO.as_bytes());
+        writer.put_bytes(ObjectId::ZERO.as_bytes());
+        writer.put_u64(0);
+        writer.put_i64(0);
+        writer.put_u32(1_000_000);
+        let mut bytes = writer.into_inner();
+        let checksum = object_id(&bytes);
+        bytes.extend_from_slice(checksum.as_bytes());
+        assert!(matches!(
+            Index::decode(&bytes, LineId::ZERO),
+            Err(CoreError::CorruptIndex(message)) if message.contains("needs")
         ));
     }
 

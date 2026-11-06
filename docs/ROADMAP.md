@@ -64,7 +64,7 @@
 | R5 feature 分離 | release バイナリに fault symbol がないことを CI で検査。**v0.1.x 実装済み（D5）**。crate 分離は v0.2 |
 | R8 checkout 方針 | staged 変更は `StagedChanges` で拒否（実装済み）。`--force` は staged/dirty を上書き（実装済み） |
 | R9 性能 | 10k files で status < 1 s、commit < 1 s。**Windows / WSL とも達成（`PERF-2026-11-05.md`）** |
-| R10 fuzz | 1M 回の object/index/ref decode で panic / OOM なし |
+| R10 fuzz | 1M 回の object/index/ref decode で panic / OOM なし。**`metro-fuzz` 実装済み** |
 | 外部再レビュー | Blocker 0、High 0 または受容記録 |
 
 **Exit gate**: 上記がすべて通り、`VERIFICATION.md` の未対応表が「意図的」だけになる。
@@ -228,7 +228,7 @@ v0.2.0 line 基本
 5. staged checkout の方針（R8）— 完了（拒否 + `--force`）
 6. `args_os` 対応（R4）— 完了
 7. fault feature の release 分離（R5）
-8. decode fuzz（R10）
+8. decode fuzz（R10）— 完了（`metro-fuzz`、1M 回）
 9. line 基本（tag / line add/change/end）の設計確定
 10. branchline / sideline の最小 e2e
 

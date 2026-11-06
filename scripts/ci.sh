@@ -10,6 +10,9 @@ cargo test -p metro-core --features fault --locked
 # D5: fault hooks must not be linked into the release binary.
 "$(dirname "$0")/check-no-fault.sh"
 
+# R10: deterministic decode fuzz (1M iterations).
+cargo run --release -p metro-fuzz --locked -- 1000000
+
 if command -v cargo-deny >/dev/null 2>&1; then
     cargo deny check
 else

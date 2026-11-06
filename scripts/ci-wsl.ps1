@@ -25,4 +25,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # D5: fault hooks must not be linked into the release binary.
 wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && sh scripts/check-no-fault.sh"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# R10: deterministic decode fuzz (1M iterations).
+wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && cargo run --release -p metro-fuzz --locked -- 1000000"
 exit $LASTEXITCODE

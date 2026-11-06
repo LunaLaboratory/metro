@@ -7,6 +7,7 @@ members = [
     "crates/metro-core",
     "crates/metro-cli",
     "crates/metro-test-support",
+    "crates/metro-fuzz",
 ]
 
 [workspace.package]

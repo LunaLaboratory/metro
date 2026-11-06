@@ -219,7 +219,7 @@
 | 電源断 | OK | QEMU + Ubuntu 24.04（`cache=unsafe`）でランダム 50 + 境界別 50 サイクル。全 100 サイクルで `fsck` 0、untracked sentinel 消失 0。`docs/VM-POWERLOSS.md` |
 | Linux / ARM64 実機 | PARTIAL | WSL2 Ubuntu x86_64 は全テスト通過。ARM64 は対象外（A2/A3） |
 | 10 万ファイル性能 | MISSING | 10k は D4 達成（`PERF-2026-11-05.md`）。100k は v0.2.3 |
-| malicious repo fuzz | MISSING | |
+| malicious repo fuzz | PARTIAL | `metro-fuzz` で object / index / ref の decode を 1M 回（CI も 1M）。repo 全体（fsck / checkout / add の悪性入力）は v0.2 |
 
 ---
 
@@ -254,7 +254,7 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 4. **Windows の細部**: long path (`\\?\`)、`ReplaceFileW` のメタデータ、directory fsync の保証。
 5. **file_id / stat cache**: 常にゼロで、racy 判定なし。
 6. **TZ offset**: 常に 0（UTC 表示）。
-7. **malicious repo fuzz**: 未実施。
+7. **malicious repo fuzz**: object / index / ref の decode は 1M 回実施（`metro-fuzz`）。repo 全体の fuzz は未実施。
 
 外部レビューの結果は次節に追記する。
 
@@ -308,10 +308,11 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 
 ### 10.4 レビュー後の検証
 
-- `cargo test --workspace --locked`: 116 tests
-- `cargo test -p metro-core --features fault --locked`: 73 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
+- `cargo test --workspace --locked`: 118 tests
+- `cargo test -p metro-core --features fault --locked`: 74 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
+- `cargo run --release -p metro-fuzz -- 1000000`: OK（object / index / ref decode、panic / OOM なし）
 - `cargo clippy --workspace --all-targets -- -D warnings`: OK
-- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、長い commit 親チェーンの fsck、負の timestamp / NUL / 未ソート index / flags、JSON 出力。
+- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、長い commit 親チェーンの fsck、負の timestamp / NUL / 未ソート index / flags、巨大 entry_count の事前拒否、JSON 出力。
 
 ### 10.5 D1 電源断試験で発見した不具合
 

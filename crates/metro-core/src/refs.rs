@@ -28,6 +28,44 @@ impl Ref {
     }
 }
 
+/// Decode a ref record without touching the filesystem.
+pub fn decode_ref(bytes: &[u8]) -> Result<Ref, CoreError> {
+    if bytes.len() != REF_LEN {
+        return Err(CoreError::CorruptRef(format!(
+            "expected {REF_LEN} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    if &bytes[..8] != REF_MAGIC {
+        return Err(CoreError::CorruptRef("bad magic".to_owned()));
+    }
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if version != REF_VERSION {
+        return Err(CoreError::CorruptRef(format!(
+            "unsupported version: {version}"
+        )));
+    }
+    let mut head = [0u8; 32];
+    head.copy_from_slice(&bytes[12..44]);
+    let generation = u64::from_le_bytes([
+        bytes[44], bytes[45], bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51],
+    ]);
+    let expected_checksum = object_id(&bytes[..52]);
+    if expected_checksum.as_bytes() != &bytes[52..84] {
+        return Err(CoreError::CorruptRef("checksum mismatch".to_owned()));
+    }
+    let reference = Ref {
+        head: ObjectId::from_bytes(head),
+        generation,
+    };
+    if reference.head.is_zero() && reference.generation != 0 {
+        return Err(CoreError::CorruptRef(
+            "unborn ref has non-zero generation".to_owned(),
+        ));
+    }
+    Ok(reference)
+}
+
 #[derive(Clone, Debug)]
 pub struct RefStore {
     path: PathBuf,
@@ -49,40 +87,7 @@ impl RefStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if bytes.len() != REF_LEN {
-            return Err(CoreError::CorruptRef(format!(
-                "expected {REF_LEN} bytes, got {}",
-                bytes.len()
-            )));
-        }
-        if &bytes[..8] != REF_MAGIC {
-            return Err(CoreError::CorruptRef("bad magic".to_owned()));
-        }
-        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if version != REF_VERSION {
-            return Err(CoreError::CorruptRef(format!(
-                "unsupported version: {version}"
-            )));
-        }
-        let mut head = [0u8; 32];
-        head.copy_from_slice(&bytes[12..44]);
-        let generation = u64::from_le_bytes([
-            bytes[44], bytes[45], bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51],
-        ]);
-        let expected_checksum = object_id(&bytes[..52]);
-        if expected_checksum.as_bytes() != &bytes[52..84] {
-            return Err(CoreError::CorruptRef("checksum mismatch".to_owned()));
-        }
-        let reference = Ref {
-            head: ObjectId::from_bytes(head),
-            generation,
-        };
-        if reference.head.is_zero() && reference.generation != 0 {
-            return Err(CoreError::CorruptRef(
-                "unborn ref has non-zero generation".to_owned(),
-            ));
-        }
-        Ok(Some(reference))
+        decode_ref(&bytes).map(Some)
     }
 
     pub fn update(&self, expected_generation: u64, head: ObjectId) -> Result<Ref, CoreError> {
