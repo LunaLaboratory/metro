@@ -129,6 +129,9 @@ id:   ObjectId
 - `entry_count` は最大 1,000,000。
 - 重複 name は拒否する。
 - `kind=3..15` は予約。v0.1 の reader は未知 kind を `UnsupportedTreeEntryKind` として拒否する。
+- **v2**: `kind=3` を Mount として扱う。Mount は `mode=040000`、`id` は sideline の head commit。v1 の reader は kind=3 を拒否する。
+- Mount の sideline id は tree に含めない（`sidelines.toml` で管理。v0.3 で tree に追加する余地を残す）。
+- tree は Mount を含む場合のみ version 2 で書く。それ以外は v1。
 - `mode` は blob が 100644 / 100755 / 120000、tree が 040000。kind と mode の組み合わせが不正なら `InvalidTreeEntryMode`。
 - tree の深さは最大 1024。
 - tree の総 path 長は `max_path_bytes`（既定 32,767）以下。
@@ -222,7 +225,9 @@ name = "..."
 email = "..."
 ```
 
-- `format_version` が未知なら `UnsupportedRepositoryFormat` で拒否する。
+- `format_version` が未知なら `UnsupportedRepositoryFormat` で拒否する。v0.2 は 1 または 2 を読む。
+- v2 は Mount（tree kind=3）を許す。既存の v1 tree はそのまま読める。
+- `metro migrate` は `format_version` を 2 に上げる（lazy migration。tree を書き換えない）。
 - `line_id` は 32 hex。v0.1 は 1 line。
 - `durability.mode` は v0.1 では `critical` のみ。`none` / `all` は v0.2。
 - `max_object_size` の上限は 4 GiB - 1。既定 1 GiB。

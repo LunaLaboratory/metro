@@ -9,6 +9,7 @@ use metro_storage::atomic_write;
 use crate::error::CoreError;
 
 pub const CONFIG_FORMAT_VERSION: u32 = 1;
+pub const CONFIG_FORMAT_VERSION_V2: u32 = 2;
 pub const DEFAULT_MAX_OBJECT_SIZE: u32 = 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_PATH_BYTES: usize = 32_767;
 
@@ -55,7 +56,9 @@ impl RepoConfig {
     }
 
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.format_version != CONFIG_FORMAT_VERSION {
+        if self.format_version != CONFIG_FORMAT_VERSION
+            && self.format_version != CONFIG_FORMAT_VERSION_V2
+        {
             return Err(CoreError::UnsupportedFormat(self.format_version));
         }
         if self.durability.mode != "critical" {
@@ -111,9 +114,11 @@ mod tests {
     fn rejects_unknown_format() {
         let mut config = RepoConfig::new(LineId::ZERO, "Test", "test@example.com");
         config.format_version = 2;
+        config.validate().unwrap();
+        config.format_version = 3;
         assert!(matches!(
             config.validate(),
-            Err(CoreError::UnsupportedFormat(2))
+            Err(CoreError::UnsupportedFormat(3))
         ));
     }
 

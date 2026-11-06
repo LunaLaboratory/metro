@@ -1287,6 +1287,19 @@ impl Repository {
         crate::fsck::run_all(&self.store, &self.metro_dir, &lines, &tags, &tombstones)
     }
 
+    /// Bump the repository format to v2 (Mount / sideline support). Trees are
+    /// versioned per object, so existing v1 trees stay readable.
+    pub fn migrate_format(&mut self) -> Result<u32, CoreError> {
+        let _repo = self.repo_lock()?;
+        if self.config.format_version >= crate::config::CONFIG_FORMAT_VERSION_V2 {
+            return Ok(self.config.format_version);
+        }
+        self.config.format_version = crate::config::CONFIG_FORMAT_VERSION_V2;
+        self.config.save(&self.metro_dir.join("config.toml"))?;
+        let _ = crate::audit::record(&self.metro_dir, "format.migrate", ObjectId::ZERO);
+        Ok(self.config.format_version)
+    }
+
     /// Rebuild the index from the current ref head. Staged changes are lost.
     pub fn rebuild_index_from_head(&self) -> Result<(), CoreError> {
         let _lock = self.lock()?;
@@ -1878,6 +1891,22 @@ mod tests {
         assert_eq!(reopened.list_branchlines().unwrap().len(), 1);
         let line_id = LineId::from_hex(&entry.line_id).unwrap();
         assert_eq!(reopened.line_head(line_id).unwrap(), second);
+    }
+
+    #[test]
+    fn migrate_bumps_format_and_keeps_history_readable() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        assert_eq!(repo.config().format_version, 1);
+
+        assert_eq!(repo.migrate_format().unwrap(), 2);
+        assert_eq!(repo.config().format_version, 2);
+
+        let reopened = Repository::open(dir.0.as_path()).unwrap();
+        assert_eq!(reopened.config().format_version, 2);
+        assert!(reopened.fsck().unwrap().ok());
     }
 
     #[test]

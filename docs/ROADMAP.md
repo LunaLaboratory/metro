@@ -113,6 +113,8 @@
 
 #### v0.2.2 sideline（nested repo + Mount）
 
+設計: `docs/V0.2.2-SIDELINE.md`（2026-11-07）。**基盤（tree v2 / Mount / migrate）実装済み、sideline 本体は未実装**。
+
 - `.metro_sideline`、Mount tree entry（kind=3）
 - fork ID `[BranchlineID]-[SidelineID]`
 - 間接登録、central pack

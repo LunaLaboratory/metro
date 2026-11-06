@@ -230,6 +230,12 @@ fn walk_tree(
                         ),
                         Err(error) => report.error("object", format!("{path}: {error}")),
                     },
+                    TreeEntryKind::Mount => {
+                        // The mounted repository may live in a separate object
+                        // store (v0.2.2). Central packs are verified by the
+                        // sideline merge, so only record the head here.
+                        reachable.insert(entry.id);
+                    }
                 }
             }
         }

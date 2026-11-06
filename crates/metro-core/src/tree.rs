@@ -147,6 +147,11 @@ fn flatten_tree_at(
                 path, entry.mode, entry.id, 0, 0, 0, [0; 24], 0,
             )?),
             TreeEntryKind::Tree => flatten_tree_at(store, entry.id, &path, depth + 1, out)?,
+            TreeEntryKind::Mount => {
+                return Err(CoreError::NotImplemented(
+                    "sideline mount checkout is not implemented",
+                ))
+            }
         }
     }
     Ok(())

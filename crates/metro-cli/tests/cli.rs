@@ -499,3 +499,23 @@ fn branchline_commands_run_from_the_external_checkout() {
     let output = metro(&dir, &["line", "branchline", "list"]);
     assert!(stdout(&output).contains("feat"), "{}", stdout(&output));
 }
+
+#[test]
+fn migrate_reports_format_v2() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    let output = metro(&dir, &["migrate", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\"format_version\":2"),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = metro(&dir, &["migrate"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}

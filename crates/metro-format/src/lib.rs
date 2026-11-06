@@ -12,6 +12,8 @@ use metro_domain::{
 
 pub const MAGIC: &[u8; 9] = b"METROOBJ\0";
 pub const FORMAT_VERSION: u8 = 1;
+/// Trees that contain a `Mount` entry are written with version 2.
+pub const TREE_FORMAT_VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 9 + 1 + 1 + 4;
 pub const DEFAULT_MAX_OBJECT_SIZE: u32 = 1024 * 1024 * 1024;
 pub const MAX_STRING_BYTES: u32 = 1024 * 1024;
@@ -137,10 +139,21 @@ pub fn encode_object(object: &Object) -> Result<Vec<u8>, FormatError> {
         len: payload.len(),
         max: u32::MAX as usize,
     })?;
+    let version = match object {
+        Object::Tree(tree)
+            if tree
+                .entries()
+                .iter()
+                .any(|entry| entry.kind == TreeEntryKind::Mount) =>
+        {
+            TREE_FORMAT_VERSION
+        }
+        _ => FORMAT_VERSION,
+    };
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(MAGIC);
     out.push(object.object_type().as_u8());
-    out.push(FORMAT_VERSION);
+    out.push(version);
     out.extend_from_slice(&payload_len.to_le_bytes());
     out.extend_from_slice(&payload);
     Ok(out)
@@ -160,7 +173,11 @@ pub fn decode_header(bytes: &[u8], max_object_size: u32) -> Result<ObjectHeader,
     let object_type = ObjectType::from_u8(type_byte)
         .map_err(|_| FormatError::UnsupportedObjectType(type_byte))?;
     let version = bytes[MAGIC.len() + 1];
-    if version != FORMAT_VERSION {
+    let supported = match object_type {
+        ObjectType::Tree => version == FORMAT_VERSION || version == TREE_FORMAT_VERSION,
+        _ => version == FORMAT_VERSION,
+    };
+    if !supported {
         return Err(FormatError::UnsupportedVersion(version));
     }
     let payload_len = u32::from_le_bytes([
@@ -192,7 +209,7 @@ pub fn decode_object(bytes: &[u8], max_object_size: u32) -> Result<Object, Forma
         });
     }
     let payload = &bytes[HEADER_LEN..];
-    decode_payload(header.object_type, payload)
+    decode_payload(header.object_type, header.version, payload)
 }
 
 fn encode_payload(object: &Object) -> Vec<u8> {
@@ -223,7 +240,11 @@ fn encode_payload(object: &Object) -> Vec<u8> {
     writer.into_inner()
 }
 
-fn decode_payload(object_type: ObjectType, payload: &[u8]) -> Result<Object, FormatError> {
+fn decode_payload(
+    object_type: ObjectType,
+    version: u8,
+    payload: &[u8],
+) -> Result<Object, FormatError> {
     let mut reader = Reader::new(payload);
     let object = match object_type {
         ObjectType::Commit => {
@@ -268,6 +289,11 @@ fn decode_payload(object_type: ObjectType, payload: &[u8]) -> Result<Object, For
                 let name = reader.read_string()?;
                 let mode = FileMode::from_u32(reader.read_u32()?)?;
                 let kind = TreeEntryKind::from_u8(reader.read_u8()?)?;
+                if kind == TreeEntryKind::Mount && version < TREE_FORMAT_VERSION {
+                    return Err(FormatError::Domain(DomainError::UnsupportedTreeEntryKind(
+                        3,
+                    )));
+                }
                 let id = reader.read_object_id()?;
                 entries.push(TreeEntry::new(name, mode, kind, id)?);
             }
@@ -733,6 +759,48 @@ mod tests {
             decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap_err(),
             FormatError::TooShort { .. }
         ));
+    }
+
+    #[test]
+    fn tree_v2_roundtrips_mount_entries() {
+        let mount = TreeEntry::new(
+            "sub",
+            FileMode::Directory,
+            TreeEntryKind::Mount,
+            ObjectId::ZERO,
+        )
+        .unwrap();
+        let tree = Object::Tree(Tree::new(vec![mount]).unwrap());
+        let raw = encode_object(&tree).unwrap();
+        assert_eq!(raw[MAGIC.len() + 1], TREE_FORMAT_VERSION);
+        match decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap() {
+            Object::Tree(decoded) => {
+                assert_eq!(decoded.entries()[0].kind, TreeEntryKind::Mount);
+                assert_eq!(decoded.entries()[0].mode, FileMode::Directory);
+            }
+            other => panic!("expected tree, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tree_v1_rejects_mount_entries() {
+        let mut writer = Writer::default();
+        writer.put_u32(1);
+        writer.put_string("sub");
+        writer.put_u32(FileMode::Directory.as_u32());
+        writer.put_u8(TreeEntryKind::Mount.as_u8());
+        writer.put_object_id(ObjectId::ZERO);
+        let payload = writer.into_inner();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC);
+        raw.push(ObjectType::Tree.as_u8());
+        raw.push(FORMAT_VERSION);
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        assert_eq!(
+            decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap_err(),
+            FormatError::Domain(DomainError::UnsupportedTreeEntryKind(3))
+        );
     }
 
     #[test]

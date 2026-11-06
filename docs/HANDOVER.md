@@ -237,9 +237,9 @@ Start-VM -Name metro-test
 
 ## 9. 直近の次タスク
 
-1. v0.2.2 sideline / Mount の設計詳細と実装（fork sideline 含む）
+1. v0.2.2 sideline 本体（metro dir 名のパラメータ化、line sideline add/list、Mount の status/checkout/commit 対応）
 2. fault feature の crate 分離（R5、v0.2）
-3. 初回 `add .` の性能改善（batch / 圧縮 / fsync のまとめ）
+3. central pack / sideline merge / fork sideline（v0.2.2 後半〜v0.3）
 4. branchline の `remove` / orphan 検出 / `branchline_root` 設定
 
 ---

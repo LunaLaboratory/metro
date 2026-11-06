@@ -50,7 +50,8 @@ commands:
   change <name|id> [--force]
   close <name|id>
   end <name|id> [--reason <text>]
-  tag [<name>] [<rev>] | tag -d <name>";
+  tag [<name>] [<rev>] | tag -d <name>
+  migrate";
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -234,6 +235,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "close" => cmd_close(&global, rest),
         "end" => cmd_end(&global, rest),
         "tag" => cmd_tag(&global, rest),
+        "migrate" => cmd_migrate(&global, rest),
         other => Err(usage(format!("unknown command: {other}"))),
     }
 }
@@ -698,6 +700,30 @@ fn line_json(meta: &LineMeta, head: ObjectId, current: bool) -> String {
 
 fn print_line_json(meta: &LineMeta, head: ObjectId, current: bool) {
     println!("{{\"line\":{}}}", line_json(meta, head, current));
+}
+
+fn cmd_migrate(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown migrate option: {other}"))),
+        }
+    }
+    let repo = global.open()?;
+    if repo.line_store().read_current_next()?.is_some() {
+        return Err(CliError::Core(CoreError::NotImplemented(
+            "run `metro recover` before migrating",
+        )));
+    }
+    let mut repo = repo;
+    let version = repo.migrate_format()?;
+    if json {
+        println!("{{\"format_version\":{version}}}");
+    } else if !global.quiet {
+        println!("repository format is v{version}");
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_change(global: &Global, args: &[String]) -> Result<u8, CliError> {
@@ -1284,6 +1310,7 @@ fn cmd_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
                             match entry.kind {
                                 metro_domain::TreeEntryKind::Blob => "blob",
                                 metro_domain::TreeEntryKind::Tree => "tree",
+                                metro_domain::TreeEntryKind::Mount => "mount",
                             },
                             json_string(&entry.id.to_string())
                         )
@@ -1303,6 +1330,7 @@ fn cmd_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
                         match entry.kind {
                             metro_domain::TreeEntryKind::Blob => "blob",
                             metro_domain::TreeEntryKind::Tree => "tree",
+                            metro_domain::TreeEntryKind::Mount => "mount",
                         },
                         entry.name
                     );

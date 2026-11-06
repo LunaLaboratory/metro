@@ -195,6 +195,7 @@ impl FileMode {
 pub enum TreeEntryKind {
     Blob = 1,
     Tree = 2,
+    Mount = 3,
 }
 
 impl TreeEntryKind {
@@ -206,6 +207,7 @@ impl TreeEntryKind {
         match value {
             1 => Ok(Self::Blob),
             2 => Ok(Self::Tree),
+            3 => Ok(Self::Mount),
             other => Err(DomainError::UnsupportedTreeEntryKind(other)),
         }
     }
@@ -231,6 +233,8 @@ impl TreeEntry {
         match (kind, mode) {
             (TreeEntryKind::Tree, FileMode::Directory) => {}
             (TreeEntryKind::Tree, _) => return Err(DomainError::InvalidTreeEntryMode),
+            (TreeEntryKind::Mount, FileMode::Directory) => {}
+            (TreeEntryKind::Mount, _) => return Err(DomainError::InvalidTreeEntryMode),
             (TreeEntryKind::Blob, FileMode::Directory) => {
                 return Err(DomainError::InvalidTreeEntryMode)
             }
@@ -582,6 +586,16 @@ mod tests {
             )
             .unwrap_err(),
             DomainError::NulInString
+        );
+    }
+
+    #[test]
+    fn mount_requires_directory_mode() {
+        let id = ObjectId::ZERO;
+        assert!(TreeEntry::new("sub", FileMode::Directory, TreeEntryKind::Mount, id).is_ok());
+        assert_eq!(
+            TreeEntry::new("sub", FileMode::Regular, TreeEntryKind::Mount, id).unwrap_err(),
+            DomainError::InvalidTreeEntryMode
         );
     }
 
