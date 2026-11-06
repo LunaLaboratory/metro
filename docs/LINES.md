@@ -3,7 +3,7 @@
 - 版: 0.1-draft
 - 日付: 2026-11-02
 - 状態: v0.2 / v0.3 の設計。v0.1 は単一 line のみ
-- 関連: `SPEC.md`（プロダクト仕様）、`TECH.md`（技術仕様）、`COMMANDS.md`（v0.1 の CLI）
+- 関連: `SPEC.md`（プロダクト仕様）、`TECH.md`（技術仕様）、`COMMANDS.md`（v0.1 の CLI）、`V0.2-LINE.md`（v0.2.0 line 基本）
 
 > v0.1 は単一 line（central）のみで、branchline / sideline は実装しない。v0.1 の規範は `COMMANDS.md` / `FORMAT.md` / `STORAGE.md` / `TRANSACTIONS.md` / `RECOVERY.md`。
 
@@ -308,8 +308,10 @@ branchline / sideline の作成・copy・merge・end は複数 repo を更新す
 | 版 | 内容 |
 |---|---|
 | v0.1 | full line のみ。branchline / sideline は実装しない |
-| v0.2 | branchline（full checkout + `.metro_branchline`）、sparse view、`general.jsonc` コンパイル |
-| v0.3 | sideline（`.metro_sideline`、mount entry、pack）、fork sideline、cross-repo merge / transaction |
+| v0.2.0 | line 基本（tag / line / change / end / close / tombstone / line lock）。`V0.2-LINE.md` |
+| v0.2.1 | branchline（full checkout + `.metro_branchline`）、sparse view、`general.jsonc` コンパイル |
+| v0.2.2 | sideline（`.metro_sideline`、mount entry、pack）、fork sideline、cross-repo merge / transaction |
+| v0.2.3 | chunking / GC / 100k files |
 | v0.4 | nested sideline（親 sideline の `.metro_sideline` が子を管理） |
 
 ---

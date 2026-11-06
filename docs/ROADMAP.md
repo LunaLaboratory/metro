@@ -80,19 +80,22 @@
 
 #### v0.2.0 line 基本
 
+設計: `docs/V0.2-LINE.md`（2026-11-07）。
+
 - `tag`（軽量 tag）
-- `line add/list/show/rename/move`
+- `line add/list/show/rename`（`line move` は意味未決のため v0.2.0 では提供しない）
 - `change` / `end` / `close`
-- tombstone ref（削除 line を GC root として保持）
-- line ごとの `line.toml` / tombstone
-- `--line` と `METRO_LINE` の優先順位を固定
-- line 単位 lock（repo-wide から移行）
+- tombstone（ended line の head を GC root として保持）
+- line ごとの `line.toml` / index / ref
+- `--line` > `METRO_LINE` > `.metro/current` > central の優先順位
+- line 単位 lock（registry は repo-wide lock、lock 順序は repo-wide → line）
 
 完了条件:
 
-- line の作成・切替・終了・削除が crash-safe
-- tombstone を消しても `fsck` が通る
-- 2 line の並列 commit が ref CAS で競合しない
+- line の作成・切替・終了が crash-safe（`change` は `current.next` → `current` の atomic replace）
+- `end` した line の head が tombstone に残り、`fsck` が通る
+- 2 line の並列 commit が成立し、同一 line は lock で直列化される
+- v0.1 repo（line.toml / current なし）がそのまま開ける
 
 #### v0.2.1 branchline（external checkout）
 
@@ -227,9 +230,9 @@ v0.2.0 line 基本
 4. 10k files 計測（R9）— 完了（`PERF-2026-11-05.md`）。100k は v0.2.3
 5. staged checkout の方針（R8）— 完了（拒否 + `--force`）
 6. `args_os` 対応（R4）— 完了
-7. fault feature の release 分離（R5）
+7. fault feature の crate 分離（R5、v0.2）
 8. decode fuzz（R10）— 完了（`metro-fuzz`、1M 回）
-9. line 基本（tag / line add/change/end）の設計確定
+9. line 基本（tag / line add/change/end）の設計確定 — 完了（`V0.2-LINE.md`）
 10. branchline / sideline の最小 e2e
 
 ---

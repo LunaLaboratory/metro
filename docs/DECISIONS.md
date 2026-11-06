@@ -101,29 +101,29 @@
 
 ---
 
-## 3. 決議待ち（v0.2 まで）
+## 3. v0.2 の決議（D7, D9, D10 決定済み 2026-11-07）
 
-### D7. branchline のモデル
+### D7. branchline のモデル（決定済み 2026-11-07）
 
 - 選択肢:
   - (a) branchline = 「external checkout を持つ line」。履歴型は line のみ
   - (b) branchline を独立した履歴型として複製する
-- 推奨: **(a)**。`LINES.md` の方針と一致。object store を共有し、ref は line ごと。
+- **決定**: **(a)**。`LINES.md` の方針どおり、object store を共有し ref は line ごと。branchline は worktree とローカル index だけを持ち、HEAD は `refs/lines/<id>` が唯一の正本。実装は v0.2.1。
 
-### D9. GC の安全規則
+### D9. GC の安全規則（決定済み 2026-11-07）
 
 - 選択肢:
   - (a) tombstone を root にし、未到達 object は **明示 `gc` のみ**削除
   - (b) 一定期間後に自動削除
-- 推奨: **(a)**。自動削除はしない。grace period は設けず、`gc --dry-run` を必須にする。
+- **決定**: **(a)**。自動削除はしない。grace period は設けず、`gc --dry-run` を必須にする。root は open / closed line の ref、tag、ended line の tombstone。
 
-### D10. 署名・policy の時期
+### D10. 署名・policy の時期（決定済み 2026-11-07）
 
 - 選択肢:
   - (a) v0.2.5（remote より前）
   - (b) v0.3（remote と同時）
   - (c) v1.0 まで延期
-- 推奨: **(a)**。remote を署名なしで出すと、改ざん検出がないまま共有することになる。
+- **決定**: **(a)**。v0.2.5 で Ed25519 署名・owners / policy・`verify` を入れる。remote（v0.3）を署名なしで出さない。
 
 ---
 
@@ -152,7 +152,7 @@
 |---|---|
 | v0.1.x 着手前 | D1, D2, D3, D3a, D4（**2026-11-04 決定済み**） |
 | v0.1.x 完了前 | D5, D6（**2026-11-07 決定済み**） |
-| v0.2 設計前 | D7, D9, D10 |
+| v0.2 設計前 | D7, D9, D10（**2026-11-07 決定済み**） |
 | 追加 | D8（**2026-11-07 決定済み**。v0.1.x は固定 + 非既定値拒否、v0.2.3 で貫通） |
 | v0.3 設計前 | D11, D12 |
 

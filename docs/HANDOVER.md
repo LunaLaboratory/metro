@@ -226,11 +226,8 @@ Start-VM -Name metro-test
 
 ## 8. 決議待ち（次に決める）
 
-決定済み: D1–D6, D8（D5 = v0.1.x は CI 検査 / v0.2 で crate 分離、D6 = v0.1 は v1 凍結 / v0.2 で v2 + migrate、D8 = v0.1.x は 32,767 固定 / v0.2.3 で貫通）。
+決定済み: D1–D10（D7 = branchline は line + external checkout、D9 = GC は明示のみ + tombstone root、D10 = 署名は v0.2.5）。
 
-- D7: branchline モデル
-- D9: GC の安全規則
-- D10: 署名・policy の時期
 - D11: merge の範囲
 - D12: remote / 認証
 
@@ -240,10 +237,10 @@ Start-VM -Name metro-test
 
 ## 9. 直近の次タスク
 
-1. D5 / D6 を決議
-2. fault feature の release 分離（R5）
+1. v0.2.0 line 基本の実装（設計確定済み: `docs/V0.2-LINE.md`）
+2. fault feature の crate 分離（R5、v0.2）
 3. 初回 `add .` の性能改善（batch / 圧縮 / fsync のまとめ）
-4. line 基本（tag / line add / change / end）の設計確定（v0.2.0）
+4. v0.2.1 branchline / v0.2.2 sideline の設計詳細
 
 ---
 
