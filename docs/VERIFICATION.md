@@ -1,7 +1,7 @@
 # metro v0.1 仕様適合マトリクス
 
-- 版: 1.1
-- 日付: 2026-11-03
+- 版: 1.2
+- 日付: 2026-11-06
 - 対象: v0.1 実装
 - 正本: `FORMAT.md` / `STORAGE.md` / `TRANSACTIONS.md` / `RECOVERY.md` / `COMMANDS.md`
 - 補助: `ARCHITECTURE.md` / `FILESYSTEM.md` / `SECURITY.md` / `RELIABILITY.md`
@@ -216,7 +216,7 @@
 | TOCTOU | N/A | 脅威モデル外 |
 | fsck / 状態 crash test / fault injection | OK | |
 | 実プロセス kill | OK | `tests/process_crash.rs` |
-| 電源断 | PARTIAL | QEMU + Ubuntu 24.04 で 4 サイクル（fsck 0、`cache=unsafe` による ext4 破損も復旧）。D1 の 50 サイクルは未実施 |
+| 電源断 | OK | QEMU + Ubuntu 24.04（`cache=unsafe`）でランダム 50 + 境界別 50 サイクル。全 100 サイクルで `fsck` 0、untracked sentinel 消失 0。`docs/VM-POWERLOSS.md` |
 | Linux / ARM64 実機 | PARTIAL | WSL2 Ubuntu x86_64 は全テスト通過。ARM64 は対象外（A2/A3） |
 | 10 万ファイル性能 | MISSING | 10k は D4 達成（`PERF-2026-11-05.md`）。100k は v0.2.3 |
 | malicious repo fuzz | MISSING | |
@@ -248,7 +248,7 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 
 残る不足:
 
-1. **電源断 / ディスクキャッシュ消失**: QEMU + Ubuntu 24.04 で 4 サイクル成功（`cache=unsafe` で ext4 破損も復旧）。D1 の 50 サイクルまで延長が必要。
+1. **電源断 / ディスクキャッシュ消失**: QEMU + Ubuntu 24.04 でランダム 50 + 境界別 50 サイクルを完了（全 `fsck` 0）。`cache=unsafe` は近似であり、ハードウェア電源断そのものではない。
 2. **Linux**: WSL2 Ubuntu x86_64（ext4）は全テスト通過。ARM64 は対象外（A2/A3）。
 3. **性能**: 10k files は D4 達成（status 0.95 s / commit 0.67 s on Windows、0.15 s / 0.53 s on WSL）。100k と初回 `add .` の改善は未対応。
 4. **Windows の細部**: long path (`\\?\`)、`ReplaceFileW` のメタデータ、directory fsync の保証。
@@ -308,7 +308,13 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 
 ### 10.4 レビュー後の検証
 
-- `cargo test --workspace --locked`: 110 tests
-- `cargo test -p metro-core --features fault --locked`: 70 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
+- `cargo test --workspace --locked`: 111 tests
+- `cargo test -p metro-core --features fault --locked`: 71 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
 - `cargo clippy --workspace --all-targets -- -D warnings`: OK
-- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、JSON 出力。
+- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、長い commit 親チェーンの fsck、JSON 出力。
+
+### 10.5 D1 電源断試験で発見した不具合
+
+| ID | 内容 | 対応 |
+|---|---|---|
+| F1 | `fsck` が commit の親チェーンを再帰で辿り、約 11,000 commits で stack overflow（exit 134） | `walk_commit` を明示スタックの反復 DFS に変更。2,000 commits / 256 KB stack の回帰テストを追加 |

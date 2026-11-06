@@ -32,7 +32,7 @@
   - (b) VM で 100 サイクル、さらに audit 欠落も許容
   - (c) 境界ごとに 10 サイクル（add / object rename / index.next / ref replace / index apply）
 - **決定（2026-11-04）**: 境界ごと 10 サイクル + 全体 50 サイクル。`fsck` 0 errors、ref→missing object 0、新規 untracked の消失 0。orphan object / 不完全 audit は許容（warning）。
-- **実施状況（2026-11-06）**: WSL2 VM termination 13 回、QEMU + Ubuntu 24.04（`cache=unsafe`）で crash→kill→check 4 サイクル。すべて `fsck` 0。`cache=unsafe` で ext4 の block bitmap checksum 不一致も実際に発生し、journal replay で復旧。D1 の 50 サイクルは未実施（`F:\metro\vm\README.md`）。
+- **実施状況（2026-11-06 完了）**: WSL2 VM termination 13 回。QEMU + Ubuntu 24.04（`cache=unsafe`）で**ランダム 50 サイクル + 境界別 50 サイクル**（add / object rename / index.next / ref replace / index apply × 10）を実施。全サイクル `fsck` 0、ref→missing object 0、新規 untracked 消失 0、mount 失敗 / timeout 0。途中 38 サイクル目で `fsck` の再帰による stack overflow を発見し、反復 DFS に修正（回帰テスト付き）。詳細は `VM-POWERLOSS.md`。
 - 決議が必要だった理由: 「電源断で何を保証するか」を曖昧にすると、試験が通っても意味がない。
 
 ### D2. WSL のサポート範囲（決定済み）

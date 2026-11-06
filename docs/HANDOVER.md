@@ -1,10 +1,10 @@
 # metro 引き継ぎ資料
 
-- 日付: 2026-11-05
+- 日付: 2026-11-06
 - リポジトリ: `D:\Workspace\worktree\metro`（branch `metro`）
 - プロジェクト: `projects/software/metro`
-- 担当: [kite](.agents/registry/kite.md)
-- 現在地: v0.1 ローカル最小核 + v0.1.x hardening の一部
+- 担当: [tsubame](.agents/registry/tsubame.md)（kite(v1) から引き継ぎ）
+- 現在地: v0.1.x hardening の主要項目（R1 / R3 / R4 / R8 / D3a）完了
 
 ---
 
@@ -41,18 +41,17 @@
 
 ### 検証済み
 
-- workspace **110 tests**、fault **70 tests**（Windows）
+- workspace **111 tests**、fault **71 tests**（Windows）
 - WSL2 Ubuntu 24.04 / ext4 でも同じテストが通る（`scripts/ci-wsl.ps1`）
 - 10k files: status 0.95 s（Windows）/ 0.15 s（WSL）、commit 0.67 s / 0.53 s
 - 並列 120 commit / 120 add / 720 read、実プロセス kill 12 回、`.metro` 破壊 7 種（`STRESS-TEST-2026-11-04.md`）
 - WSL2 VM 強制終了 13 回で `fsck` 0
-- **QEMU + Ubuntu 24.04 で crash → kill → check を 4 サイクル。すべて `fsck` 0**（`cache=unsafe` で ext4 メタデータ破損も実際に発生し復旧）
+- **QEMU + Ubuntu 24.04 で D1 完了: ランダム 50 サイクル + 境界別 50 サイクル。全 100 サイクルで `fsck` 0、untracked 消失 0**（`docs/VM-POWERLOSS.md`）
 
 ### 未完了
 
 | ID | 内容 | 備考 |
 |---|---|---|
-| R1 | VM 電源断試験 | QEMU + Ubuntu 24.04 で 4 サイクル成功。D1 の 50 サイクルは未実施 |
 | R5 | fault feature の release 分離 | `--all-features` で production に入り得る |
 | R6 | `max_path_bytes` の config 貫通 | 32,767 固定 |
 | R7 | format の厳密性（timestamp / NUL / 未ソート index / flags） | 未対応 |
@@ -107,7 +106,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File projects\software\metro\scri
 | `F:\metro\vm\images\noble-amd64.img` | Ubuntu 24.04 cloud image（QEMU root, snapshot） |
 | `F:\metro\vm\images\data.img` | 2 GB ext4（repo + metro + boot.sh） |
 | `F:\metro\vm\images\seed.img` | cloud-init NoCloud seed |
-| `F:\metro\vm\images\mode.img` | crash / check 切替用の生ディスク |
+| `F:\metro\vm\images\mode.img` | crash / check / boundary 切替用の生ディスク |
+| `F:\metro\vm\images_boundary\*` | 境界別試験用イメージ（`metro-boundary` 入り） |
+| `F:\metro\vm\qemu_powerloss_d1.ps1` | D1 ランダム 50 サイクル実行 |
+| `F:\metro\vm\qemu_boundary_d1.ps1` | D1 境界別 50 サイクル実行 |
+| `F:\metro\vm\build_images_boundary.sh` | 境界別イメージ作成 |
+| `F:\metro\vm\d1_cycles.json` / `d1_boundary_cycles.json` | D1 生データ |
 | `/home/nekomakura/metro-vm/repo` | WSL 内 VM crash repo |
 | `/home/nekomakura/metro-target` | WSL ビルド target |
 | `F:\metro\metro-sauce`, `F:\metro\metro-test` | 既存の空ディレクトリ。消さない |
@@ -149,23 +153,28 @@ powershell -File F:\metro\vm\wsl_vm_crash.ps1
 
 結果は `F:\metro\operational\vm\wsl_vm_crash.json` と `logs/`。
 
-### QEMU + Ubuntu 24.04 電源断近似（実施済み）
+### QEMU + Ubuntu 24.04 電源断近似（D1 完了）
 
 ```powershell
 # イメージ作成（初回のみ）
 wsl -d Ubuntu-24.04 -e bash /mnt/f/metro/vm/build_images.sh
+wsl -d Ubuntu-24.04 -e bash /mnt/f/metro/vm/build_images_boundary.sh
 
 # 1 サイクル
 powershell -File F:\metro\vm\qemu_powerloss_poc.ps1
 
-# 複数サイクル
-powershell -File F:\metro\vm\qemu_powerloss_cycles.ps1 -Rounds 3
+# D1: ランダム 50 サイクル
+powershell -File F:\metro\vm\qemu_powerloss_d1.ps1 -Rounds 50 -StartRound 1
+
+# D1: 境界別 50 サイクル（5 境界 x 10）
+powershell -File F:\metro\vm\qemu_boundary_d1.ps1
 ```
 
 - root は cloud image の `snapshot=on`、data は `cache=unsafe`。
-- crash モードで commit ループ → QEMU を強制終了 → check モードで `recover` / `fsck` → `poweroff`。
-- 結果: 4 サイクルすべて `fsck` 0。`cache=unsafe` による ext4 メタデータ破損も実際に発生し、journal replay で復旧。
-- 生データ: `F:\metro\vm\poc_result.json`、`qemu_cycles.json`、`logs/`、`F:\metro\vm\README.md`。
+- ランダム: crash モードで commit ループ → 35〜54 秒後に QEMU を強制終了 → check モードで `recover` / `fsck`。
+- 境界別: `metro-boundary <point>` が指定 fault point で `exit(134)` → `sync` せず `poweroff -f`。
+- 結果: **ランダム 50 + 境界別 50 = 100 サイクルすべて `fsck` 0、untracked sentinel 消失 0**。
+- 生データ: `F:\metro\vm\d1_cycles.json`、`d1_boundary_cycles.json`、`logs\d1_cycle_*`、`logs_boundary\`、`F:\metro\vm\README.md`。
 
 ### Hyper-V 電源断（任意・要管理者）
 
@@ -179,9 +188,9 @@ Start-VM -Name metro-test
 # metro recover; metro fsck
 ```
 
-合格条件（D1）:
+合格条件（D1・達成済み）:
 
-- 境界ごと 10 回 + 全体 50 サイクル（現状 4 サイクル）
+- 境界ごと 10 回 + 全体 50 サイクル（2026-11-06 に完了）
 - `fsck` 0 errors
 - ref→missing object 0
 - 新規 untracked の消失 0
@@ -204,14 +213,14 @@ Start-VM -Name metro-test
 
 ## 7. 既知の制約・リスク
 
-1. **電源断は QEMU で 4 サイクルのみ**。D1 の 50 サイクルと境界別 10 回は未実施。`cache=unsafe` は近似であり、ハードウェア電源断ではない。
+1. **電源断は QEMU による近似**。D1 はランダム 50 + 境界別 50 を完了（全 `fsck` 0）。`cache=unsafe` は書き込みキャッシュ消失の近似であり、ハードウェア電源断ではない。
 2. Hyper-V は管理者権限が必要（`Get-VM` は access denied）。QEMU で代替済み。
 3. **初回 `add .` が遅い**（10k で Windows 18.6 s / WSL 44 s）。
 4. `status` は全ファイルをハッシュする。大規模化には stat cache が必要。
-6. `--all-features` で fault hook が production に入り得る。
-7. `max_path_bytes` は config 値でなく 32,767 固定。
-8. branch / merge / remote / tag は未実装（v0.2 / v0.3）。
-9. Windows の directory fsync は no-op、`ReplaceFileW` のメタデータ保持は未使用。
+5. `--all-features` で fault hook が production に入り得る。
+6. `max_path_bytes` は config 値でなく 32,767 固定。
+7. branch / merge / remote / tag は未実装（v0.2 / v0.3）。
+8. Windows の directory fsync は no-op、`ReplaceFileW` のメタデータ保持は未使用。
 
 ---
 
@@ -232,26 +241,27 @@ Start-VM -Name metro-test
 
 ## 9. 直近の次タスク
 
-1. QEMU で D1 の合格条件（境界 10 回 + 全体 50 サイクル）まで延長する
-2. D5 / D6 を決議
-3. fault feature の release 分離（R5）
-4. 初回 `add .` の性能改善（batch / 圧縮 / fsync のまとめ）
-5. line 基本（tag / line add / change / end）の設計確定（v0.2.0）
+1. D5 / D6 を決議
+2. fault feature の release 分離（R5）
+3. 初回 `add .` の性能改善（batch / 圧縮 / fsync のまとめ）
+4. line 基本（tag / line add / change / end）の設計確定（v0.2.0）
 
 ---
 
 ## 10. 記録と運用
 
-- 作業ログ: `tools massanger kite write cmd|commit|miss ...`
+- 作業ログ: `tools massanger tsubame write cmd|commit|miss ...`
 - エージェント間: `.agents/space/agentschat.md`
 - 変更履歴: `CHANGELOG.md`
 - ミス: id=21（VERIFICATION.md の PowerShell 文字化け、修正済み）
-- commit identity: `kite <kite-v1-metro@agents.nekomakura.space>`
+- commit identity: `tsubame <tsubame-v1-metro@agents.nekomakura.space>`
 - 主要 commit:
   - `dac78803` D1–D4 / staged checkout 拒否
   - `1c566d81` checkout --force
   - `515ba57d` 実運用負荷試験
-  - 以降の handover / R3 / WSL CI は `git log` 参照
+  - `38edd2f3` R4 args_os
+  - `b473917b` fsck の長い親チェーンを反復化（D1 で発見）
+  - 以降の handover / R3 / WSL CI / D1 は `git log` 参照
 
 ## 11. 触らないもの
 

@@ -76,26 +76,23 @@ v0.1 の Reliability は、次の 3 つを先に固める。
 
 - Ubuntu 24.04 cloud image、`cache=unsafe` の data disk。
 - crash モードで commit ループ → QEMU を強制終了 → check モードで `recover` / `fsck`。
-- **4 サイクル成功**（PoC 1 + 3）。すべて `fsck` 0、mount 失敗なし。
+- **ランダム 50 サイクル（2026-11-06）**: 35〜54 秒で kill。50/50 で `fsck` 0、untracked sentinel 消失 0。
+- **境界別 50 サイクル（2026-11-06）**: add / object rename / index.next / ref replace / index apply の before/after 各 5 回。`metro-boundary` で境界に到達させ、`sync` せず `poweroff -f`。50/50 で `fsck` 0。
 - `cache=unsafe` により ext4 の block bitmap checksum 不一致が実際に発生し、再起動後の journal replay で復旧。
-- 手順と生データ: `F:\metro\vm\README.md`。
+- **発見・修正**: 38 サイクル目（親チェーン約 11,000 commits）で `fsck` が再帰により stack overflow。`walk_commit` を明示スタックの反復 DFS に変更し、回帰テストを追加。
+- 手順と生データ: `docs/VM-POWERLOSS.md`、`F:\metro\vm\README.md`。
 
-残り: D1 の「境界ごと 10 回 + 全体 50 サイクル」。
+D1（境界ごと 10 回 + 全体 50 サイクル）は完了。
 
 ## 4. まだやっていないこと
 
-- D1 の完全実施（境界 10 回 + 全体 50 サイクル）
-- WSL2 Ubuntu x86_64（ext4）での fsck / crash test（**ARM64 は対象外**）
 - 10 万ファイル規模の fsck 性能
 - malicious repository の fuzz
 
 ## 5. 次の Reliability 作業
 
-1. VM での電源断テスト
-2. WSL2 Ubuntu x86_64（ext4）でのテスト
-3. 大規模リポジトリでの fsck / status / commit 性能
-4. malicious repository の fuzz
-5. `objects/<xx>/` 新規作成時の親ディレクトリ fsync
+1. 大規模リポジトリでの fsck / status / commit 性能
+2. malicious repository の fuzz
 
 ## 6. 設計上の制約
 

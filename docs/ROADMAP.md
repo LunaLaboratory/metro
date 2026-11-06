@@ -36,7 +36,7 @@
 
 | ID | 課題 | 優先 |
 |---|---|---|
-| R1 | VM 電源断は QEMU + Ubuntu 24.04 で 4 サイクル成功（fsck 0）。D1 の 50 サイクルは未実施 | 高 |
+| R1 | VM 電源断は QEMU + Ubuntu 24.04 でランダム 50 + 境界別 50 を完了（fsck 0 / untracked 消失 0） | 完了 |
 | R2 | WSL2 Ubuntu x86_64 の CI は実装・実行済み（ARM64 は対象外） | 完了 |
 | R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 完了 |
 | R4 | 非 UTF-8 argv は `args_os` + `UnsupportedPathEncoding` で拒否（M9） | 完了 |
@@ -57,7 +57,7 @@
 
 | 作業 | 完了条件 |
 |---|---|
-| 電源断試験 | VM（QEMU + Ubuntu 24.04、`cache=unsafe`）。**4 サイクル成功**。D1 の境界 10 回 + 全体 50 サイクルは未実施 |
+| 電源断試験 | VM（QEMU + Ubuntu 24.04、`cache=unsafe`）。**ランダム 50 + 境界別 50 を完了（fsck 0 / untracked 消失 0）** |
 | R3 fanout fsync | `objects/` の親ディレクトリ fsync。**実装済み** |
 | Linux CI | WSL2 Ubuntu x86_64（ext4）で全テスト + clippy。`/mnt/*` は対象外。**実装・実行済み** |
 | R4 args_os | 非 UTF-8 argv を `UnsupportedPathEncoding` で拒否。**実装済み** |
@@ -218,7 +218,7 @@ v0.2.0 line 基本
 
 ## 4. 直近 10 タスク（優先順）
 
-1. 真の VM 電源断試験（Hyper-V 管理者権限待ち。WSL VM termination 13 回は完了）
+1. 真の VM 電源断試験（Hyper-V 管理者権限待ち。QEMU で 50 + 50 サイクル完了）— 完了
 2. `objects/` 親ディレクトリ fsync（R3）— 完了
 3. WSL2 Ubuntu x86_64（ext4）の CI — 完了
 4. 10k files 計測（R9）— 完了（`PERF-2026-11-05.md`）。100k は v0.2.3
