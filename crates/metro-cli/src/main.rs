@@ -47,6 +47,8 @@ commands:
   line rename <old> <new>
   line branchline add <name> [--from <rev>]
   line branchline list
+  line sideline add <path>
+  line sideline list
   change <name|id> [--force]
   close <name|id>
   end <name|id> [--reason <text>]
@@ -386,8 +388,87 @@ fn cmd_line(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "show" => cmd_line_show(global, rest),
         "rename" => cmd_line_rename(global, rest),
         "branchline" | "branch" => cmd_line_branchline(global, rest),
+        "sideline" => cmd_line_sideline(global, rest),
         other => Err(usage(format!("unknown line subcommand: {other}"))),
     }
+}
+
+fn cmd_line_sideline(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let subcommand = args
+        .first()
+        .ok_or_else(|| usage("line sideline requires add or list"))?;
+    let rest = &args[1..];
+    match subcommand.as_str() {
+        "add" => cmd_line_sideline_add(global, rest),
+        "list" | "ls" => cmd_line_sideline_list(global, rest),
+        other => Err(usage(format!("unknown line sideline subcommand: {other}"))),
+    }
+}
+
+fn cmd_line_sideline_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut path: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown sideline add option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("sideline add takes exactly one path"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("sideline add requires a path"))?;
+    let repo = global.open()?;
+    let entry = repo.add_sideline(&path)?;
+    if json {
+        println!(
+            "{{\"sideline\":{{\"id\":{},\"name\":{},\"path\":{}}}}}",
+            json_string(&entry.id),
+            json_string(&entry.name),
+            json_string(&entry.path)
+        );
+    } else if !global.quiet {
+        println!("created sideline {} at {}", &entry.id[..8], entry.path);
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_sideline_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown sideline list option: {other}"))),
+        }
+    }
+    let repo = global.open()?;
+    let entries = repo.list_sidelines()?;
+    if json {
+        let mut out = String::from("{\"sidelines\":[");
+        for (position, entry) in entries.iter().enumerate() {
+            if position > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":{},\"name\":{},\"path\":{}}}",
+                json_string(&entry.id),
+                json_string(&entry.name),
+                json_string(&entry.path)
+            ));
+        }
+        out.push_str("]}");
+        println!("{out}");
+    } else {
+        for entry in entries {
+            println!("{}  {}", &entry.id[..8], entry.path);
+        }
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_line_branchline(global: &Global, args: &[String]) -> Result<u8, CliError> {

@@ -15,6 +15,7 @@ pub mod line;
 pub mod recovery;
 pub mod refs;
 pub mod repository;
+pub mod sideline;
 pub mod tree;
 pub mod worktree;
 
@@ -26,3 +27,4 @@ pub use index::{Index, IndexEntry};
 pub use line::{LineMeta, LineStore};
 pub use refs::Ref;
 pub use repository::{ChangeKind, LogEntry, Repository, Status, StatusEntry};
+pub use sideline::{SidelineEntry, Sidelines};

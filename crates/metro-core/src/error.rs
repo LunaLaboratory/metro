@@ -46,6 +46,8 @@ pub enum CoreError {
     TagExists(String),
     TagNotFound(String),
     InvalidTagName(String),
+    SidelineExists(String),
+    SidelineNotFound(String),
 }
 
 impl From<io::Error> for CoreError {
@@ -130,6 +132,8 @@ impl std::fmt::Display for CoreError {
             Self::TagExists(value) => write!(f, "tag already exists: {value}"),
             Self::TagNotFound(value) => write!(f, "tag not found: {value}"),
             Self::InvalidTagName(value) => write!(f, "invalid tag name: {value}"),
+            Self::SidelineExists(value) => write!(f, "sideline already exists: {value}"),
+            Self::SidelineNotFound(value) => write!(f, "sideline not found: {value}"),
         }
     }
 }

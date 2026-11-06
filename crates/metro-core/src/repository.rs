@@ -17,6 +17,7 @@ use crate::index::{validate_index_path, Index, IndexEntry};
 use crate::line::{self, LineMeta, LineStore};
 use crate::recovery::{self, IndexRecovery, IndexState, RefState};
 use crate::refs::{Ref, RefStore};
+use crate::sideline::{self, SidelineEntry, Sidelines};
 use crate::tree::{flatten_tree, write_tree_from_index};
 use crate::worktree;
 
@@ -68,8 +69,19 @@ impl Repository {
         user_name: impl Into<String>,
         user_email: impl Into<String>,
     ) -> Result<Self, CoreError> {
+        Self::init_named(root, ".metro", user_name, user_email)
+    }
+
+    /// Initialize a repository whose metadata directory is not `.metro`
+    /// (used by sidelines, which use `.metro_sideline`).
+    pub fn init_named(
+        root: impl AsRef<Path>,
+        metro_name: &str,
+        user_name: impl Into<String>,
+        user_email: impl Into<String>,
+    ) -> Result<Self, CoreError> {
         let root = root.as_ref().to_path_buf();
-        let metro_dir = root.join(".metro");
+        let metro_dir = root.join(metro_name);
         let config_path = metro_dir.join("config.toml");
         let lock = WriterLock::acquire(&metro_dir)?;
         if config_path.is_file() {
@@ -96,12 +108,16 @@ impl Repository {
         config.save(&config_path)?;
         drop(lock);
 
-        Self::open(&root)
+        Self::open_named(&root, metro_name)
     }
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self, CoreError> {
+        Self::open_named(root, ".metro")
+    }
+
+    pub fn open_named(root: impl AsRef<Path>, metro_name: &str) -> Result<Self, CoreError> {
         let root = root.as_ref().to_path_buf();
-        let metro_dir = root.join(".metro");
+        let metro_dir = root.join(metro_name);
         let config_path = metro_dir.join("config.toml");
         if !config_path.is_file() {
             return Err(CoreError::NotInitialized);
@@ -396,6 +412,69 @@ impl Repository {
             .branches
             .into_values()
             .collect())
+    }
+
+    /// Turn a subdirectory into an independent sideline repository.
+    /// v0.2.2 Phase B records the sideline and initializes `.metro_sideline`;
+    /// replacing the parent tree entry with a Mount happens in Phase C.
+    pub fn add_sideline(&self, path: &str) -> Result<SidelineEntry, CoreError> {
+        let relative = worktree::normalize_relative(path)?;
+        if relative.is_empty() {
+            return Err(CoreError::InvalidPath(path.to_owned()));
+        }
+        let full = worktree::safe_worktree_path(&self.root, &relative)?;
+        let metadata = fs::symlink_metadata(&full)?;
+        if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) {
+            return Err(CoreError::SymlinkUnsupported(relative));
+        }
+        if !metadata.is_dir() {
+            return Err(CoreError::InvalidPath(relative));
+        }
+        if full.join(sideline::SIDELINE_DIR).exists() {
+            return Err(CoreError::SidelineExists(relative));
+        }
+        let _repo = self.repo_lock()?;
+        let mut registry = Sidelines::read(&self.metro_dir)?;
+        if registry
+            .sidelines
+            .values()
+            .any(|entry| entry.path == relative)
+        {
+            return Err(CoreError::SidelineExists(relative));
+        }
+
+        let nested = Repository::init_named(
+            &full,
+            sideline::SIDELINE_DIR,
+            self.config.user.name.clone(),
+            self.config.user.email.clone(),
+        )?;
+        let mut head = ObjectId::ZERO;
+        if !worktree::list_files(&full)?.is_empty() {
+            nested.add_paths(&[".".to_owned()])?;
+            head = nested.commit("sideline init")?;
+        }
+
+        let id = generate_line_id();
+        let entry = SidelineEntry {
+            id: id.to_hex(),
+            name: relative.clone(),
+            path: relative,
+            created_ns: now_ns(),
+        };
+        registry.sidelines.insert(entry.id.clone(), entry.clone());
+        registry.write(&self.metro_dir)?;
+        let _ = crate::audit::record(&self.metro_dir, "sideline.add", head);
+        Ok(entry)
+    }
+
+    pub fn list_sidelines(&self) -> Result<Vec<SidelineEntry>, CoreError> {
+        let mut entries: Vec<SidelineEntry> = Sidelines::read(&self.metro_dir)?
+            .sidelines
+            .into_values()
+            .collect();
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(entries)
     }
 
     pub fn close_line(&self, spec: &str) -> Result<LineMeta, CoreError> {
@@ -1907,6 +1986,29 @@ mod tests {
         let reopened = Repository::open(dir.0.as_path()).unwrap();
         assert_eq!(reopened.config().format_version, 2);
         assert!(reopened.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn sideline_gets_an_independent_repository() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+
+        let entry = repo.add_sideline("sub").unwrap();
+        assert_eq!(entry.path, "sub");
+        assert!(dir.0.join("sub/.metro_sideline/config.toml").is_file());
+        let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        assert!(!nested.head().unwrap().is_zero());
+
+        // The parent never tracks `.metro_sideline`.
+        repo.add_paths(&[".".to_owned()]).unwrap();
+        let status = repo.status().unwrap();
+        assert!(!status
+            .untracked
+            .iter()
+            .any(|path| path.contains(".metro_sideline")));
+        assert_eq!(repo.list_sidelines().unwrap().len(), 1);
     }
 
     #[test]

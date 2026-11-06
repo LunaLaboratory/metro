@@ -519,3 +519,41 @@ fn migrate_reports_format_v2() {
     let output = metro(&dir, &["migrate"]);
     assert!(output.status.success(), "{}", stderr(&output));
 }
+
+#[test]
+fn sideline_add_and_list() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub").join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    let output = metro(&dir, &["line", "sideline", "add", "sub", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\"path\":\"sub\""),
+        "{}",
+        stdout(&output)
+    );
+    assert!(dir
+        .path()
+        .join("sub")
+        .join(".metro_sideline")
+        .join("config.toml")
+        .is_file());
+
+    let output = metro(&dir, &["line", "sideline", "list", "--json"]);
+    assert!(
+        stdout(&output).contains("\"sidelines\":["),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = metro(&dir, &["status", "--short"]);
+    assert!(
+        !stdout(&output).contains(".metro_sideline"),
+        "{}",
+        stdout(&output)
+    );
+}
