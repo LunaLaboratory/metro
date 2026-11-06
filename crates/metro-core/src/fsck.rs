@@ -124,27 +124,34 @@ const MAX_PATH_BYTES: usize = 32_767;
 
 fn walk_commit(
     store: &ObjectStore,
-    id: ObjectId,
+    root: ObjectId,
     report: &mut FsckReport,
     reachable: &mut BTreeSet<ObjectId>,
     visited: &mut HashSet<ObjectId>,
 ) {
-    if !visited.insert(id) {
-        return;
-    }
-    match store.read(id) {
-        Ok(Object::Commit(commit)) => {
-            reachable.insert(id);
-            walk_tree(store, commit.tree(), "", 0, report, reachable, visited);
-            for parent in commit.parents() {
-                walk_commit(store, *parent, report, reachable, visited);
-            }
+    // Commit history can be very long (the VM power-loss run reached ~11k
+    // commits), so walk it with an explicit stack instead of recursion.
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
         }
-        Ok(other) => report.error(
-            "ref_not_commit",
-            format!("{id} is {:?}, expected commit", other.object_type()),
-        ),
-        Err(error) => report.error("object", format!("{id}: {error}")),
+        match store.read(id) {
+            Ok(Object::Commit(commit)) => {
+                reachable.insert(id);
+                walk_tree(store, commit.tree(), "", 0, report, reachable, visited);
+                for parent in commit.parents() {
+                    if !visited.contains(parent) {
+                        pending.push(*parent);
+                    }
+                }
+            }
+            Ok(other) => report.error(
+                "ref_not_commit",
+                format!("{id} is {:?}, expected commit", other.object_type()),
+            ),
+            Err(error) => report.error("object", format!("{id}: {error}")),
+        }
     }
 }
 
@@ -256,6 +263,48 @@ mod tests {
         let report = repo.fsck().unwrap();
         assert!(report.ok(), "errors: {:?}", report.errors);
         assert!(report.unreachable.is_empty());
+    }
+
+    #[test]
+    fn handles_a_long_commit_chain_without_stack_overflow() {
+        let dir = TestDir::new();
+        let repo = repo(&dir);
+        let head = commit_one(&repo, &dir);
+        let tree = repo.head_commit().unwrap().unwrap().tree();
+        let identity = metro_domain::Identity::new("Test", "test@example.com", 1, 0);
+        let line_id = repo.line_id();
+        let mut parent = head;
+        for index in 0..2_000 {
+            let next = metro_domain::Commit::new(
+                vec![parent],
+                tree,
+                identity.clone(),
+                identity.clone(),
+                format!("chain {index}"),
+                line_id,
+            )
+            .unwrap();
+            parent = repo.store().write(&Object::Commit(next)).unwrap();
+        }
+        let reference = repo.ref_state().unwrap();
+        repo.refs()
+            .write(
+                Some(reference),
+                crate::refs::Ref {
+                    head: parent,
+                    generation: reference.generation + 1,
+                },
+            )
+            .unwrap();
+
+        // A small stack makes an accidental recursive walk fail fast.
+        let report = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || repo.fsck().unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(report.ok(), "errors: {:?}", report.errors);
     }
 
     #[test]
