@@ -355,3 +355,82 @@ fn metro_line_env_selects_a_line() {
         .unwrap();
     assert_eq!(stdout(&output).lines().count(), 1);
 }
+
+#[test]
+fn change_switches_lines_and_preserves_untracked() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+    metro(&dir, &["line", "add", "feature"]);
+
+    let output = metro(&dir, &["change", "feature"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    fs::write(dir.path().join("b.txt"), b"two\n").unwrap();
+    metro(&dir, &["add", "b.txt"]);
+    metro(&dir, &["commit", "-m", "second"]);
+
+    let output = metro(&dir, &["change", "central"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!dir.path().join("b.txt").exists());
+    assert!(dir.path().join("a.txt").exists());
+
+    // Untracked files survive a line switch.
+    fs::write(dir.path().join("u.txt"), b"untracked\n").unwrap();
+    let output = metro(&dir, &["change", "feature"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(dir.path().join("u.txt").exists());
+    assert!(dir.path().join("b.txt").exists());
+
+    // A closed line rejects new commits.
+    metro(&dir, &["change", "central"]);
+    let output = metro(&dir, &["close", "feature"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = metro(&dir, &["--line", "feature", "commit", "-m", "nope"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("closed"), "{}", stderr(&output));
+}
+
+#[test]
+fn end_line_removes_it_from_list() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    metro(&dir, &["line", "add", "feature"]);
+    let output = metro(&dir, &["end", "feature", "--reason", "done"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = metro(&dir, &["line", "show", "feature"]);
+    assert_eq!(output.status.code(), Some(1));
+    let output = metro(&dir, &["end", "central"]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn tag_create_list_and_delete() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    let output = metro(&dir, &["tag", "v0.1", "--json"]);
+    assert!(
+        stdout(&output).contains("\"name\":\"v0.1\""),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = metro(&dir, &["tag"]);
+    assert!(stdout(&output).contains("v0.1"), "{}", stdout(&output));
+
+    let output = metro(&dir, &["tag", "-d", "v0.1"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = metro(&dir, &["tag", "--json"]);
+    assert!(
+        stdout(&output).contains("\"tags\":[]"),
+        "{}",
+        stdout(&output)
+    );
+}

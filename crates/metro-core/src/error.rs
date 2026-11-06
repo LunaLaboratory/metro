@@ -42,6 +42,10 @@ pub enum CoreError {
     InvalidLineName(String),
     LineClosed(String),
     CurrentLine,
+    CentralLine,
+    TagExists(String),
+    TagNotFound(String),
+    InvalidTagName(String),
 }
 
 impl From<io::Error> for CoreError {
@@ -122,6 +126,10 @@ impl std::fmt::Display for CoreError {
             Self::InvalidLineName(value) => write!(f, "invalid line name: {value}"),
             Self::LineClosed(value) => write!(f, "line is closed: {value}"),
             Self::CurrentLine => f.write_str("cannot end the current line"),
+            Self::CentralLine => f.write_str("the central line cannot be closed or ended"),
+            Self::TagExists(value) => write!(f, "tag already exists: {value}"),
+            Self::TagNotFound(value) => write!(f, "tag not found: {value}"),
+            Self::InvalidTagName(value) => write!(f, "invalid tag name: {value}"),
         }
     }
 }

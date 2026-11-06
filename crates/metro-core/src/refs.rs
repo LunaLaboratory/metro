@@ -77,6 +77,11 @@ impl RefStore {
         Self { path }
     }
 
+    /// Open an arbitrary ref file (used for tags).
+    pub fn at(path: PathBuf) -> Self {
+        Self { path }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -131,7 +136,7 @@ impl RefStore {
     }
 }
 
-fn encode_ref(reference: Ref) -> Vec<u8> {
+pub fn encode_ref(reference: Ref) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(REF_LEN);
     bytes.extend_from_slice(REF_MAGIC);
     bytes.extend_from_slice(&REF_VERSION.to_le_bytes());

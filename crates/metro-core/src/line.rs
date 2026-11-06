@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +47,20 @@ impl LineMeta {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tombstones {
+    #[serde(default)]
+    pub lines: BTreeMap<String, Tombstone>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub head: String,
+    pub ended_ns: i64,
+    #[serde(default)]
+    pub reason: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct LineStore {
     metro_dir: PathBuf,
@@ -76,6 +91,29 @@ impl LineStore {
 
     pub fn current_next_path(&self) -> PathBuf {
         self.metro_dir.join("current.next")
+    }
+
+    pub fn tombstones_path(&self) -> PathBuf {
+        self.metro_dir.join("tombstones.toml")
+    }
+
+    pub fn read_tombstones(&self) -> Result<Tombstones, CoreError> {
+        let path = self.tombstones_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Tombstones::default())
+            }
+            Err(error) => return Err(error.into()),
+        };
+        toml::from_str(&text).map_err(|error| CoreError::Config(error.to_string()))
+    }
+
+    pub fn write_tombstones(&self, tombstones: &Tombstones) -> Result<(), CoreError> {
+        let text = toml::to_string_pretty(tombstones)
+            .map_err(|error| CoreError::Config(error.to_string()))?;
+        atomic_write(&self.tombstones_path(), text.as_bytes())?;
+        Ok(())
     }
 
     pub fn read(&self, id: LineId) -> Result<Option<LineMeta>, CoreError> {
@@ -251,6 +289,22 @@ pub fn validate_name(name: &str) -> Result<(), CoreError> {
     }
     if name.starts_with('.') || name.ends_with('.') {
         return Err(CoreError::InvalidLineName(name.to_owned()));
+    }
+    Ok(())
+}
+
+pub fn validate_tag_name(name: &str) -> Result<(), CoreError> {
+    if name.is_empty()
+        || name.len() > 64
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(CoreError::InvalidTagName(name.to_owned()));
     }
     Ok(())
 }

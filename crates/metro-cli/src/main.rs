@@ -44,7 +44,11 @@ commands:
   line add <name> [--from <rev>]
   line list [--all]
   line show <name|id>
-  line rename <old> <new>";
+  line rename <old> <new>
+  change <name|id> [--force]
+  close <name|id>
+  end <name|id> [--reason <text>]
+  tag [<name>] [<rev>] | tag -d <name>";
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -224,6 +228,10 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "fsck" => cmd_fsck(&global, rest),
         "recover" => cmd_recover(&global, rest),
         "line" => cmd_line(&global, rest),
+        "change" => cmd_change(&global, rest),
+        "close" => cmd_close(&global, rest),
+        "end" => cmd_end(&global, rest),
+        "tag" => cmd_tag(&global, rest),
         other => Err(usage(format!("unknown command: {other}"))),
     }
 }
@@ -569,6 +577,179 @@ fn line_json(meta: &LineMeta, head: ObjectId, current: bool) -> String {
 
 fn print_line_json(meta: &LineMeta, head: ObjectId, current: bool) {
     println!("{{\"line\":{}}}", line_json(meta, head, current));
+}
+
+fn cmd_change(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut force = false;
+    let mut spec: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--force" => force = true,
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown change option: {value}")))
+            }
+            value => {
+                if spec.is_some() {
+                    return Err(usage("change takes exactly one line"));
+                }
+                spec = Some(value.to_owned());
+            }
+        }
+    }
+    let spec = spec.ok_or_else(|| usage("change requires a line name or id"))?;
+    let repo = global.open()?;
+    let meta = repo.change_line(&spec, force)?;
+    let id = line_id_of(&meta)?;
+    if json {
+        let head = repo.line_head(id)?;
+        print_line_json(&meta, head, true);
+    } else if !global.quiet {
+        println!("changed to {} ({})", meta.name, short_line_id(id));
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_close(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut spec: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown close option: {value}")))
+            }
+            value => {
+                if spec.is_some() {
+                    return Err(usage("close takes exactly one line"));
+                }
+                spec = Some(value.to_owned());
+            }
+        }
+    }
+    let spec = spec.ok_or_else(|| usage("close requires a line name or id"))?;
+    let repo = global.open()?;
+    let meta = repo.close_line(&spec)?;
+    let id = line_id_of(&meta)?;
+    if json {
+        let head = repo.line_head(id)?;
+        print_line_json(&meta, head, id == repo.line_id());
+    } else if !global.quiet {
+        println!("closed {}", meta.name);
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_end(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut spec: Option<String> = None;
+    let mut reason = String::new();
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--reason" => {
+                index += 1;
+                reason = args
+                    .get(index)
+                    .ok_or_else(|| usage("--reason requires text"))?
+                    .clone();
+            }
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown end option: {value}")))
+            }
+            value => {
+                if spec.is_some() {
+                    return Err(usage("end takes exactly one line"));
+                }
+                spec = Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let spec = spec.ok_or_else(|| usage("end requires a line name or id"))?;
+    let repo = global.open()?;
+    let meta = repo.end_line(&spec, &reason)?;
+    if json {
+        println!(
+            "{{\"line\":{{\"id\":{},\"name\":{},\"status\":\"ended\"}}}}",
+            json_string(&meta.id),
+            json_string(&meta.name)
+        );
+    } else if !global.quiet {
+        println!("ended {}", meta.name);
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_tag(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut delete = false;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-d" | "--delete" => delete = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown tag option: {value}")))
+            }
+            value => positional.push(value.to_owned()),
+        }
+    }
+    let repo = global.open()?;
+    if delete {
+        if positional.len() != 1 {
+            return Err(usage("tag -d takes exactly one name"));
+        }
+        repo.delete_tag(&positional[0])?;
+        if !global.quiet && !json {
+            println!("deleted tag {}", positional[0]);
+        }
+        if json {
+            println!("{{\"deleted\":{}}}", json_string(&positional[0]));
+        }
+        return Ok(EXIT_OK);
+    }
+    if positional.is_empty() {
+        let tags = repo.list_tags()?;
+        if json {
+            let mut out = String::from("{\"tags\":[");
+            for (position, (name, head)) in tags.iter().enumerate() {
+                if position > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "{{\"name\":{},\"head\":{}}}",
+                    json_string(name),
+                    json_string(&head.to_string())
+                ));
+            }
+            out.push_str("]}");
+            println!("{out}");
+        } else {
+            for (name, head) in tags {
+                println!("{name} {}", short_id(head));
+            }
+        }
+        return Ok(EXIT_OK);
+    }
+    if positional.len() > 2 {
+        return Err(usage("tag takes [<name>] [<rev>]"));
+    }
+    let name = &positional[0];
+    let rev = positional.get(1).map(String::as_str);
+    let head = repo.create_tag(name, rev)?;
+    if json {
+        println!(
+            "{{\"tag\":{{\"name\":{},\"head\":{}}}}}",
+            json_string(name),
+            json_string(&head.to_string())
+        );
+    } else if !global.quiet {
+        println!("tagged {name} {}", short_id(head));
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {

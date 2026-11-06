@@ -268,6 +268,194 @@ impl Repository {
         Ok(meta)
     }
 
+    /// Switch the worktree and index to another line. The ref is not moved.
+    pub fn change_line(&self, spec: &str, force: bool) -> Result<LineMeta, CoreError> {
+        let _repo = self.repo_lock()?;
+        self.complete_pending_change()?;
+        let target = self.resolve_line(spec)?;
+        let meta = self.line_meta(spec)?;
+        if target == self.line_id {
+            // Re-run the checkout so an interrupted switch can be repaired.
+            let _lock = self.lock()?;
+            self.recover_locked()?;
+            let state = self.ref_state()?;
+            let entries = self.tree_entries_at(state.head)?;
+            let index =
+                self.checkout_entries(&entries, self.line_id, state.head, state.generation, force)?;
+            index.write(&self.index_path())?;
+            return Ok(meta);
+        }
+
+        let target_state = RefStore::new(&self.metro_dir, target)
+            .read()?
+            .ok_or_else(|| CoreError::CorruptRef("ref file is missing".to_owned()))?;
+        let lock_path = self
+            .metro_dir
+            .join("locks")
+            .join("lines")
+            .join(format!("{}.lock", target.to_hex()));
+        let _target_lock = WriterLock::acquire_file(&lock_path, self.lock_timeout)?;
+
+        let entries = self.tree_entries_at(target_state.head)?;
+        let index = self.checkout_entries(
+            &entries,
+            target,
+            target_state.head,
+            target_state.generation,
+            force,
+        )?;
+        self.lines.write_current_next(target)?;
+        index.write(&self.lines.line_dir(target).join("index"))?;
+        atomic_replace(&self.lines.current_next_path(), &self.lines.current_path())?;
+        self.lines.remove_current_next()?;
+        let _ = crate::audit::record(&self.metro_dir, "line.change", target_state.head);
+        Ok(meta)
+    }
+
+    pub fn close_line(&self, spec: &str) -> Result<LineMeta, CoreError> {
+        let _repo = self.repo_lock()?;
+        let id = self.resolve_line(spec)?;
+        if id == self.central_line {
+            return Err(CoreError::CentralLine);
+        }
+        let mut meta = match self.lines.read(id)? {
+            Some(meta) => meta,
+            None => return Err(CoreError::LineNotFound(spec.to_owned())),
+        };
+        if meta.status == line::STATUS_CLOSED {
+            return Ok(meta);
+        }
+        meta.status = line::STATUS_CLOSED.to_owned();
+        self.lines.write(&meta)?;
+        let _ = crate::audit::record(&self.metro_dir, "line.close", ObjectId::ZERO);
+        Ok(meta)
+    }
+
+    pub fn end_line(&self, spec: &str, reason: &str) -> Result<LineMeta, CoreError> {
+        let _repo = self.repo_lock()?;
+        let id = self.resolve_line(spec)?;
+        if id == self.central_line {
+            return Err(CoreError::CentralLine);
+        }
+        if id == self.line_id {
+            return Err(CoreError::CurrentLine);
+        }
+        let meta = match self.lines.read(id)? {
+            Some(meta) => meta,
+            None => return Err(CoreError::LineNotFound(spec.to_owned())),
+        };
+        let head = self.line_head(id)?;
+        let mut tombstones = self.lines.read_tombstones()?;
+        tombstones.lines.insert(
+            id.to_hex(),
+            line::Tombstone {
+                head: format!("{head}"),
+                ended_ns: now_ns(),
+                reason: reason.to_owned(),
+            },
+        );
+        self.lines.write_tombstones(&tombstones)?;
+        let ref_path = RefStore::new(&self.metro_dir, id).path().to_path_buf();
+        match fs::remove_file(&ref_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.lines.remove_line_dir(id)?;
+        let _ = crate::audit::record(&self.metro_dir, "line.end", head);
+        Ok(meta)
+    }
+
+    fn complete_pending_change(&self) -> Result<(), CoreError> {
+        if let Some(target) = self.lines.read_current_next()? {
+            if target == self.central_line || self.lines.read(target)?.is_some() {
+                self.lines.write_current(target)?;
+            }
+            self.lines.remove_current_next()?;
+        }
+        Ok(())
+    }
+
+    fn tags_dir(&self) -> PathBuf {
+        self.metro_dir.join("refs").join("tags")
+    }
+
+    pub fn list_tags(&self) -> Result<Vec<(String, ObjectId)>, CoreError> {
+        let dir = self.tags_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.path().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(reference) = RefStore::at(entry.path()).read()? {
+                out.push((name, reference.head));
+            }
+        }
+        out.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(out)
+    }
+
+    pub fn create_tag(&self, name: &str, revision: Option<&str>) -> Result<ObjectId, CoreError> {
+        line::validate_tag_name(name)?;
+        let _repo = self.repo_lock()?;
+        let target = match revision {
+            Some(revision) => self.resolve_revision(revision)?,
+            None => self.head()?,
+        };
+        if target.is_zero() {
+            return Err(CoreError::InvalidRevision(
+                "cannot tag an unborn line".to_owned(),
+            ));
+        }
+        match self.store.read(target)? {
+            Object::Commit(_) => {}
+            other => {
+                return Err(CoreError::InvalidRevision(format!(
+                    "{target} is a {:?}, not a commit",
+                    other.object_type()
+                )))
+            }
+        }
+        let dir = self.tags_dir();
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(name);
+        if path.exists() {
+            return Err(CoreError::TagExists(name.to_owned()));
+        }
+        atomic_write(
+            &path,
+            &crate::refs::encode_ref(Ref {
+                head: target,
+                generation: 0,
+            }),
+        )?;
+        let _ = crate::audit::record(&self.metro_dir, "tag.create", target);
+        Ok(target)
+    }
+
+    pub fn delete_tag(&self, name: &str) -> Result<(), CoreError> {
+        line::validate_tag_name(name)?;
+        let _repo = self.repo_lock()?;
+        let path = self.tags_dir().join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                let _ = crate::audit::record(&self.metro_dir, "tag.delete", ObjectId::ZERO);
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(CoreError::TagNotFound(name.to_owned()))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn index_path(&self) -> PathBuf {
         self.line_dir().join("index")
     }
@@ -344,6 +532,7 @@ impl Repository {
     pub fn stage_file(&self, relative_path: &str) -> Result<IndexEntry, CoreError> {
         let relative = worktree::normalize_relative(relative_path)?;
         let _lock = self.lock()?;
+        self.ensure_line_open()?;
         self.recover_locked()?;
         let mut index = self.read_index()?;
         let entry = self.stage_into_index(&mut index, &relative)?;
@@ -355,6 +544,7 @@ impl Repository {
     /// paths. Missing paths are an error (use `add_all_tracked` for deletions).
     pub fn add_paths(&self, paths: &[String]) -> Result<usize, CoreError> {
         let _lock = self.lock()?;
+        self.ensure_line_open()?;
         self.recover_locked()?;
         let mut index = self.read_index()?;
         let mut count = 0;
@@ -391,6 +581,7 @@ impl Repository {
     /// files that no longer exist. Untracked files are never added.
     pub fn add_all_tracked(&self) -> Result<usize, CoreError> {
         let _lock = self.lock()?;
+        self.ensure_line_open()?;
         self.recover_locked()?;
         let mut index = self.read_index()?;
         let paths: Vec<String> = index.entries().iter().map(|e| e.path.clone()).collect();
@@ -559,6 +750,7 @@ impl Repository {
             return Err(CoreError::EmptyCommitMessage);
         }
         let _lock = self.lock()?;
+        self.ensure_line_open()?;
         self.recover_locked()?;
 
         let ref_state = self.ref_state()?;
@@ -746,22 +938,34 @@ impl Repository {
                 )))
             }
         };
-        self.checkout_entries(&target_entries, force)
+        let ref_state = self.ref_state()?;
+        self.checkout_entries(
+            &target_entries,
+            self.line_id,
+            ref_state.head,
+            ref_state.generation,
+            force,
+        )?
+        .write(&self.index_path())?;
+        Ok(())
     }
 
     fn checkout_entries(
         &self,
         target_entries: &[IndexEntry],
+        target_line: LineId,
+        target_head: ObjectId,
+        target_generation: u64,
         force: bool,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Index, CoreError> {
         let index = self.read_index()?;
         let ref_state = self.ref_state()?;
         // Validate the target index (duplicates, case collisions, path rules)
         // before touching the working tree.
         let next_index = Index::new(
-            self.line_id,
-            ref_state.head,
-            ref_state.generation,
+            target_line,
+            target_head,
+            target_generation,
             now_ns(),
             target_entries.to_vec(),
         )?;
@@ -923,8 +1127,7 @@ impl Repository {
             apply_mode(&full, entry.mode)?;
         }
 
-        next_index.write(&self.index_path())?;
-        Ok(())
+        Ok(next_index)
     }
 
     // ----------------------------------------------------------------- reset
@@ -939,6 +1142,7 @@ impl Repository {
 
     fn reset(&self, revision: &str, rebuild: bool) -> Result<(), CoreError> {
         let _lock = self.lock()?;
+        self.ensure_line_open()?;
         self.recover_locked()?;
         let target = self.resolve_revision(revision)?;
         let target_commit = self.read_commit(target)?;
@@ -963,6 +1167,8 @@ impl Repository {
     // ------------------------------------------------------------- recovery
 
     pub fn recover(&self) -> Result<(), CoreError> {
+        let _repo = self.repo_lock()?;
+        self.complete_pending_change()?;
         let _lock = self.lock()?;
         self.recover_locked()
     }
@@ -997,6 +1203,15 @@ impl Repository {
             count += 1;
         }
         Ok(count)
+    }
+
+    fn ensure_line_open(&self) -> Result<(), CoreError> {
+        if let Some(meta) = self.lines.read(self.line_id)? {
+            if !meta.is_open() {
+                return Err(CoreError::LineClosed(meta.name));
+            }
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<WriterLock, CoreError> {
@@ -1354,6 +1569,92 @@ mod tests {
         assert!(matches!(
             repo.resolve_line("feature"),
             Err(CoreError::LineNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn change_line_switches_worktree_and_current() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature_id = LineId::from_hex(&meta.id).unwrap();
+
+        repo.change_line("feature", false).unwrap();
+        let feature = Repository::open(dir.0.as_path()).unwrap();
+        assert_eq!(feature.line_id(), feature_id);
+        write(&dir, "b.txt", "two\n");
+        commit_files(&feature, "second");
+        assert!(dir.0.join("b.txt").is_file());
+
+        feature.change_line("central", false).unwrap();
+        assert!(!dir.0.join("b.txt").exists());
+        assert!(dir.0.join("a.txt").is_file());
+
+        let central = Repository::open(dir.0.as_path()).unwrap();
+        assert_eq!(central.line_id(), central.central_line_id());
+        central.change_line("feature", false).unwrap();
+        assert!(dir.0.join("b.txt").is_file());
+    }
+
+    #[test]
+    fn closed_line_rejects_commits() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature_id = LineId::from_hex(&meta.id).unwrap();
+        repo.close_line("feature").unwrap();
+
+        let feature = repo.select_line(feature_id).unwrap();
+        write(&dir, "a.txt", "one\n");
+        assert!(matches!(
+            feature.add_paths(&["a.txt".to_owned()]),
+            Err(CoreError::LineClosed(_))
+        ));
+    }
+
+    #[test]
+    fn end_line_keeps_a_tombstone_and_removes_the_line() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature_id = LineId::from_hex(&meta.id).unwrap();
+        repo.end_line("feature", "done").unwrap();
+
+        assert!(matches!(
+            repo.resolve_line("feature"),
+            Err(CoreError::LineNotFound(_))
+        ));
+        let tombstones = repo.line_store().read_tombstones().unwrap();
+        let tombstone = tombstones.lines.get(&feature_id.to_hex()).unwrap();
+        assert_eq!(tombstone.head, format!("{first}"));
+        assert_eq!(tombstone.reason, "done");
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn tags_point_at_commits_and_are_immutable() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+
+        let tagged = repo.create_tag("v0.1", None).unwrap();
+        assert_eq!(tagged, first);
+        assert!(matches!(
+            repo.create_tag("v0.1", None),
+            Err(CoreError::TagExists(_))
+        ));
+        assert_eq!(repo.list_tags().unwrap(), vec![("v0.1".to_owned(), first)]);
+
+        repo.delete_tag("v0.1").unwrap();
+        assert!(repo.list_tags().unwrap().is_empty());
+        assert!(matches!(
+            repo.delete_tag("v0.1"),
+            Err(CoreError::TagNotFound(_))
         ));
     }
 
