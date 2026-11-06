@@ -104,11 +104,10 @@ v0.1 では `transactions/` ディレクトリを作らない。複数操作の 
 ### 5.1 --soft
 
 ```text
-1. 新しい ref を書く（head = target、generation + 1）
-2. ref を atomic replace（commit point）
-3. index の entry はそのまま
-4. index.next に「新 head / 新 generation / 旧 entries」を書く
-5. index.next を index に rename
+1. index.next に「新 head / 新 generation / 旧 entries」を書く
+2. index.next を fsync する
+3. 新しい ref を atomic replace（commit point。head = target、generation + 1）
+4. index.next を index に rename する
 ```
 
 - `status` は index の entries と新 HEAD を比較する。これが staged 変更になる。
@@ -118,11 +117,11 @@ v0.1 では `transactions/` ディレクトリを作らない。複数操作の 
 ### 5.2 --mixed
 
 ```text
-1. 新しい ref を書く（head = target、generation + 1）
-2. ref を atomic replace（commit point）
-3. target の tree から index を再構築する
-4. index.next に書く
-5. index.next を index に rename
+1. target の tree から index を再構築する
+2. index.next に「新 head / 新 generation / 新 entries」を書く
+3. index.next を fsync する
+4. 新しい ref を atomic replace（commit point。head = target、generation + 1）
+5. index.next を index に rename する
 ```
 
 - working tree は変更しない。staged 変更は失われるが、working tree の変更は残る。

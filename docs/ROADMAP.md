@@ -65,7 +65,7 @@
 | R8 checkout 方針 | staged 変更は `StagedChanges` で拒否（実装済み）。`--force` は staged/dirty を上書き（実装済み） |
 | R9 性能 | 10k files で status < 1 s、commit < 1 s。**Windows / WSL とも達成（`PERF-2026-11-05.md`）** |
 | R10 fuzz | 1M 回の object/index/ref decode で panic / OOM なし。**`metro-fuzz` 実装済み** |
-| 外部再レビュー | Blocker 0、High 0 または受容記録 |
+| 外部再レビュー | Blocker 0、High 0 または受容記録。**2026-11-07 実施: Blocker 0 / High 0** |
 
 **Exit gate**: 上記がすべて通り、`VERIFICATION.md` の未対応表が「意図的」だけになる。
 

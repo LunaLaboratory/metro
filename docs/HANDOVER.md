@@ -41,12 +41,13 @@
 
 ### 検証済み
 
-- workspace **118 tests**、fault **74 tests**（Windows）
+- workspace **125 tests**、fault **81 tests**（Windows）
 - WSL2 Ubuntu 24.04 / ext4 でも同じテストが通る（`scripts/ci-wsl.ps1`）
 - 10k files: status 0.95 s（Windows）/ 0.15 s（WSL）、commit 0.67 s / 0.53 s
 - 並列 120 commit / 120 add / 720 read、実プロセス kill 12 回、`.metro` 破壊 7 種（`STRESS-TEST-2026-11-04.md`）
 - WSL2 VM 強制終了 13 回で `fsck` 0
 - **QEMU + Ubuntu 24.04 で D1 完了: ランダム 50 サイクル + 境界別 50 サイクル。全 100 サイクルで `fsck` 0、untracked 消失 0**（`docs/VM-POWERLOSS.md`）
+- 外部再レビュー（2026-11-07）: **Blocker 0 / High 0**。Medium 2 件は修正済み、Low は `VERIFICATION.md` §11 に記録
 
 ### 未完了
 

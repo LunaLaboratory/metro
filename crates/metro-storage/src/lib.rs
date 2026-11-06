@@ -229,13 +229,21 @@ impl ObjectStore {
 
     pub fn read(&self, id: ObjectId) -> Result<Object, StorageError> {
         let path = self.object_path(id);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(StorageError::ObjectNotFound(id))
             }
             Err(error) => return Err(error.into()),
         };
+        // Bound the allocation by the largest plausible stored object before
+        // reading the whole file (zstd's worst-case expansion is < 1%).
+        let max_payload = u64::from(self.max_object_size);
+        let max_file = max_payload + max_payload / 128 + 1024;
+        if metadata.len() > max_file {
+            return Err(StorageError::CorruptObject(id));
+        }
+        let bytes = fs::read(&path)?;
 
         let header = decode_header(&bytes, self.max_object_size)?;
         if bytes.len() < HEADER_LEN {

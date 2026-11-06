@@ -308,14 +308,43 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 
 ### 10.4 レビュー後の検証
 
-- `cargo test --workspace --locked`: 118 tests
-- `cargo test -p metro-core --features fault --locked`: 74 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
+- `cargo test --workspace --locked`: 125 tests
+- `cargo test -p metro-core --features fault --locked`: 81 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
 - `cargo run --release -p metro-fuzz -- 1000000`: OK（object / index / ref decode、panic / OOM なし）
 - `cargo clippy --workspace --all-targets -- -D warnings`: OK
-- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、長い commit 親チェーンの fsck、負の timestamp / NUL / 未ソート index / flags、巨大 entry_count の事前拒否、JSON 出力。
+- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、長い commit 親チェーンの fsck、負の timestamp / NUL / 未ソート index / flags、巨大 entry_count の事前拒否、prefix 衝突の解消、ref 欠落の検出、壊れた index の recover、JSON 出力。
 
 ### 10.5 D1 電源断試験で発見した不具合
 
 | ID | 内容 | 対応 |
 |---|---|---|
 | F1 | `fsck` が commit の親チェーンを再帰で辿り、約 11,000 commits で stack overflow（exit 134） | `walk_commit` を明示スタックの反復 DFS に変更。2,000 commits / 256 KB stack の回帰テストを追加 |
+
+---
+
+## 11. 外部再レビュー（2026-11-07）
+
+read-only の外部レビュアー（サブエージェント）が契約文書と全 crate を読み、使い捨て repo で CLI を検証した。
+
+- 結論: **Blocker 0 / High 0**。v0.1.x の exit gate を満たす。
+- レビュー時の検証: workspace 118 tests、fault 74 tests、clippy、fmt、fuzz 300k。
+- 指摘は 14 件（Medium 2 / Low 12）。
+
+| # | 重大度 | 指摘 | 対応 |
+|---|---|---|---|
+| 1 | Medium | `add` が prefix 衝突（`node` と `node/x`）の index を作り、以後の commit が失敗する | `Index::upsert` が祖先/子孫 entry を除去。`Index::new` / decode は prefix 衝突を `CorruptIndex` で拒否。テスト追加 |
+| 2 | Medium | `init` が unborn ref を書かず、ref 欠落を「unborn」と区別できない | `init` で ref を書く。`ref_state` は欠落を `CorruptRef`、`fsck` も error。テスト追加 |
+| 3 | Low | checkout が untracked 空 dir を preflight で見ず、blob 検証前に削除する | 未対応（v0.2 で preflight 強化） |
+| 4 | Low | read 前にファイル全体を確保する | object / ref / index に metadata 長の事前検査を追加 |
+| 5 | Low | fuzz が checksum で弾かれ、index / ref の field parser を試せない | 変異後に checksum を再計算した入力も decode |
+| 6 | Low | fsck が index head / generation の不一致を警告しない | warning を追加 |
+| 7 | Low | fsck が index entry の blob 型を検査しない | `Object::Blob` を要求 |
+| 8 | Low | `recover` が壊れた index を再構築できない | `CorruptIndex` を rebuild に回す。テスト追加 |
+| 9 | Low | `encode` / `upsert` が 1M 上限と `flags` を検査しない | `encode` で拒否。テスト追加 |
+| 10 | Low | fsck の `visited` 共有で path 長 / depth を取りこぼす | 未対応（craft 限定。v0.2） |
+| 11 | Low | index 欠落時に `status` が黙って「全削除」を出す | 未対応（fsck は警告。v0.2 で status 警告） |
+| 12 | Low | `.metro*` が untracked にも表示されない | 仕様どおり（意図的）。文書化のみ |
+| 13 | Low | CLI 契約の細部（fsck JSON の `path`、`--staged` + rev、exit 4 の説明、`--quiet`、init の lock-timeout） | exit 4 の説明を `COMMANDS.md` で修正。他は v0.2 |
+| 14 | Low | `TRANSACTIONS` の reset 順序が実装と逆 | 文書を実装（index.next → ref → apply）に修正 |
+
+残る Low（#3, #10, #11, #13 の一部）は v0.2 の preflight / 診断強化で扱う。

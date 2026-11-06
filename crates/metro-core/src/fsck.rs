@@ -49,7 +49,12 @@ pub fn run(
 
     let mut ref_ok = true;
     let reference = match refs.read() {
-        Ok(reference) => reference.unwrap_or(crate::refs::Ref::UNBORN),
+        Ok(Some(reference)) => reference,
+        Ok(None) => {
+            report.error("ref", "ref file is missing");
+            ref_ok = false;
+            crate::refs::Ref::UNBORN
+        }
         Err(error) => {
             report.error("ref", error.to_string());
             ref_ok = false;
@@ -76,6 +81,18 @@ pub fn run(
 
     let mut reachable = BTreeSet::new();
     let mut visited = HashSet::new();
+    if !reference.head.is_zero() && index.head != reference.head {
+        report.warn(format!(
+            "index head {} does not match ref head {}",
+            index.head, reference.head
+        ));
+    }
+    if index.index_generation != reference.generation {
+        report.warn(format!(
+            "index generation {} does not match ref generation {}",
+            index.index_generation, reference.generation
+        ));
+    }
     if !reference.head.is_zero() {
         walk_commit(
             store,
@@ -86,16 +103,25 @@ pub fn run(
         );
     }
     for entry in index.entries() {
-        if !store.exists(entry.blob_id) {
-            report.error(
+        match store.read(entry.blob_id) {
+            Ok(Object::Blob(_)) => {
+                reachable.insert(entry.blob_id);
+            }
+            Ok(other) => report.error(
+                "index_entry_type",
+                format!(
+                    "index entry {} points to {:?}, expected blob",
+                    entry.path,
+                    other.object_type()
+                ),
+            ),
+            Err(error) => report.error(
                 "index_missing_blob",
                 format!(
-                    "index entry {} points to missing {}",
+                    "index entry {} points to missing {}: {error}",
                     entry.path, entry.blob_id
                 ),
-            );
-        } else {
-            reachable.insert(entry.blob_id);
+            ),
         }
     }
 

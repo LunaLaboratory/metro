@@ -83,6 +83,9 @@ impl Repository {
         let line_dir = metro_dir.join("lines").join(line_id.to_hex());
         fs::create_dir_all(&line_dir)?;
         Index::empty(line_id).write(&line_dir.join("index"))?;
+        // Write the unborn ref so a later missing ref file is detectable as
+        // corruption instead of looking like a fresh repository.
+        RefStore::new(&metro_dir, line_id).write(None, Ref::UNBORN)?;
         config.save(&config_path)?;
         drop(lock);
 
@@ -150,7 +153,10 @@ impl Repository {
     }
 
     pub fn ref_state(&self) -> Result<Ref, CoreError> {
-        Ok(self.refs.read()?.unwrap_or(Ref::UNBORN))
+        match self.refs.read()? {
+            Some(reference) => Ok(reference),
+            None => Err(CoreError::CorruptRef("ref file is missing".to_owned())),
+        }
     }
 
     pub fn head(&self) -> Result<ObjectId, CoreError> {
@@ -895,7 +901,20 @@ impl Repository {
             }
         }
         let index = if self.index_path().is_file() {
-            Some(self.read_index()?)
+            match self.read_index() {
+                Ok(index) => Some(index),
+                Err(CoreError::CorruptIndex(_)) => {
+                    // A corrupt index is recoverable: rebuild it from HEAD.
+                    remove_if_exists(&self.index_path())?;
+                    let _ = crate::audit::record(
+                        &self.metro_dir,
+                        "recover.rebuild-index",
+                        ref_state.head,
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -1156,6 +1175,64 @@ mod tests {
     }
 
     #[test]
+    fn init_writes_the_unborn_ref() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        assert!(repo.refs().path().is_file());
+        assert_eq!(repo.ref_state().unwrap(), Ref::UNBORN);
+    }
+
+    #[test]
+    fn missing_ref_is_reported_as_corruption() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        fs::remove_file(repo.refs().path()).unwrap();
+
+        assert!(matches!(repo.head(), Err(CoreError::CorruptRef(_))));
+        let report = repo.fsck().unwrap();
+        assert!(!report.ok());
+        assert!(report.errors.iter().any(|issue| issue.code == "ref"));
+    }
+
+    #[test]
+    fn staging_replaces_prefix_conflicting_entries() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "node", "file\n");
+        commit_files(&repo, "file");
+
+        fs::remove_file(dir.0.join("node")).unwrap();
+        write(&dir, "node/x", "x\n");
+        let staged = repo.add_paths(&["node".to_owned()]).unwrap();
+        assert_eq!(staged, 1);
+        repo.commit("directory").unwrap();
+
+        let entries = repo.head_tree_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "node/x");
+    }
+
+    #[test]
+    fn recover_rebuilds_a_corrupt_index() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+
+        let mut bytes = fs::read(repo.index_path()).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(repo.index_path(), bytes).unwrap();
+        assert!(repo.read_index().is_err());
+
+        repo.recover().unwrap();
+        let report = repo.fsck().unwrap();
+        assert!(report.ok(), "errors: {:?}", report.errors);
+    }
+
+    #[test]
     fn stage_and_commit() {
         let dir = TestDir::new();
         let repo = init(&dir);
@@ -1266,7 +1343,7 @@ mod tests {
         assert!(reference.is_unborn());
         repo.refs()
             .write(
-                None,
+                Some(reference),
                 Ref {
                     head: blob,
                     generation: reference.generation + 1,

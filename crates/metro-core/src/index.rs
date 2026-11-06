@@ -14,6 +14,7 @@ const INDEX_HEADER_LEN: usize = 8 + 4 + 16 + 32 + 8 + 8 + 4;
 const INDEX_CHECKSUM_LEN: usize = 32;
 const MAX_INDEX_PATH_BYTES: u32 = 32_767;
 const MAX_INDEX_ENTRIES: usize = 1_000_000;
+const MAX_INDEX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexEntry {
@@ -101,6 +102,22 @@ impl Index {
                 )));
             }
         }
+        let paths: std::collections::BTreeSet<&str> =
+            entries.iter().map(|entry| entry.path.as_str()).collect();
+        for entry in &entries {
+            let mut start = 0;
+            while let Some(position) = entry.path[start..].find('/') {
+                let end = start + position;
+                let ancestor = &entry.path[..end];
+                if paths.contains(ancestor) {
+                    return Err(CoreError::CorruptIndex(format!(
+                        "path prefix conflict: {ancestor} and {}",
+                        entry.path
+                    )));
+                }
+                start = end + 1;
+            }
+        }
         if cfg!(windows) {
             check_case_collisions(&entries)?;
         }
@@ -122,7 +139,9 @@ impl Index {
     }
 
     pub fn upsert(&mut self, entry: IndexEntry) {
-        self.entries.retain(|existing| existing.path != entry.path);
+        let path = entry.path.clone();
+        self.entries
+            .retain(|existing| existing.path != path && !paths_conflict(&existing.path, &path));
         self.entries.push(entry);
         self.entries
             .sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
@@ -133,6 +152,18 @@ impl Index {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        if self.entries.len() > MAX_INDEX_ENTRIES {
+            return Err(CoreError::CorruptIndex(format!(
+                "too many entries: {}",
+                self.entries.len()
+            )));
+        }
+        if let Some(entry) = self.entries.iter().find(|entry| entry.flags != 0) {
+            return Err(CoreError::CorruptIndex(format!(
+                "unsupported flags: {} ({})",
+                entry.flags, entry.path
+            )));
+        }
         check_case_collisions(&self.entries)?;
         let entry_count = u32::try_from(self.entries.len())
             .map_err(|_| CoreError::CorruptIndex("too many entries".to_owned()))?;
@@ -245,13 +276,20 @@ impl Index {
     }
 
     pub fn read(path: &Path, line_id: LineId) -> Result<Self, CoreError> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::empty(line_id))
             }
             Err(error) => return Err(error.into()),
         };
+        if metadata.len() > MAX_INDEX_FILE_BYTES {
+            return Err(CoreError::CorruptIndex(format!(
+                "index file is too large: {} bytes",
+                metadata.len()
+            )));
+        }
+        let bytes = fs::read(path)?;
         Self::decode(&bytes, line_id)
     }
 
@@ -278,6 +316,14 @@ fn check_case_collisions(entries: &[IndexEntry]) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+fn is_path_prefix(prefix: &str, path: &str) -> bool {
+    path.len() > prefix.len() && path.starts_with(prefix) && path.as_bytes()[prefix.len()] == b'/'
+}
+
+fn paths_conflict(left: &str, right: &str) -> bool {
+    is_path_prefix(left, right) || is_path_prefix(right, left)
 }
 
 pub(crate) fn validate_index_path(path: &str) -> Result<(), CoreError> {
@@ -581,6 +627,45 @@ mod tests {
         assert!(matches!(
             Index::decode(&bytes, LineId::ZERO),
             Err(CoreError::CorruptIndex(message)) if message.contains("needs")
+        ));
+    }
+
+    #[test]
+    fn rejects_prefix_conflicting_paths() {
+        let result = Index::new(
+            LineId::ZERO,
+            ObjectId::ZERO,
+            0,
+            0,
+            vec![entry("node"), entry("node/x")],
+        );
+        assert!(matches!(
+            result,
+            Err(CoreError::CorruptIndex(message)) if message.contains("prefix conflict")
+        ));
+    }
+
+    #[test]
+    fn upsert_drops_prefix_conflicts() {
+        let mut index =
+            Index::new(LineId::ZERO, ObjectId::ZERO, 0, 0, vec![entry("node")]).unwrap();
+        index.upsert(entry("node/x"));
+        assert_eq!(index.entries().len(), 1);
+        assert_eq!(index.entries()[0].path, "node/x");
+
+        index.upsert(entry("node"));
+        assert_eq!(index.entries().len(), 1);
+        assert_eq!(index.entries()[0].path, "node");
+    }
+
+    #[test]
+    fn encode_rejects_nonzero_flags() {
+        let mut flagged = entry("a.txt");
+        flagged.flags = 1;
+        let index = Index::new(LineId::ZERO, ObjectId::ZERO, 0, 0, vec![flagged]).unwrap();
+        assert!(matches!(
+            index.encode(),
+            Err(CoreError::CorruptIndex(message)) if message.contains("flags")
         ));
     }
 

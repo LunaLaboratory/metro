@@ -134,6 +134,17 @@ fn mutate(rng: &mut Rng, corpus: &[Vec<u8>]) -> Vec<u8> {
     bytes
 }
 
+fn rechecksum(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() <= 32 {
+        return bytes.to_vec();
+    }
+    let split = bytes.len() - 32;
+    let mut out = bytes[..split].to_vec();
+    let checksum = object_id(&out);
+    out.extend_from_slice(checksum.as_bytes());
+    out
+}
+
 fn run_decoders(bytes: &[u8]) {
     let _ = decode_object(bytes, MAX_OBJECT_BYTES);
     let _ = Index::decode(bytes, LineId::ZERO);
@@ -159,7 +170,13 @@ fn main() -> ExitCode {
 
     for iteration in 0..iterations {
         let bytes = mutate(&mut rng, &corpus);
-        let outcome = panic::catch_unwind(AssertUnwindSafe(|| run_decoders(&bytes)));
+        // Recompute the trailing checksum for some inputs so the index/ref
+        // field parsers are exercised too (not just the checksum check).
+        let checksummed = rechecksum(&bytes);
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_decoders(&bytes);
+            run_decoders(&checksummed);
+        }));
         if let Err(_payload) = outcome {
             let _ = std::fs::write("fuzz-failure.bin", &bytes);
             eprintln!(

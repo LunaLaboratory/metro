@@ -82,11 +82,18 @@ impl RefStore {
     }
 
     pub fn read(&self) -> Result<Option<Ref>, CoreError> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
+        let metadata = match fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        if metadata.len() != REF_LEN as u64 {
+            return Err(CoreError::CorruptRef(format!(
+                "expected {REF_LEN} bytes, got {}",
+                metadata.len()
+            )));
+        }
+        let bytes = fs::read(&self.path)?;
         decode_ref(&bytes).map(Some)
     }
 

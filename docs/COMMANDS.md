@@ -255,7 +255,7 @@ metro recover
 | 1 | 一般エラー |
 | 2 | usage |
 | 3 | 整合性エラー / 破損 |
-| 4 | 一時的な競合（`RepositoryBusy` など）。retryable |
+| 4 | 未対応 / 一時的な競合（`UnsupportedFormat`、`RepositoryBusy` など）。JSON の `retryable` は個別に判定 |
 
 - v0.1 は policy がないため 5 以降は使わない。
 - `--json` のエラーは stderr に `{"error":{"code":"...","message":"...","retryable":false}}`。
