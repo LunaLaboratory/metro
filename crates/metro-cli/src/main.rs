@@ -49,6 +49,7 @@ commands:
   line branchline list
   line sideline add <path>
   line sideline list
+  line sideline merge <path>
   change <name|id> [--force]
   close <name|id>
   end <name|id> [--reason <text>]
@@ -401,8 +402,41 @@ fn cmd_line_sideline(global: &Global, args: &[String]) -> Result<u8, CliError> {
     match subcommand.as_str() {
         "add" => cmd_line_sideline_add(global, rest),
         "list" | "ls" => cmd_line_sideline_list(global, rest),
+        "merge" => cmd_line_sideline_merge(global, rest),
         other => Err(usage(format!("unknown line sideline subcommand: {other}"))),
     }
+}
+
+fn cmd_line_sideline_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut path: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown sideline merge option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("sideline merge takes exactly one path"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("sideline merge requires a path"))?;
+    let repo = global.open()?;
+    let mount = repo.merge_sideline(&path)?;
+    if json {
+        println!(
+            "{{\"sideline\":{{\"path\":{},\"head\":{}}}}}",
+            json_string(&mount.path),
+            json_string(&mount.head.to_string())
+        );
+    } else if !global.quiet {
+        println!("merged sideline {} at {}", mount.path, short_id(mount.head));
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_line_sideline_add(global: &Global, args: &[String]) -> Result<u8, CliError> {

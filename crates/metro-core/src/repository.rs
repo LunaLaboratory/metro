@@ -323,7 +323,7 @@ impl Repository {
             .join(format!("{}.lock", target.to_hex()));
         let _target_lock = WriterLock::acquire_file(&lock_path, self.lock_timeout)?;
 
-        let entries = self.tree_entries_at(target_state.head)?;
+        let (entries, mounts) = self.tree_entries_and_mounts_at(target_state.head)?;
         let index = self.checkout_entries(
             &entries,
             target,
@@ -331,8 +331,9 @@ impl Repository {
             target_state.generation,
             force,
         )?;
-        self.lines.write_current_next(target)?;
         index.write(&self.lines.line_dir(target).join("index"))?;
+        self.checkout_mounts(&mounts, force)?;
+        self.lines.write_current_next(target)?;
         atomic_replace(&self.lines.current_next_path(), &self.lines.current_path())?;
         self.lines.remove_current_next()?;
         let _ = crate::audit::record(&self.metro_dir, "line.change", target_state.head);
@@ -497,6 +498,45 @@ impl Repository {
             .collect();
         entries.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(entries)
+    }
+
+    /// Update the parent's Mount head to the sideline's current HEAD.
+    pub fn merge_sideline(&self, path: &str) -> Result<MountEntry, CoreError> {
+        let relative = worktree::normalize_relative(path)?;
+        let _line_lock = self.lock()?;
+        let registry = Sidelines::read(&self.metro_dir)?;
+        let entry = registry
+            .sidelines
+            .values()
+            .find(|entry| entry.path == relative)
+            .ok_or_else(|| CoreError::SidelineNotFound(relative.clone()))?;
+        let root = worktree::safe_worktree_path(&self.root, &entry.path)?;
+        let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?
+            .with_lock_timeout(self.lock_timeout);
+        let head = nested.head()?;
+        if head.is_zero() {
+            return Err(CoreError::NoChanges);
+        }
+        let mount = MountEntry {
+            path: relative.clone(),
+            head,
+        };
+        if self
+            .tree_entries_and_mounts_at(self.head()?)?
+            .1
+            .iter()
+            .any(|existing| existing.path == relative && existing.head == head)
+        {
+            return Ok(mount);
+        }
+        self.commit_locked(
+            &format!("sideline merge {relative}"),
+            std::slice::from_ref(&mount),
+            true,
+        )?;
+        let _ = crate::audit::record(&self.metro_dir, "sideline.merge", head);
+        self.checkout_mounts(std::slice::from_ref(&mount), false)?;
+        Ok(mount)
     }
 
     pub fn close_line(&self, spec: &str) -> Result<LineMeta, CoreError> {
@@ -1166,9 +1206,9 @@ impl Repository {
         let _lock = self.lock()?;
         self.recover_locked()?;
         let target = self.resolve_revision(revision)?;
-        let target_entries = match self.store.read(target)? {
-            Object::Commit(commit) => self.flatten_tree(commit.tree())?,
-            Object::Tree(_) => self.flatten_tree(target)?,
+        let (target_entries, target_mounts) = match self.store.read(target)? {
+            Object::Commit(commit) => flatten_tree_with_mounts(&self.store, commit.tree())?,
+            Object::Tree(_) => flatten_tree_with_mounts(&self.store, target)?,
             other => {
                 return Err(CoreError::InvalidRevision(format!(
                     "{revision} is a {:?}, not a commit or tree",
@@ -1185,6 +1225,41 @@ impl Repository {
             force,
         )?
         .write(&self.index_path())?;
+        self.checkout_mounts(&target_mounts, force)?;
+        Ok(())
+    }
+
+    fn checkout_mounts(&self, mounts: &[MountEntry], force: bool) -> Result<(), CoreError> {
+        if mounts.is_empty() {
+            return Ok(());
+        }
+        let registry = Sidelines::read(&self.metro_dir)?;
+        for mount in mounts {
+            if mount.head.is_zero() {
+                continue;
+            }
+            let entry = registry
+                .sidelines
+                .values()
+                .find(|entry| entry.path == mount.path)
+                .ok_or_else(|| CoreError::SidelineNotFound(mount.path.clone()))?;
+            let root = worktree::safe_worktree_path(&self.root, &entry.path)?;
+            fs::create_dir_all(&root)?;
+            let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?
+                .with_lock_timeout(self.lock_timeout);
+            // Only materialize when the checkout matches the mount head. If the
+            // sideline has newer commits, leave its worktree alone until the
+            // parent merges the new head.
+            if nested.head()? != mount.head {
+                continue;
+            }
+            let revision = mount.head.to_hex();
+            if force {
+                nested.checkout_force(&revision)?;
+            } else {
+                nested.checkout(&revision)?;
+            }
+        }
         Ok(())
     }
 
@@ -2127,6 +2202,44 @@ mod tests {
             repo.commit("conflict"),
             Err(CoreError::InvalidPath(_))
         ));
+    }
+
+    #[test]
+    fn checkout_materializes_sideline_mounts() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+
+        fs::remove_file(dir.0.join("sub/a.txt")).unwrap();
+        repo.checkout("HEAD").unwrap();
+        assert!(dir.0.join("sub/a.txt").is_file());
+    }
+
+    #[test]
+    fn merge_sideline_advances_the_mount() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+
+        let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        fs::write(dir.0.join("sub/b.txt"), b"two\n").unwrap();
+        nested.add_paths(&["b.txt".to_owned()]).unwrap();
+        let head = nested.commit("second").unwrap();
+
+        let mount = repo.merge_sideline("sub").unwrap();
+        assert_eq!(mount.head, head);
+        let status = repo.status().unwrap();
+        assert!(status
+            .mounts
+            .iter()
+            .any(|existing| existing.path == "sub" && existing.head == head));
+        assert!(repo.fsck().unwrap().ok());
     }
 
     #[test]

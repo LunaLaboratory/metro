@@ -557,3 +557,24 @@ fn sideline_add_and_list() {
         stdout(&output)
     );
 }
+
+#[test]
+fn sideline_merge_up_to_date_succeeds() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub").join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "first"]);
+    assert!(metro(&dir, &["line", "sideline", "add", "sub"])
+        .status
+        .success());
+
+    let output = metro(&dir, &["line", "sideline", "merge", "sub", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\"path\":\"sub\""),
+        "{}",
+        stdout(&output)
+    );
+}
