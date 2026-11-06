@@ -394,6 +394,9 @@ impl<'a> Reader<'a> {
         }
         let bytes = self.read_bytes(len as usize)?;
         let value = std::str::from_utf8(bytes).map_err(|_| FormatError::InvalidUtf8)?;
+        if value.contains('\0') {
+            return Err(FormatError::Domain(DomainError::NulInString));
+        }
         Ok(value.to_owned())
     }
 
@@ -652,6 +655,52 @@ mod tests {
         assert_eq!(
             decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap_err(),
             FormatError::InvalidUtf8
+        );
+    }
+
+    #[test]
+    fn rejects_nul_in_commit_message() {
+        let identity = Identity::new("Test", "test@example.com", 0, 0);
+        let mut writer = Writer::default();
+        writer.put_u32(0);
+        writer.put_object_id(ObjectId::ZERO);
+        writer.put_identity(&identity);
+        writer.put_identity(&identity);
+        writer.put_string("bad\0message");
+        writer.put_line_id(LineId::ZERO);
+        let payload = writer.into_inner();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC);
+        raw.push(ObjectType::Commit.as_u8());
+        raw.push(FORMAT_VERSION);
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        assert_eq!(
+            decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap_err(),
+            FormatError::Domain(DomainError::NulInString)
+        );
+    }
+
+    #[test]
+    fn rejects_negative_identity_timestamp() {
+        let identity = Identity::new("Test", "test@example.com", -1, 0);
+        let mut writer = Writer::default();
+        writer.put_u32(0);
+        writer.put_object_id(ObjectId::ZERO);
+        writer.put_identity(&identity);
+        writer.put_identity(&identity);
+        writer.put_string("message");
+        writer.put_line_id(LineId::ZERO);
+        let payload = writer.into_inner();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC);
+        raw.push(ObjectType::Commit.as_u8());
+        raw.push(FORMAT_VERSION);
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        assert_eq!(
+            decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap_err(),
+            FormatError::Domain(DomainError::InvalidTimestamp(-1))
         );
     }
 

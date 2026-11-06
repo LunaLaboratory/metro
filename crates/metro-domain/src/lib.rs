@@ -355,6 +355,17 @@ impl Identity {
     }
 }
 
+/// Wire-level identity rules: no NUL in strings, no timestamp before 1970.
+fn validate_identity(identity: &Identity) -> Result<(), DomainError> {
+    if identity.timestamp_ns < 0 {
+        return Err(DomainError::InvalidTimestamp(identity.timestamp_ns));
+    }
+    if identity.name.contains('\0') || identity.email.contains('\0') {
+        return Err(DomainError::NulInString);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     parents: Vec<ObjectId>,
@@ -381,6 +392,11 @@ impl Commit {
         if message.len() > MAX_MESSAGE_BYTES {
             return Err(DomainError::MessageTooLong(message.len()));
         }
+        if message.contains('\0') {
+            return Err(DomainError::NulInString);
+        }
+        validate_identity(&author)?;
+        validate_identity(&committer)?;
         Ok(Self {
             parents,
             tree,
@@ -464,6 +480,8 @@ pub enum DomainError {
     TooManyTreeEntries(usize),
     TooManyParents(usize),
     MessageTooLong(usize),
+    InvalidTimestamp(i64),
+    NulInString,
     InvalidObjectIdHex,
     InvalidLineIdHex,
 }
@@ -487,6 +505,8 @@ impl fmt::Display for DomainError {
             }
             Self::TooManyParents(value) => write!(f, "too many parents: {value}"),
             Self::MessageTooLong(value) => write!(f, "message too long: {value} bytes"),
+            Self::InvalidTimestamp(value) => write!(f, "invalid timestamp: {value}"),
+            Self::NulInString => f.write_str("string contains NUL"),
             Self::InvalidObjectIdHex => f.write_str("invalid object id hex"),
             Self::InvalidLineIdHex => f.write_str("invalid line id hex"),
         }
@@ -525,6 +545,43 @@ mod tests {
         assert_eq!(
             Tree::new(vec![a.clone(), a]).unwrap_err(),
             DomainError::DuplicateTreeEntry
+        );
+    }
+
+    #[test]
+    fn commit_rejects_negative_timestamp_and_nul() {
+        let identity = Identity::new("Test", "test@example.com", 0, 0);
+        let commit = |author: Identity, committer: Identity, message: &str| {
+            Commit::new(
+                vec![],
+                ObjectId::ZERO,
+                author,
+                committer,
+                message,
+                LineId::ZERO,
+            )
+        };
+        assert_eq!(
+            commit(
+                Identity::new("Test", "test@example.com", -1, 0),
+                identity.clone(),
+                "message"
+            )
+            .unwrap_err(),
+            DomainError::InvalidTimestamp(-1)
+        );
+        assert_eq!(
+            commit(identity.clone(), identity.clone(), "a\0b").unwrap_err(),
+            DomainError::NulInString
+        );
+        assert_eq!(
+            commit(
+                Identity::new("Te\0st", "test@example.com", 0, 0),
+                identity.clone(),
+                "message"
+            )
+            .unwrap_err(),
+            DomainError::NulInString
         );
     }
 

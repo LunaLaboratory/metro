@@ -294,6 +294,7 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 | L2 | `--lock-timeout` は finite かつ 0..=3600 のみ許可 |
 | L3 | `--prune-temp` は `*.tmp` のみ削除 |
 | L5 | committer 表示、UnsupportedFormat → exit 4、init/add/checkout/reset の `--json` を実装 |
+| L4 | timestamp 範囲（0..=`i64::MAX`）、string の NUL、index の未ソート/重複、`flags != 0` を拒否。テスト追加 |
 
 ### 10.3 未対応（意図的または v0.2）
 
@@ -304,14 +305,13 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 | M8 | 新しい `objects/<xx>/` の親ディレクトリ fsync がない | 電源断時の消失リスク。次回修正候補 |
 | M10 | Windows 予約名を全 OS で拒否 | 可搬性のための意図的 policy。Unix の合法名は拒否される |
 | M13 | `--all-features` で fault hook が production に入る | v0.1.x は `scripts/check-no-fault.*` を CI で実行して release 混入を検出（D5）。crate 分離は v0.2 |
-| L4 | timestamp 範囲、NUL 文字列、index の未ソート拒否、flags=0 | 未対応。FORMAT の厳密化は v0.2 |
 
 ### 10.4 レビュー後の検証
 
-- `cargo test --workspace --locked`: 111 tests
-- `cargo test -p metro-core --features fault --locked`: 71 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
+- `cargo test --workspace --locked`: 116 tests
+- `cargo test -p metro-core --features fault --locked`: 73 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
 - `cargo clippy --workspace --all-targets -- -D warnings`: OK
-- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、長い commit 親チェーンの fsck、JSON 出力。
+- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、長い commit 親チェーンの fsck、負の timestamp / NUL / 未ソート index / flags、JSON 出力。
 
 ### 10.5 D1 電源断試験で発見した不具合
 

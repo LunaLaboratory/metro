@@ -87,7 +87,8 @@ tz_offset_min: i32    # +09:00 なら 540
 ```
 
 - `timestamp_ns` は署名対象・commit 内容の一部。
-- 範囲: 1970-01-01 から 9999-12-31 相当。範囲外は `InvalidTimestamp`。
+- 範囲: 0（1970-01-01T00:00:00Z）から `i64` の最大値（2262-04-11T23:47:16.854775807Z 相当）。範囲外は `InvalidTimestamp`。
+  - 当初「9999-12-31 相当」と記載していたが、`i64` ナノ秒では表現できないため 2026-11-07 に訂正した（v0.1 の wire 変更ではなく、仕様の明確化）。
 
 ### 3.4 Commit v1
 
@@ -177,6 +178,8 @@ flags:      u32      # v0.1 は 0
 - `head` / `index_generation` は **診断用のヒント**。単一 writer の v0.1 では、これらを理由に add/commit を拒否しない。
 - `checksum` が不一致なら `CorruptIndex`。
 - `entry_count` は最大 1,000,000。
+- entries は `path` の UTF-8 バイト列で**厳密に昇順**。重複・未ソートは `CorruptIndex`。
+- `flags` は v0.1 では 0。0 以外は `CorruptIndex`。
 - path は repo root 相対、`/` 区切り、UTF-8。
 - `.metro` で始まる path は含めない。
 

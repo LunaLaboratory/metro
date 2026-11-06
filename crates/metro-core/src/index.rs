@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fs;
 use std::path::Path;
 
@@ -202,11 +203,33 @@ impl Index {
             let mut file_id = [0u8; 24];
             file_id.copy_from_slice(reader.read_bytes(24)?);
             let flags = reader.read_u32()?;
+            if flags != 0 {
+                return Err(CoreError::CorruptIndex(format!(
+                    "unsupported flags: {flags} ({path})"
+                )));
+            }
             entries.push(IndexEntry::new(
                 path, mode, blob_id, size, mtime_ns, ctime_ns, file_id, flags,
             )?);
         }
         reader.finish()?;
+        for pair in entries.windows(2) {
+            match pair[0].path.as_bytes().cmp(pair[1].path.as_bytes()) {
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    return Err(CoreError::CorruptIndex(format!(
+                        "duplicate entry: {}",
+                        pair[0].path
+                    )))
+                }
+                Ordering::Greater => {
+                    return Err(CoreError::CorruptIndex(format!(
+                        "entries are not sorted: {} before {}",
+                        pair[0].path, pair[1].path
+                    )))
+                }
+            }
+        }
         let index = Self::new(line_id, head, index_generation, written_at_ns, entries)?;
         Ok(index)
     }
@@ -481,6 +504,51 @@ mod tests {
                 "{path} should be rejected"
             );
         }
+    }
+
+    fn raw_index(entries: &[IndexEntry]) -> Vec<u8> {
+        let mut writer = Writer::default();
+        writer.put_bytes(INDEX_MAGIC);
+        writer.put_u32(INDEX_VERSION);
+        writer.put_bytes(LineId::ZERO.as_bytes());
+        writer.put_bytes(ObjectId::ZERO.as_bytes());
+        writer.put_u64(0);
+        writer.put_i64(0);
+        writer.put_u32(entries.len() as u32);
+        for entry in entries {
+            writer.put_string(&entry.path);
+            writer.put_u32(entry.mode.as_u32());
+            writer.put_bytes(entry.blob_id.as_bytes());
+            writer.put_u64(entry.size);
+            writer.put_i64(entry.mtime_ns);
+            writer.put_i64(entry.ctime_ns);
+            writer.put_bytes(&entry.file_id);
+            writer.put_u32(entry.flags);
+        }
+        let mut bytes = writer.into_inner();
+        let checksum = object_id(&bytes);
+        bytes.extend_from_slice(checksum.as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn decode_rejects_unsorted_entries() {
+        let bytes = raw_index(&[entry("b.txt"), entry("a.txt")]);
+        assert!(matches!(
+            Index::decode(&bytes, LineId::ZERO),
+            Err(CoreError::CorruptIndex(message)) if message.contains("not sorted")
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_nonzero_flags() {
+        let mut flagged = entry("a.txt");
+        flagged.flags = 1;
+        let bytes = raw_index(&[flagged]);
+        assert!(matches!(
+            Index::decode(&bytes, LineId::ZERO),
+            Err(CoreError::CorruptIndex(message)) if message.contains("flags")
+        ));
     }
 
     #[test]

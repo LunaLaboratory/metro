@@ -4,7 +4,7 @@
 - リポジトリ: `D:\Workspace\worktree\metro`（branch `metro`）
 - プロジェクト: `projects/software/metro`
 - 担当: [tsubame](.agents/registry/tsubame.md)（kite(v1) から引き継ぎ）
-- 現在地: v0.1.x hardening の主要項目（R1 / R3 / R4 / R8 / D3a）完了
+- 現在地: v0.1.x hardening の主要項目（R1 / R3 / R4 / R7 / R8 / D3a、D5 の v0.1.x 部分）完了
 
 ---
 
@@ -41,7 +41,7 @@
 
 ### 検証済み
 
-- workspace **111 tests**、fault **71 tests**（Windows）
+- workspace **116 tests**、fault **73 tests**（Windows）
 - WSL2 Ubuntu 24.04 / ext4 でも同じテストが通る（`scripts/ci-wsl.ps1`）
 - 10k files: status 0.95 s（Windows）/ 0.15 s（WSL）、commit 0.67 s / 0.53 s
 - 並列 120 commit / 120 add / 720 read、実プロセス kill 12 回、`.metro` 破壊 7 種（`STRESS-TEST-2026-11-04.md`）
@@ -52,9 +52,8 @@
 
 | ID | 内容 | 備考 |
 |---|---|---|
-| R5 | fault feature の release 分離 | `--all-features` で production に入り得る |
-| R6 | `max_path_bytes` の config 貫通 | 32,767 固定 |
-| R7 | format の厳密性（timestamp / NUL / 未ソート index / flags） | 未対応 |
+| R5 | fault feature の release 分離 | v0.1.x は CI 検査済み（D5）。crate 分離は v0.2 |
+| R6 | `max_path_bytes` の config 貫通 | 32,767 固定（D8） |
 | R10 | 100k files / fuzz | v0.2 / v0.1.x 後半 |
 | — | branch / merge / remote / tag / team features | v0.2 / v0.3 |
 
