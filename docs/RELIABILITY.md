@@ -66,9 +66,25 @@ v0.1 の Reliability は、次の 3 つを先に固める。
 
 これは電源断ではなく「プロセスが境界で即死する」テスト。
 
+## 3.1 VM クラッシュ
+
+### WSL2 VM termination
+
+`wsl --terminate` で 13 回。すべて `fsck` 0。VM レベルだが、ディスクキャッシュ消失の再現ではない。
+
+### QEMU + Ubuntu 24.04（電源断近似）
+
+- Ubuntu 24.04 cloud image、`cache=unsafe` の data disk。
+- crash モードで commit ループ → QEMU を強制終了 → check モードで `recover` / `fsck`。
+- **4 サイクル成功**（PoC 1 + 3）。すべて `fsck` 0、mount 失敗なし。
+- `cache=unsafe` により ext4 の block bitmap checksum 不一致が実際に発生し、再起動後の journal replay で復旧。
+- 手順と生データ: `F:\metro\vm\README.md`。
+
+残り: D1 の「境界ごと 10 回 + 全体 50 サイクル」。
+
 ## 4. まだやっていないこと
 
-- 電源断相当の検証（**VM のみ**。Hyper-V / VirtualBox / QEMU。ディスクキャッシュ消失を含む）
+- D1 の完全実施（境界 10 回 + 全体 50 サイクル）
 - WSL2 Ubuntu x86_64（ext4）での fsck / crash test（**ARM64 は対象外**）
 - 10 万ファイル規模の fsck 性能
 - malicious repository の fuzz

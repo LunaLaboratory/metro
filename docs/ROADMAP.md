@@ -36,7 +36,7 @@
 
 | ID | 課題 | 優先 |
 |---|---|---|
-| R1 | 電源断（ディスクキャッシュ消失）試験が未実施。WSL VM termination 13 回で代替（真の VM 電源断は Hyper-V 管理者権限待ち） | 高 |
+| R1 | VM 電源断は QEMU + Ubuntu 24.04 で 4 サイクル成功（fsck 0）。D1 の 50 サイクルは未実施 | 高 |
 | R2 | WSL2 Ubuntu x86_64 の CI は実装・実行済み（ARM64 は対象外） | 完了 |
 | R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 完了 |
 | R4 | CLI が非 UTF-8 argv で panic し得る（M9） | 中 |
@@ -57,7 +57,7 @@
 
 | 作業 | 完了条件 |
 |---|---|
-| 電源断試験 | VM（Hyper-V / VirtualBox / QEMU）のみ。境界ごとの電源断 + 全体 50 サイクル。**WSL VM termination 13 回は完了。真の VM 電源断は Hyper-V 管理者権限待ち** |
+| 電源断試験 | VM（QEMU + Ubuntu 24.04、`cache=unsafe`）。**4 サイクル成功**。D1 の境界 10 回 + 全体 50 サイクルは未実施 |
 | R3 fanout fsync | `objects/` の親ディレクトリ fsync。**実装済み** |
 | Linux CI | WSL2 Ubuntu x86_64（ext4）で全テスト + clippy。`/mnt/*` は対象外。**実装・実行済み** |
 | R4 args_os | 非 UTF-8 argv で panic せず `UnsupportedPathEncoding` |

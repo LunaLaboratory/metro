@@ -216,7 +216,7 @@
 | TOCTOU | N/A | 脅威モデル外 |
 | fsck / 状態 crash test / fault injection | OK | |
 | 実プロセス kill | OK | `tests/process_crash.rs` |
-| 電源断 | PARTIAL | WSL2 VM termination 13 回で fsck 0。真の VM 電源断は Hyper-V 管理者権限待ち |
+| 電源断 | PARTIAL | QEMU + Ubuntu 24.04 で 4 サイクル（fsck 0、`cache=unsafe` による ext4 破損も復旧）。D1 の 50 サイクルは未実施 |
 | Linux / ARM64 実機 | PARTIAL | WSL2 Ubuntu x86_64 は全テスト通過。ARM64 は対象外（A2/A3） |
 | 10 万ファイル性能 | MISSING | 10k は D4 達成（`PERF-2026-11-05.md`）。100k は v0.2.3 |
 | malicious repo fuzz | MISSING | |
@@ -248,7 +248,7 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 
 残る不足:
 
-1. **電源断 / ディスクキャッシュ消失**: WSL2 VM termination 13 回は fsck 0。真の VM 電源断は Hyper-V 管理者権限待ち。
+1. **電源断 / ディスクキャッシュ消失**: QEMU + Ubuntu 24.04 で 4 サイクル成功（`cache=unsafe` で ext4 破損も復旧）。D1 の 50 サイクルまで延長が必要。
 2. **Linux**: WSL2 Ubuntu x86_64（ext4）は全テスト通過。ARM64 は対象外（A2/A3）。
 3. **性能**: 10k files は D4 達成（status 0.95 s / commit 0.67 s on Windows、0.15 s / 0.53 s on WSL）。100k と初回 `add .` の改善は未対応。
 4. **Windows の細部**: long path (`\\?\`)、`ReplaceFileW` のメタデータ、directory fsync の保証。

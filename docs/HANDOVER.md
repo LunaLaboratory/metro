@@ -45,13 +45,14 @@
 - WSL2 Ubuntu 24.04 / ext4 でも同じテストが通る（`scripts/ci-wsl.ps1`）
 - 10k files: status 0.95 s（Windows）/ 0.15 s（WSL）、commit 0.67 s / 0.53 s
 - 並列 120 commit / 120 add / 720 read、実プロセス kill 12 回、`.metro` 破壊 7 種（`STRESS-TEST-2026-11-04.md`）
-- WSL2 VM 強制終了 13 回で `fsck` 0（VM レベルのクラッシュ。真の電源断ではない）
+- WSL2 VM 強制終了 13 回で `fsck` 0
+- **QEMU + Ubuntu 24.04 で crash → kill → check を 4 サイクル。すべて `fsck` 0**（`cache=unsafe` で ext4 メタデータ破損も実際に発生し復旧）
 
 ### 未完了
 
 | ID | 内容 | 備考 |
 |---|---|---|
-| R1 | 真の VM 電源断試験 | Hyper-V は管理者権限が必要。WSL termination で代替済み |
+| R1 | VM 電源断試験 | QEMU + Ubuntu 24.04 で 4 サイクル成功。D1 の 50 サイクルは未実施 |
 | R4 | 非 UTF-8 argv | CLI は `std::env::args()` のまま |
 | R5 | fault feature の release 分離 | `--all-features` で production に入り得る |
 | R6 | `max_path_bytes` の config 貫通 | 32,767 固定 |
@@ -103,14 +104,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File projects\software\metro\scri
 | `F:\metro\perf\repo10k` | Windows 10k files repo |
 | `F:\metro\perf\10k_perf.ps1` | 10k 計測 |
 | `F:\metro\perf\wsl10k.sh` | WSL ext4 10k 計測 |
-| `F:\metro\vm` | WSL VM crash スクリプト、ログ |
+| `F:\metro\vm` | VM crash スクリプト、QEMU イメージ、ログ |
+| `F:\metro\vm\images\noble-amd64.img` | Ubuntu 24.04 cloud image（QEMU root, snapshot） |
+| `F:\metro\vm\images\data.img` | 2 GB ext4（repo + metro + boot.sh） |
+| `F:\metro\vm\images\seed.img` | cloud-init NoCloud seed |
+| `F:\metro\vm\images\mode.img` | crash / check 切替用の生ディスク |
 | `/home/nekomakura/metro-vm/repo` | WSL 内 VM crash repo |
 | `/home/nekomakura/metro-target` | WSL ビルド target |
 | `F:\metro\metro-sauce`, `F:\metro\metro-test` | 既存の空ディレクトリ。消さない |
 
 - WSL distros: `Ubuntu-24.04`（既定）, `Ubuntu-26.04`, `kali-linux`, `docker-desktop`
-- Hyper-V は存在するが、**現在のユーザーは管理者ではない**ため `Get-VM` / 電源断は不可。
-- QEMU は `C:\Program Files\qemu` にあるが、起動可能な glibc Linux イメージ / musl ツールチェーンは未整備。
+- Hyper-V は存在するが、**現在のユーザーは管理者ではない**ため `Get-VM` / 電源断は不可。QEMU で代替済み。
+- QEMU は `C:\Program Files\qemu`。WHPX が使える。
 
 ---
 
@@ -145,21 +150,39 @@ powershell -File F:\metro\vm\wsl_vm_crash.ps1
 
 結果は `F:\metro\operational\vm\wsl_vm_crash.json` と `logs/`。
 
-### 真の VM 電源断（未実行・要管理者）
+### QEMU + Ubuntu 24.04 電源断近似（実施済み）
 
-Hyper-V の管理者 PowerShell で、metro を入れた Linux VM を作成し:
+```powershell
+# イメージ作成（初回のみ）
+wsl -d Ubuntu-24.04 -e bash /mnt/f/metro/vm/build_images.sh
+
+# 1 サイクル
+powershell -File F:\metro\vm\qemu_powerloss_poc.ps1
+
+# 複数サイクル
+powershell -File F:\metro\vm\qemu_powerloss_cycles.ps1 -Rounds 3
+```
+
+- root は cloud image の `snapshot=on`、data は `cache=unsafe`。
+- crash モードで commit ループ → QEMU を強制終了 → check モードで `recover` / `fsck` → `poweroff`。
+- 結果: 4 サイクルすべて `fsck` 0。`cache=unsafe` による ext4 メタデータ破損も実際に発生し、journal replay で復旧。
+- 生データ: `F:\metro\vm\poc_result.json`、`qemu_cycles.json`、`logs/`、`F:\metro\vm\README.md`。
+
+### Hyper-V 電源断（任意・要管理者）
+
+QEMU で代替済み。Hyper-V を使う場合:
 
 ```powershell
 Start-VM -Name metro-test
-# VM 内で commit ループを開始
-Stop-VM -Name metro-test -TurnOff   # 電源断相当
+# VM 内で commit ループ
+Stop-VM -Name metro-test -TurnOff
 Start-VM -Name metro-test
-# VM 内で metro recover; metro fsck
+# metro recover; metro fsck
 ```
 
 合格条件（D1）:
 
-- 境界ごと 10 回 + 全体 50 サイクル
+- 境界ごと 10 回 + 全体 50 サイクル（現状 4 サイクル）
 - `fsck` 0 errors
 - ref→missing object 0
 - 新規 untracked の消失 0
@@ -182,8 +205,8 @@ Start-VM -Name metro-test
 
 ## 7. 既知の制約・リスク
 
-1. **真の電源断は未検証**。WSL termination は VM レベルだが、ディスクキャッシュ消失を再現しない。
-2. **Hyper-V は管理者権限が必要**。`Get-VM` は access denied。
+1. **電源断は QEMU で 4 サイクルのみ**。D1 の 50 サイクルと境界別 10 回は未実施。`cache=unsafe` は近似であり、ハードウェア電源断ではない。
+2. Hyper-V は管理者権限が必要（`Get-VM` は access denied）。QEMU で代替済み。
 3. **初回 `add .` が遅い**（10k で Windows 18.6 s / WSL 44 s）。
 4. `status` は全ファイルをハッシュする。大規模化には stat cache が必要。
 5. `args_os` 未対応。非 UTF-8 argv で panic し得る。
@@ -211,7 +234,7 @@ Start-VM -Name metro-test
 
 ## 9. 直近の次タスク
 
-1. Hyper-V の管理者権限を確保し、D1 の合格条件で真の電源断試験を行う
+1. QEMU で D1 の合格条件（境界 10 回 + 全体 50 サイクル）まで延長する
 2. D5 / D6 を決議
 3. `args_os` 対応（R4）
 4. fault feature の release 分離（R5）
