@@ -244,3 +244,32 @@ fn checkout_refuses_to_overwrite_dirty_tracked_file() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("local changes would be overwritten"));
 }
+
+#[cfg(unix)]
+fn non_utf8_arg() -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(vec![0xff, 0xfe])
+}
+
+#[cfg(windows)]
+fn non_utf8_arg() -> std::ffi::OsString {
+    use std::os::windows::ffi::OsStringExt;
+    std::ffi::OsString::from_wide(&[0xd800])
+}
+
+#[test]
+fn non_utf8_argv_is_rejected_without_panic() {
+    let dir = TestDir::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_metro"))
+        .arg(non_utf8_arg())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("path is not valid UTF-8"),
+        "{}",
+        stderr(&output)
+    );
+}

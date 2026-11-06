@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -41,8 +42,24 @@ commands:
   recover";
 
 fn main() -> ExitCode {
-    let json_requested = std::env::args().any(|arg| arg == "--json");
-    match run() {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let json_requested = raw_args.iter().any(|arg| arg.to_str() == Some("--json"));
+    // Non-UTF-8 argv is not representable in the v0.1 format (paths are UTF-8).
+    let args = match raw_args
+        .into_iter()
+        .map(OsString::into_string)
+        .collect::<Result<Vec<String>, OsString>>()
+    {
+        Ok(args) => args,
+        Err(arg) => {
+            let error = CliError::Core(CoreError::UnsupportedPathEncoding(
+                arg.to_string_lossy().into_owned(),
+            ));
+            report_error(&error, json_requested);
+            return ExitCode::from(error.exit_code());
+        }
+    };
+    match run(args) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             report_error(&error, json_requested);
@@ -121,8 +138,7 @@ fn usage(message: impl Into<String>) -> CliError {
     CliError::Usage(message.into())
 }
 
-fn run() -> Result<u8, CliError> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn run(args: Vec<String>) -> Result<u8, CliError> {
     let mut global = Global::default();
     let mut index = 0;
 

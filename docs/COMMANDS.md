@@ -47,6 +47,8 @@ v0.1 に含めない:
 - `--lock-timeout <sec>`: writer lock の待ち時間（既定 5 秒）。
 - `-v`, `-vv`: ログレベル。
 
+argv は UTF-8 のみ。非 UTF-8 の引数は `UnsupportedPathEncoding`（exit 1）で拒否する（v0.1.x、2026-11-06）。
+
 v0.1 は単一 line なので `--line` は提供しない。`central` は暗黙。
 
 ---

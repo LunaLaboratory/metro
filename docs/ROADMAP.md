@@ -39,7 +39,7 @@
 | R1 | VM 電源断は QEMU + Ubuntu 24.04 で 4 サイクル成功（fsck 0）。D1 の 50 サイクルは未実施 | 高 |
 | R2 | WSL2 Ubuntu x86_64 の CI は実装・実行済み（ARM64 は対象外） | 完了 |
 | R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 完了 |
-| R4 | CLI が非 UTF-8 argv で panic し得る（M9） | 中 |
+| R4 | 非 UTF-8 argv は `args_os` + `UnsupportedPathEncoding` で拒否（M9） | 完了 |
 | R5 | `--all-features` で fault hook が production に入る（M13） | 中 |
 | R6 | `max_path_bytes` が config 値でなく 32,767 固定（M7） | 中 |
 | R7 | format の厳密性（timestamp 範囲、NUL、未ソート index、flags） | 中 |
@@ -60,7 +60,7 @@
 | 電源断試験 | VM（QEMU + Ubuntu 24.04、`cache=unsafe`）。**4 サイクル成功**。D1 の境界 10 回 + 全体 50 サイクルは未実施 |
 | R3 fanout fsync | `objects/` の親ディレクトリ fsync。**実装済み** |
 | Linux CI | WSL2 Ubuntu x86_64（ext4）で全テスト + clippy。`/mnt/*` は対象外。**実装・実行済み** |
-| R4 args_os | 非 UTF-8 argv で panic せず `UnsupportedPathEncoding` |
+| R4 args_os | 非 UTF-8 argv を `UnsupportedPathEncoding` で拒否。**実装済み** |
 | R5 feature 分離 | release バイナリに fault symbol がないことを CI で検査 |
 | R8 checkout 方針 | staged 変更は `StagedChanges` で拒否（実装済み）。`--force` は staged/dirty を上書き（実装済み） |
 | R9 性能 | 10k files で status < 1 s、commit < 1 s。**Windows / WSL とも達成（`PERF-2026-11-05.md`）** |
@@ -223,7 +223,7 @@ v0.2.0 line 基本
 3. WSL2 Ubuntu x86_64（ext4）の CI — 完了
 4. 10k files 計測（R9）— 完了（`PERF-2026-11-05.md`）。100k は v0.2.3
 5. staged checkout の方針（R8）— 完了（拒否 + `--force`）
-6. `args_os` 対応（R4）
+6. `args_os` 対応（R4）— 完了
 7. fault feature の release 分離（R5）
 8. decode fuzz（R10）
 9. line 基本（tag / line add/change/end）の設計確定

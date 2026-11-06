@@ -287,6 +287,7 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 | M3 | `--rebuild-index` が index.next を削除。テスト追加 |
 | M5 | zstd を stream decoder に変更し、展開長と frame 終端を検査 |
 | M6 | temp file を `.metro` 配下全体から再帰的に検出・削除（`*.tmp` のみ） |
+| M9 | argv を `args_os` で取得し、非 UTF-8 argv は panic せず `UnsupportedPathEncoding`（exit 1）で拒否。CLI テスト追加 |
 | M11 | CLI が argv を cwd 基準で解決し、repo root 相対に変換。subdir からの add テスト追加 |
 | M12 | 空 tree の commit を許可（unborn のみ拒否）。仕様も更新 |
 | L1 | init は lock 取得後に config の存在を再検査 |
@@ -301,14 +302,13 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 | M4 | staged 変更がある checkout で index が置き換わる | `COMMANDS.md` の checkout 仕様（index を target に更新し、差を staged として見せる）を維持 |
 | M7 | `max_path_bytes` が config 値ではなく 32,767 固定 | 実装簡略化。config 値の貫通は v0.2 |
 | M8 | 新しい `objects/<xx>/` の親ディレクトリ fsync がない | 電源断時の消失リスク。次回修正候補 |
-| M9 | CLI が `std::env::args()` を使い、非 UTF-8 argv で panic | 列挙は `UnsupportedPathEncoding` を返す。argv は未対応 |
 | M10 | Windows 予約名を全 OS で拒否 | 可搬性のための意図的 policy。Unix の合法名は拒否される |
 | M13 | `--all-features` で fault hook が production に入る | feature 設計の課題。release では `--all-features` を使わない運用 |
 | L4 | timestamp 範囲、NUL 文字列、index の未ソート拒否、flags=0 | 未対応。FORMAT の厳密化は v0.2 |
 
 ### 10.4 レビュー後の検証
 
-- `cargo test --workspace --locked`: 109 tests
+- `cargo test --workspace --locked`: 110 tests
 - `cargo test -p metro-core --features fault --locked`: 70 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
 - `cargo clippy --workspace --all-targets -- -D warnings`: OK
-- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、JSON 出力。
+- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、JSON 出力。

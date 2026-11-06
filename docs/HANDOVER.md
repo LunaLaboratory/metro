@@ -41,7 +41,7 @@
 
 ### 検証済み
 
-- workspace **109 tests**、fault **70 tests**（Windows）
+- workspace **110 tests**、fault **70 tests**（Windows）
 - WSL2 Ubuntu 24.04 / ext4 でも同じテストが通る（`scripts/ci-wsl.ps1`）
 - 10k files: status 0.95 s（Windows）/ 0.15 s（WSL）、commit 0.67 s / 0.53 s
 - 並列 120 commit / 120 add / 720 read、実プロセス kill 12 回、`.metro` 破壊 7 種（`STRESS-TEST-2026-11-04.md`）
@@ -53,7 +53,6 @@
 | ID | 内容 | 備考 |
 |---|---|---|
 | R1 | VM 電源断試験 | QEMU + Ubuntu 24.04 で 4 サイクル成功。D1 の 50 サイクルは未実施 |
-| R4 | 非 UTF-8 argv | CLI は `std::env::args()` のまま |
 | R5 | fault feature の release 分離 | `--all-features` で production に入り得る |
 | R6 | `max_path_bytes` の config 貫通 | 32,767 固定 |
 | R7 | format の厳密性（timestamp / NUL / 未ソート index / flags） | 未対応 |
@@ -209,7 +208,6 @@ Start-VM -Name metro-test
 2. Hyper-V は管理者権限が必要（`Get-VM` は access denied）。QEMU で代替済み。
 3. **初回 `add .` が遅い**（10k で Windows 18.6 s / WSL 44 s）。
 4. `status` は全ファイルをハッシュする。大規模化には stat cache が必要。
-5. `args_os` 未対応。非 UTF-8 argv で panic し得る。
 6. `--all-features` で fault hook が production に入り得る。
 7. `max_path_bytes` は config 値でなく 32,767 固定。
 8. branch / merge / remote / tag は未実装（v0.2 / v0.3）。
@@ -236,10 +234,9 @@ Start-VM -Name metro-test
 
 1. QEMU で D1 の合格条件（境界 10 回 + 全体 50 サイクル）まで延長する
 2. D5 / D6 を決議
-3. `args_os` 対応（R4）
-4. fault feature の release 分離（R5）
-5. 初回 `add .` の性能改善（batch / 圧縮 / fsync のまとめ）
-6. line 基本（tag / line add / change / end）の設計確定（v0.2.0）
+3. fault feature の release 分離（R5）
+4. 初回 `add .` の性能改善（batch / 圧縮 / fsync のまとめ）
+5. line 基本（tag / line add / change / end）の設計確定（v0.2.0）
 
 ---
 
