@@ -454,3 +454,48 @@ fn fsck_all_lines_is_clean_after_tag_and_end() {
         stdout(&output)
     );
 }
+
+#[test]
+fn branchline_commands_run_from_the_external_checkout() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    let output = metro(&dir, &["line", "branchline", "add", "feat"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let branch = dir.path().join(".metro").join("branches").join("feat");
+    assert!(branch.join("a.txt").is_file());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(["status"])
+        .current_dir(&branch)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    fs::write(branch.join("b.txt"), b"two\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(["add", "b.txt"])
+        .current_dir(&branch)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(["commit", "-m", "second"])
+        .current_dir(&branch)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(["log", "--oneline"])
+        .current_dir(&branch)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&output).lines().count(), 2);
+
+    let output = metro(&dir, &["line", "branchline", "list"]);
+    assert!(stdout(&output).contains("feat"), "{}", stdout(&output));
+}

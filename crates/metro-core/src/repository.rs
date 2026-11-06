@@ -10,6 +10,7 @@ use metro_format::object_id;
 use metro_storage::fault::{self, FaultPoint};
 use metro_storage::{atomic_replace, atomic_write, ObjectStore, WriterLock};
 
+use crate::branchline::{self, BranchlineConfig, BranchlineEntry, Branchlines};
 use crate::config::RepoConfig;
 use crate::error::CoreError;
 use crate::index::{validate_index_path, Index, IndexEntry};
@@ -213,8 +214,12 @@ impl Repository {
 
     /// Create a line forked from `from` (default: the selected line's HEAD).
     pub fn add_line(&self, name: &str, from: Option<&str>) -> Result<LineMeta, CoreError> {
-        line::validate_name(name)?;
         let _repo = self.repo_lock()?;
+        self.add_line_locked(name, from)
+    }
+
+    fn add_line_locked(&self, name: &str, from: Option<&str>) -> Result<LineMeta, CoreError> {
+        line::validate_name(name)?;
         if self.lines.find_by_name(name)?.is_some() {
             return Err(CoreError::LineExists(name.to_owned()));
         }
@@ -270,6 +275,11 @@ impl Repository {
 
     /// Switch the worktree and index to another line. The ref is not moved.
     pub fn change_line(&self, spec: &str, force: bool) -> Result<LineMeta, CoreError> {
+        if self.root.join(branchline::BRANCHLINE_DIR).is_dir() {
+            return Err(CoreError::NotImplemented(
+                "change inside a branchline is not supported",
+            ));
+        }
         let _repo = self.repo_lock()?;
         self.complete_pending_change()?;
         let target = self.resolve_line(spec)?;
@@ -310,6 +320,82 @@ impl Repository {
         self.lines.remove_current_next()?;
         let _ = crate::audit::record(&self.metro_dir, "line.change", target_state.head);
         Ok(meta)
+    }
+
+    /// Point this handle at a different worktree root (used by branchlines).
+    pub fn with_root(mut self, root: PathBuf) -> Self {
+        self.root = root;
+        self
+    }
+
+    /// Open an external checkout created by `add_branchline`.
+    pub fn open_branchline(branch_dir: &Path) -> Result<Self, CoreError> {
+        let branch_dir = branch_dir.to_path_buf();
+        let config =
+            BranchlineConfig::read(&branch_dir)?.ok_or_else(|| CoreError::NotInitialized)?;
+        let metro_dir = PathBuf::from(&config.repo);
+        let central_root = metro_dir
+            .parent()
+            .ok_or_else(|| CoreError::Config("branchline repo path has no parent".to_owned()))?;
+        let line_id = LineId::from_hex(&config.line_id).map_err(|_| CoreError::InvalidLineId)?;
+        let repo = Repository::open(central_root)?.select_line(line_id)?;
+        Ok(repo.with_root(branch_dir))
+    }
+
+    /// Create an external checkout for a new line under `.metro/branches/<name>`.
+    pub fn add_branchline(
+        &self,
+        name: &str,
+        from: Option<&str>,
+    ) -> Result<BranchlineEntry, CoreError> {
+        line::validate_name(name)?;
+        if self.root.join(branchline::BRANCHLINE_DIR).is_dir() {
+            return Err(CoreError::NotImplemented(
+                "nested branchlines are not supported",
+            ));
+        }
+        let _repo = self.repo_lock()?;
+        let mut registry = Branchlines::read(&self.metro_dir)?;
+        if registry.branches.contains_key(name) {
+            return Err(CoreError::LineExists(name.to_owned()));
+        }
+        let meta = self.add_line_locked(name, from)?;
+        let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
+        let branch_dir = self.metro_dir.join("branches").join(name);
+        fs::create_dir_all(&branch_dir)?;
+        let config = BranchlineConfig {
+            repo: self.metro_dir.display().to_string(),
+            line_id: meta.id.clone(),
+            name: name.to_owned(),
+        };
+        config.write(&branch_dir)?;
+
+        let central_root = self
+            .metro_dir
+            .parent()
+            .ok_or_else(|| CoreError::Config("metro dir has no parent directory".to_owned()))?;
+        let view = Repository::open(central_root)?
+            .select_line(id)?
+            .with_root(branch_dir.clone());
+        view.checkout_inner("HEAD", false)?;
+        let head = view.head()?;
+
+        let entry = BranchlineEntry {
+            name: name.to_owned(),
+            line_id: meta.id,
+            path: branch_dir.display().to_string(),
+        };
+        registry.branches.insert(name.to_owned(), entry.clone());
+        registry.write(&self.metro_dir)?;
+        let _ = crate::audit::record(&self.metro_dir, "branchline.add", head);
+        Ok(entry)
+    }
+
+    pub fn list_branchlines(&self) -> Result<Vec<BranchlineEntry>, CoreError> {
+        Ok(Branchlines::read(&self.metro_dir)?
+            .branches
+            .into_values()
+            .collect())
     }
 
     pub fn close_line(&self, spec: &str) -> Result<LineMeta, CoreError> {
@@ -1760,6 +1846,38 @@ mod tests {
         let reopened = Repository::open(dir.0.as_path()).unwrap();
         assert_eq!(reopened.line_head(one).unwrap(), first);
         assert_eq!(reopened.line_head(two).unwrap(), second);
+    }
+
+    #[test]
+    fn branchline_has_its_own_checkout_and_shares_the_store() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+
+        let entry = repo.add_branchline("feat", None).unwrap();
+        let branch_dir = PathBuf::from(&entry.path);
+        assert!(branch_dir.join("a.txt").is_file());
+        assert!(branch_dir
+            .join(".metro_branchline")
+            .join("branchline.toml")
+            .is_file());
+
+        let branch = Repository::open_branchline(&branch_dir).unwrap();
+        assert_eq!(branch.line_id().to_hex(), entry.line_id);
+        assert_eq!(branch.head().unwrap(), repo.head().unwrap());
+
+        fs::write(branch_dir.join("b.txt"), b"two\n").unwrap();
+        branch.add_paths(&["b.txt".to_owned()]).unwrap();
+        let second = branch.commit("second").unwrap();
+        assert_eq!(branch.head().unwrap(), second);
+        assert_ne!(repo.head().unwrap(), second);
+
+        // The branchline line is visible from central and shares the store.
+        let reopened = Repository::open(dir.0.as_path()).unwrap();
+        assert_eq!(reopened.list_branchlines().unwrap().len(), 1);
+        let line_id = LineId::from_hex(&entry.line_id).unwrap();
+        assert_eq!(reopened.line_head(line_id).unwrap(), second);
     }
 
     #[test]

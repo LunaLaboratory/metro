@@ -45,6 +45,8 @@ commands:
   line list [--all]
   line show <name|id>
   line rename <old> <new>
+  line branchline add <name> [--from <rev>]
+  line branchline list
   change <name|id> [--force]
   close <name|id>
   end <name|id> [--reason <text>]
@@ -259,13 +261,19 @@ impl Default for Global {
 
 impl Global {
     fn open(&self) -> Result<Repository, CliError> {
-        let root = match &self.repo {
-            Some(path) => discover_root(path)?,
-            None => {
-                let cwd = std::env::current_dir().map_err(CoreError::from)?;
-                discover_root(&cwd)?
-            }
+        let start = match &self.repo {
+            Some(path) => path.clone(),
+            None => std::env::current_dir().map_err(CoreError::from)?,
         };
+        if let Some(branch_dir) = find_branchline_root(&start) {
+            if self.line.is_some() {
+                return Err(usage("--line cannot be used inside a branchline"));
+            }
+            return Ok(
+                Repository::open_branchline(&branch_dir)?.with_lock_timeout(self.lock_timeout)
+            );
+        }
+        let root = discover_root(&start)?;
         let repo = Repository::open(root)?.with_lock_timeout(self.lock_timeout);
         let spec = match &self.line {
             Some(line) => Some(line.clone()),
@@ -280,6 +288,27 @@ impl Global {
             }
             None => Ok(repo),
         }
+    }
+}
+
+fn find_branchline_root(start: &Path) -> Option<PathBuf> {
+    let mut current = if start.is_dir() {
+        start.to_path_buf()
+    } else {
+        start.parent()?.to_path_buf()
+    };
+    loop {
+        if current
+            .join(".metro_branchline")
+            .join("branchline.toml")
+            .is_file()
+        {
+            return Some(current);
+        }
+        if current.join(".metro").join("config.toml").is_file() {
+            return None;
+        }
+        current = current.parent()?.to_path_buf();
     }
 }
 
@@ -354,8 +383,100 @@ fn cmd_line(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "list" | "ls" => cmd_line_list(global, rest),
         "show" => cmd_line_show(global, rest),
         "rename" => cmd_line_rename(global, rest),
+        "branchline" | "branch" => cmd_line_branchline(global, rest),
         other => Err(usage(format!("unknown line subcommand: {other}"))),
     }
+}
+
+fn cmd_line_branchline(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let subcommand = args
+        .first()
+        .ok_or_else(|| usage("line branchline requires add or list"))?;
+    let rest = &args[1..];
+    match subcommand.as_str() {
+        "add" => cmd_line_branchline_add(global, rest),
+        "list" | "ls" => cmd_line_branchline_list(global, rest),
+        other => Err(usage(format!(
+            "unknown line branchline subcommand: {other}"
+        ))),
+    }
+}
+
+fn cmd_line_branchline_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut name: Option<String> = None;
+    let mut from: Option<String> = None;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--from" => {
+                index += 1;
+                from = Some(
+                    args.get(index)
+                        .ok_or_else(|| usage("--from requires a revision"))?
+                        .clone(),
+                );
+            }
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown branchline add option: {value}")))
+            }
+            value => {
+                if name.is_some() {
+                    return Err(usage("branchline add takes exactly one name"));
+                }
+                name = Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| usage("branchline add requires a name"))?;
+    let repo = global.open()?;
+    let entry = repo.add_branchline(&name, from.as_deref())?;
+    if json {
+        println!(
+            "{{\"branchline\":{{\"name\":{},\"line_id\":{},\"path\":{}}}}}",
+            json_string(&entry.name),
+            json_string(&entry.line_id),
+            json_string(&entry.path)
+        );
+    } else if !global.quiet {
+        println!("created branchline {} at {}", entry.name, entry.path);
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_branchline_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown branchline list option: {other}"))),
+        }
+    }
+    let repo = global.open()?;
+    let branches = repo.list_branchlines()?;
+    if json {
+        let mut out = String::from("{\"branchlines\":[");
+        for (position, entry) in branches.iter().enumerate() {
+            if position > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":{},\"line_id\":{},\"path\":{}}}",
+                json_string(&entry.name),
+                json_string(&entry.line_id),
+                json_string(&entry.path)
+            ));
+        }
+        out.push_str("]}");
+        println!("{out}");
+    } else {
+        for entry in branches {
+            println!("{}  {}  {}", entry.name, &entry.line_id[..8], entry.path);
+        }
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_line_add(global: &Global, args: &[String]) -> Result<u8, CliError> {

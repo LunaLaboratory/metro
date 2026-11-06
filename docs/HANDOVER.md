@@ -237,10 +237,10 @@ Start-VM -Name metro-test
 
 ## 9. 直近の次タスク
 
-1. v0.2.1 branchline（external checkout）の設計詳細と実装
+1. v0.2.2 sideline / Mount の設計詳細と実装（fork sideline 含む）
 2. fault feature の crate 分離（R5、v0.2）
 3. 初回 `add .` の性能改善（batch / 圧縮 / fsync のまとめ）
-4. v0.2.2 sideline / Mount の設計詳細
+4. branchline の `remove` / orphan 検出 / `branchline_root` 設定
 
 ---
 

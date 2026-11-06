@@ -5,6 +5,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod audit;
+pub mod branchline;
 pub mod config;
 pub mod diff;
 pub mod error;
@@ -17,6 +18,7 @@ pub mod repository;
 pub mod tree;
 pub mod worktree;
 
+pub use branchline::{BranchlineConfig, BranchlineEntry, Branchlines};
 pub use diff::{unified_diff, DiffOutput};
 pub use error::CoreError;
 pub use fsck::{FsckIssue, FsckReport};

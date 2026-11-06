@@ -99,6 +99,8 @@
 
 #### v0.2.1 branchline（external checkout）
 
+設計・実装: `docs/V0.2.1-BRANCHLINE.md`（2026-11-07）。**最小実装済み**。
+
 - `.metro_branchline`、`checkouts/<line-id>`
 - 共有 object store、worktree のみ複製
 - branchline 作成時の fork sideline 複製
