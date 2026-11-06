@@ -303,7 +303,7 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 | M7 | `max_path_bytes` が config 値ではなく 32,767 固定 | 実装簡略化。config 値の貫通は v0.2 |
 | M8 | 新しい `objects/<xx>/` の親ディレクトリ fsync がない | 電源断時の消失リスク。次回修正候補 |
 | M10 | Windows 予約名を全 OS で拒否 | 可搬性のための意図的 policy。Unix の合法名は拒否される |
-| M13 | `--all-features` で fault hook が production に入る | feature 設計の課題。release では `--all-features` を使わない運用 |
+| M13 | `--all-features` で fault hook が production に入る | v0.1.x は `scripts/check-no-fault.*` を CI で実行して release 混入を検出（D5）。crate 分離は v0.2 |
 | L4 | timestamp 範囲、NUL 文字列、index の未ソート拒否、flags=0 | 未対応。FORMAT の厳密化は v0.2 |
 
 ### 10.4 レビュー後の検証

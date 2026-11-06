@@ -226,8 +226,8 @@ Start-VM -Name metro-test
 
 ## 8. 決議待ち（次に決める）
 
-- D5: fault feature の隔離（短期 CI 検査 / v0.2 で別 crate）
-- D6: format のバージョン運用（v0.2 で v2 + migrate）
+決定済み: D1–D6（D5 = v0.1.x は CI 検査 / v0.2 で crate 分離、D6 = v0.1 は v1 凍結 / v0.2 で v2 + migrate）。
+
 - D7: branchline モデル
 - D8: `max_path_bytes` の貫通
 - D9: GC の安全規則

@@ -21,4 +21,8 @@ wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$Targe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && cargo clippy --workspace --all-targets -- -D warnings"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# D5: fault hooks must not be linked into the release binary.
+wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && sh scripts/check-no-fault.sh"
 exit $LASTEXITCODE

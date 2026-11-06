@@ -40,7 +40,7 @@
 | R2 | WSL2 Ubuntu x86_64 の CI は実装・実行済み（ARM64 は対象外） | 完了 |
 | R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 完了 |
 | R4 | 非 UTF-8 argv は `args_os` + `UnsupportedPathEncoding` で拒否（M9） | 完了 |
-| R5 | `--all-features` で fault hook が production に入る（M13） | 中 |
+| R5 | fault hook の production 混入 | v0.1.x は CI 検査で防止（D5）。v0.2 で crate 分離 | 完了（v0.1.x） |
 | R6 | `max_path_bytes` が config 値でなく 32,767 固定（M7） | 中 |
 | R7 | format の厳密性（timestamp 範囲、NUL、未ソート index、flags） | 中 |
 | R8 | staged 変更がある checkout は拒否。`--force` で明示上書き可（D3/D3a 決定済み） | 完了 |
@@ -61,7 +61,7 @@
 | R3 fanout fsync | `objects/` の親ディレクトリ fsync。**実装済み** |
 | Linux CI | WSL2 Ubuntu x86_64（ext4）で全テスト + clippy。`/mnt/*` は対象外。**実装・実行済み** |
 | R4 args_os | 非 UTF-8 argv を `UnsupportedPathEncoding` で拒否。**実装済み** |
-| R5 feature 分離 | release バイナリに fault symbol がないことを CI で検査 |
+| R5 feature 分離 | release バイナリに fault symbol がないことを CI で検査。**v0.1.x 実装済み（D5）**。crate 分離は v0.2 |
 | R8 checkout 方針 | staged 変更は `StagedChanges` で拒否（実装済み）。`--force` は staged/dirty を上書き（実装済み） |
 | R9 性能 | 10k files で status < 1 s、commit < 1 s。**Windows / WSL とも達成（`PERF-2026-11-05.md`）** |
 | R10 fuzz | 1M 回の object/index/ref decode で panic / OOM なし |
@@ -74,6 +74,9 @@
 ### v0.2 — Line model / branchline / sideline
 
 目的: 「複数 line を 1 リポジトリで扱う」という metro の核を作る。
+
+- format v2 と `metro migrate`（D6: v1 は凍結し、v2 で chunking / Mount / 署名）
+- fault hook を production crate から分離（D5）
 
 #### v0.2.0 line 基本
 

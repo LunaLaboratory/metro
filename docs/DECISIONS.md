@@ -21,9 +21,9 @@
 
 ---
 
-## 2. v0.1.x の決議（D1–D4, D3a 決定済み、D5–D6 待ち）
+## 2. v0.1.x の決議（D1–D6, D3a 決定済み）
 
-> 2026-11-04: D1–D4 と D3a は推奨案で確定した。以下は決定の記録。D5–D6 は引き続き決議待ち。
+> 2026-11-04: D1–D4 と D3a を確定。2026-11-07: D5–D6 を確定。以下は決定の記録。
 
 ### D1. 電源断試験の合格条件（決定済み）
 
@@ -64,22 +64,29 @@
 - 測定環境: Windows 11 NTFS と WSL2 Ubuntu ext4 の両方。
 - 現状: 3,184 files で status 299 ms / fsck 423 ms（Windows NTFS）。
 
-### D5. fault feature の隔離
+### D5. fault feature の隔離（決定済み 2026-11-07）
 
-- 現状: `fault` feature が `metro-storage` / `metro-core` にあり、`--all-features` で production に入り得る。
 - 選択肢:
   - (a) 別 crate `metro-fault`（dev-dependency のみ）に移す
   - (b) feature のまま、CI で release バイナリに fault symbol がないことを検査
   - (c) feature を削除し、テスト専用バイナリに分離
-- 推奨: **(b) を v0.1.x、 (a) を v0.2 まで**。短期は CI 検査、長期は crate 分離。
+- **決定**: **v0.1.x は (b)、v0.2 で (a)**。
+  - v0.1.x: CI で release の `metro` に fault point 文字列が含まれないことを検査する。
+  - v0.2: fault hook を production crate から外し、test-support / 別 crate に移す。`--all-features` でも production に注入できない状態にする。
+- 実装（v0.1.x）: `scripts/check-no-fault.ps1` / `scripts/check-no-fault.sh` を `ci.ps1` / `ci.sh` / `ci-wsl.ps1` から実行する。
+- 完了条件（v0.2）: `metro-core` / `metro-storage` に `fault` feature が存在せず、release バイナリの検査が不要になる。
 
-### D6. format のバージョン運用
+### D6. format のバージョン運用（決定済み 2026-11-07）
 
 - 選択肢:
   - (a) v0.1 は format v1 固定。v0.2 で v2 + `metro migrate`
   - (b) v0.2 でも v1 のまま追加フィールドを予約領域で吸収
   - (c) v0.2 で破壊的変更を許し、移行ツールは v0.3
-- 推奨: **(a)**。v0.2 の chunking / Mount / 署名は v2 とし、v1 からの読み取りと移行を提供。
+- **決定**: **(a)**。
+  - v0.1.x: format v1 を凍結する。wire 変更は行わない（互換な明確化のみ）。
+  - v0.2: format v2 を追加する（chunking / Mount / 署名）。v2 reader は v1 を読める。`metro migrate` で v1 → v2 に移行する（crash-safe）。v0.2 以降の書き込みは常に v2。
+  - v0.3: v1 の read 対応を落とす場合は v0.2 のリリースノートで告知する。
+- 完了条件: v1 repo を `metro migrate` で v2 に変換でき、`fsck` 0。v1 と v2 の差分を `FORMAT.md` に記載する。
 
 ---
 

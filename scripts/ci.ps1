@@ -6,6 +6,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo test -p metro-core --features fault --locked
 
+# D5: fault hooks must not be linked into the release binary.
+& "$PSScriptRoot\check-no-fault.ps1"
+
 if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
     cargo deny check
 } else {

@@ -7,6 +7,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo test -p metro-core --features fault --locked
 
+# D5: fault hooks must not be linked into the release binary.
+"$(dirname "$0")/check-no-fault.sh"
+
 if command -v cargo-deny >/dev/null 2>&1; then
     cargo deny check
 else
