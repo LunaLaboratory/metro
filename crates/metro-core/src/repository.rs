@@ -13,6 +13,7 @@ use metro_storage::{atomic_replace, atomic_write, ObjectStore, WriterLock};
 use crate::config::RepoConfig;
 use crate::error::CoreError;
 use crate::index::{validate_index_path, Index, IndexEntry};
+use crate::line::{self, LineMeta, LineStore};
 use crate::recovery::{self, IndexRecovery, IndexState, RefState};
 use crate::refs::{Ref, RefStore};
 use crate::tree::{flatten_tree, write_tree_from_index};
@@ -54,6 +55,8 @@ pub struct Repository {
     config: RepoConfig,
     store: ObjectStore,
     refs: RefStore,
+    central_line: LineId,
+    lines: LineStore,
     line_id: LineId,
     lock_timeout: Duration,
 }
@@ -86,6 +89,9 @@ impl Repository {
         // Write the unborn ref so a later missing ref file is detectable as
         // corruption instead of looking like a fresh repository.
         RefStore::new(&metro_dir, line_id).write(None, Ref::UNBORN)?;
+        let lines = LineStore::new(&metro_dir);
+        lines.ensure_central(line_id)?;
+        lines.write_current(line_id)?;
         config.save(&config_path)?;
         drop(lock);
 
@@ -100,8 +106,10 @@ impl Repository {
             return Err(CoreError::NotInitialized);
         }
         let config = RepoConfig::load(&config_path)?;
-        let line_id = config.line_id()?;
+        let central_line = config.line_id()?;
         let store = ObjectStore::new(&metro_dir, config.max_object_size);
+        let lines = LineStore::new(&metro_dir);
+        let line_id = lines.current(central_line)?;
         let refs = RefStore::new(&metro_dir, line_id);
         Ok(Self {
             root,
@@ -109,6 +117,8 @@ impl Repository {
             config,
             store,
             refs,
+            central_line,
+            lines,
             line_id,
             lock_timeout: Duration::ZERO,
         })
@@ -142,6 +152,120 @@ impl Repository {
 
     pub fn line_id(&self) -> LineId {
         self.line_id
+    }
+
+    pub fn central_line_id(&self) -> LineId {
+        self.central_line
+    }
+
+    pub fn line_store(&self) -> &LineStore {
+        &self.lines
+    }
+
+    /// Switch this handle to another line. The worktree is not touched; use
+    /// `change_line` for a checkout switch.
+    pub fn select_line(mut self, id: LineId) -> Result<Self, CoreError> {
+        if id != self.central_line && self.lines.read(id)?.is_none() {
+            return Err(CoreError::LineNotFound(id.to_hex()));
+        }
+        self.line_id = id;
+        self.refs = RefStore::new(&self.metro_dir, id);
+        Ok(self)
+    }
+
+    pub fn resolve_line(&self, spec: &str) -> Result<LineId, CoreError> {
+        self.lines.resolve(spec, self.central_line)
+    }
+
+    pub fn line_head(&self, id: LineId) -> Result<ObjectId, CoreError> {
+        Ok(RefStore::new(&self.metro_dir, id)
+            .read()?
+            .map(|reference| reference.head)
+            .unwrap_or(ObjectId::ZERO))
+    }
+
+    pub fn list_lines(&self) -> Result<Vec<LineMeta>, CoreError> {
+        let mut metas = self.lines.list()?;
+        if !metas
+            .iter()
+            .any(|meta| meta.id == self.central_line.to_hex())
+        {
+            metas.push(LineMeta::new(
+                self.central_line,
+                line::CENTRAL_NAME,
+                "",
+                "",
+                0,
+            ));
+            metas.sort_by(|left, right| left.name.cmp(&right.name));
+        }
+        Ok(metas)
+    }
+
+    pub fn line_meta(&self, spec: &str) -> Result<LineMeta, CoreError> {
+        let id = self.resolve_line(spec)?;
+        match self.lines.read(id)? {
+            Some(meta) => Ok(meta),
+            // Only the implicit central line can lack a line.toml.
+            None => Ok(LineMeta::new(id, line::CENTRAL_NAME, "", "", 0)),
+        }
+    }
+
+    /// Create a line forked from `from` (default: the selected line's HEAD).
+    pub fn add_line(&self, name: &str, from: Option<&str>) -> Result<LineMeta, CoreError> {
+        line::validate_name(name)?;
+        let _repo = self.repo_lock()?;
+        if self.lines.find_by_name(name)?.is_some() {
+            return Err(CoreError::LineExists(name.to_owned()));
+        }
+        let source_head = match from {
+            Some(revision) => self.resolve_revision(revision)?,
+            None => self.head()?,
+        };
+        let source_name = self
+            .lines
+            .read(self.line_id)?
+            .map(|meta| meta.name)
+            .unwrap_or_else(|| line::CENTRAL_NAME.to_owned());
+        let id = generate_line_id();
+        let generation = if source_head.is_zero() { 0 } else { 1 };
+        RefStore::new(&self.metro_dir, id).write(
+            None,
+            Ref {
+                head: source_head,
+                generation,
+            },
+        )?;
+        let index = self.rebuild_index(source_head, generation)?;
+        index.write(&self.lines.line_dir(id).join("index"))?;
+        let parent = if source_head.is_zero() {
+            String::new()
+        } else {
+            format!("{source_head}")
+        };
+        let meta = LineMeta::new(id, name, parent, source_name, now_ns());
+        self.lines.write(&meta)?;
+        let _ = crate::audit::record(&self.metro_dir, "line.add", source_head);
+        Ok(meta)
+    }
+
+    pub fn rename_line(&self, spec: &str, new_name: &str) -> Result<LineMeta, CoreError> {
+        line::validate_name(new_name)?;
+        let _repo = self.repo_lock()?;
+        let id = self.resolve_line(spec)?;
+        if let Some(existing) = self.lines.find_by_name(new_name)? {
+            if existing.id != id.to_hex() {
+                return Err(CoreError::LineExists(new_name.to_owned()));
+            }
+        }
+        let mut meta = match self.lines.read(id)? {
+            Some(meta) => meta,
+            None => self.lines.ensure_central(self.central_line)?,
+        };
+        meta.name = new_name.to_owned();
+        self.lines.write(&meta)?;
+        let _ = crate::audit::record(&self.metro_dir, "line.rename", ObjectId::ZERO);
+        Ok(meta)
     }
 
     pub fn index_path(&self) -> PathBuf {
@@ -876,6 +1000,15 @@ impl Repository {
     }
 
     fn lock(&self) -> Result<WriterLock, CoreError> {
+        let path = self
+            .metro_dir
+            .join("locks")
+            .join("lines")
+            .join(format!("{}.lock", self.line_id.to_hex()));
+        Ok(WriterLock::acquire_file(&path, self.lock_timeout)?)
+    }
+
+    fn repo_lock(&self) -> Result<WriterLock, CoreError> {
         Ok(WriterLock::acquire_timeout(
             &self.metro_dir,
             self.lock_timeout,
@@ -1172,6 +1305,56 @@ mod tests {
         assert_eq!(repo.ref_state().unwrap(), Ref::UNBORN);
         let reopened = Repository::open(dir.0.as_path()).unwrap();
         assert_eq!(reopened.line_id(), repo.line_id());
+    }
+
+    #[test]
+    fn init_writes_central_line_metadata_and_current() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        let meta = repo.line_meta("central").unwrap();
+        assert_eq!(meta.name, "central");
+        assert!(dir.0.join(".metro/current").is_file());
+        assert_eq!(repo.line_id(), repo.central_line_id());
+    }
+
+    #[test]
+    fn add_line_forks_the_current_head_and_selects_independently() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+
+        let meta = repo.add_line("feature", None).unwrap();
+        assert_eq!(meta.name, "feature");
+        assert_eq!(meta.parent, format!("{first}"));
+
+        let feature_id = LineId::from_hex(&meta.id).unwrap();
+        let feature = repo.select_line(feature_id).unwrap();
+        assert_eq!(feature.head().unwrap(), first);
+
+        write(&dir, "b.txt", "two\n");
+        let second = commit_files(&feature, "second");
+        assert_eq!(feature.head().unwrap(), second);
+
+        // The central line is unaffected and is still the current line.
+        let reopened = Repository::open(dir.0.as_path()).unwrap();
+        assert_eq!(reopened.head().unwrap(), first);
+        assert_eq!(reopened.line_id(), reopened.central_line_id());
+    }
+
+    #[test]
+    fn rename_line_updates_name_only() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        let meta = repo.add_line("feature", None).unwrap();
+        let renamed = repo.rename_line("feature", "feature-2").unwrap();
+        assert_eq!(renamed.name, "feature-2");
+        assert_eq!(renamed.id, meta.id);
+        assert!(repo.resolve_line("feature-2").is_ok());
+        assert!(matches!(
+            repo.resolve_line("feature"),
+            Err(CoreError::LineNotFound(_))
+        ));
     }
 
     #[test]

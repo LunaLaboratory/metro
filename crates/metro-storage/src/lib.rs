@@ -377,9 +377,16 @@ impl WriterLock {
         metro_dir: &Path,
         timeout: std::time::Duration,
     ) -> Result<Self, StorageError> {
+        let path = metro_dir.join("locks").join("write.lock");
+        Self::acquire_file(&path, timeout)
+    }
+
+    /// Take an arbitrary lock file (used for per-line locks). The parent
+    /// directory is created if needed and the file is left in place.
+    pub fn acquire_file(path: &Path, timeout: std::time::Duration) -> Result<Self, StorageError> {
         let start = std::time::Instant::now();
         loop {
-            match Self::try_acquire(metro_dir) {
+            match Self::try_acquire_file(path) {
                 Ok(lock) => return Ok(lock),
                 Err(StorageError::LockBusy) => {
                     if start.elapsed() >= timeout {
@@ -392,10 +399,10 @@ impl WriterLock {
         }
     }
 
-    fn try_acquire(metro_dir: &Path) -> Result<Self, StorageError> {
-        let locks = metro_dir.join("locks");
-        fs::create_dir_all(&locks)?;
-        let path = locks.join("write.lock");
+    fn try_acquire_file(path: &Path) -> Result<Self, StorageError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)

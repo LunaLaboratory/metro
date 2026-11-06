@@ -273,3 +273,85 @@ fn non_utf8_argv_is_rejected_without_panic() {
         stderr(&output)
     );
 }
+
+#[test]
+fn line_add_and_select_a_line() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    let output = metro(&dir, &["line", "add", "feature"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    fs::write(dir.path().join("b.txt"), b"two\n").unwrap();
+    let output = metro(&dir, &["--line", "feature", "add", "b.txt"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = metro(&dir, &["--line", "feature", "commit", "-m", "second"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // The central line still has only its first commit.
+    let output = metro(&dir, &["log", "--oneline"]);
+    assert_eq!(stdout(&output).lines().count(), 1);
+
+    let output = metro(&dir, &["line", "list", "--all"]);
+    let text = stdout(&output);
+    assert!(text.contains("feature"), "{text}");
+    assert!(text.contains("central"), "{text}");
+}
+
+#[test]
+fn line_rename_and_show_json() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let output = metro(&dir, &["line", "add", "feature", "--json"]);
+    assert!(
+        stdout(&output).contains("\"name\":\"feature\""),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = metro(&dir, &["line", "rename", "feature", "feature-2"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = metro(&dir, &["line", "show", "feature-2", "--json"]);
+    let text = stdout(&output);
+    assert!(text.contains("\"name\":\"feature-2\""), "{text}");
+    assert!(text.contains("\"status\":\"open\""), "{text}");
+}
+
+#[test]
+fn metro_line_env_selects_a_line() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+    metro(&dir, &["line", "add", "feature"]);
+
+    fs::write(dir.path().join("b.txt"), b"two\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(["add", "b.txt"])
+        .env("METRO_LINE", "feature")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(["commit", "-m", "second"])
+        .env("METRO_LINE", "feature")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // A flag wins over the environment variable.
+    let output = Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(["--line", "central", "log", "--oneline"])
+        .env("METRO_LINE", "feature")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&output).lines().count(), 1);
+}

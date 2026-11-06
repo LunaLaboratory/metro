@@ -7,10 +7,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use metro_core::{
-    unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, LogEntry, Repository,
-    Status, StatusEntry,
+    unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, LineMeta, LogEntry,
+    Repository, Status, StatusEntry,
 };
-use metro_domain::{Commit, Object, ObjectId};
+use metro_domain::{Commit, LineId, Object, ObjectId};
 
 const EXIT_OK: u8 = 0;
 const EXIT_GENERAL: u8 = 1;
@@ -23,6 +23,7 @@ usage: metro [options] <command> [args]
 
 options:
   --repo <path>        repository root or a path inside it
+  --line <name|id>     select a line (default: METRO_LINE, then .metro/current)
   --json               machine-readable output
   --quiet              suppress progress output
   --no-color           accepted for compatibility
@@ -39,7 +40,11 @@ commands:
   checkout [--force] <rev>
   reset --soft|--mixed <rev>
   fsck [--rebuild-index] [--prune-temp]
-  recover";
+  recover
+  line add <name> [--from <rev>]
+  line list [--all]
+  line show <name|id>
+  line rename <old> <new>";
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -154,6 +159,13 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
             }
             "--json" => global.json = true,
             "--quiet" => global.quiet = true,
+            "--line" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| usage("--line requires a name or id"))?;
+                global.line = Some(value.clone());
+            }
             "--no-color" => {}
             "-v" | "-vv" => {}
             "--lock-timeout" => {
@@ -211,6 +223,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "reset" => cmd_reset(&global, rest),
         "fsck" => cmd_fsck(&global, rest),
         "recover" => cmd_recover(&global, rest),
+        "line" => cmd_line(&global, rest),
         other => Err(usage(format!("unknown command: {other}"))),
     }
 }
@@ -218,6 +231,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
 #[derive(Clone, Debug)]
 struct Global {
     repo: Option<PathBuf>,
+    line: Option<String>,
     json: bool,
     quiet: bool,
     lock_timeout: Duration,
@@ -227,6 +241,7 @@ impl Default for Global {
     fn default() -> Self {
         Self {
             repo: None,
+            line: None,
             json: false,
             quiet: false,
             lock_timeout: Duration::from_secs(5),
@@ -243,7 +258,20 @@ impl Global {
                 discover_root(&cwd)?
             }
         };
-        Ok(Repository::open(root)?.with_lock_timeout(self.lock_timeout))
+        let repo = Repository::open(root)?.with_lock_timeout(self.lock_timeout);
+        let spec = match &self.line {
+            Some(line) => Some(line.clone()),
+            None => std::env::var("METRO_LINE")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+        };
+        match spec {
+            Some(spec) => {
+                let id = repo.resolve_line(&spec)?;
+                Ok(repo.select_line(id)?)
+            }
+            None => Ok(repo),
+        }
     }
 }
 
@@ -306,6 +334,241 @@ fn repo_relative(repo: &Repository, arg: &str) -> Result<String, CliError> {
     } else {
         Ok(text)
     }
+}
+
+fn cmd_line(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let subcommand = args
+        .first()
+        .ok_or_else(|| usage("line requires a subcommand: add, list, show, rename"))?;
+    let rest = &args[1..];
+    match subcommand.as_str() {
+        "add" => cmd_line_add(global, rest),
+        "list" | "ls" => cmd_line_list(global, rest),
+        "show" => cmd_line_show(global, rest),
+        "rename" => cmd_line_rename(global, rest),
+        other => Err(usage(format!("unknown line subcommand: {other}"))),
+    }
+}
+
+fn cmd_line_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut name: Option<String> = None;
+    let mut from: Option<String> = None;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--from" => {
+                index += 1;
+                from = Some(
+                    args.get(index)
+                        .ok_or_else(|| usage("--from requires a revision"))?
+                        .clone(),
+                );
+            }
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown line add option: {value}")))
+            }
+            value => {
+                if name.is_some() {
+                    return Err(usage("line add takes exactly one name"));
+                }
+                name = Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| usage("line add requires a name"))?;
+    let repo = global.open()?;
+    let meta = repo.add_line(&name, from.as_deref())?;
+    let id = line_id_of(&meta)?;
+    let head = repo.line_head(id)?;
+    if json {
+        print_line_json(&meta, head, id == repo.line_id());
+    } else {
+        let parent = if meta.parent.is_empty() {
+            "unborn".to_owned()
+        } else {
+            meta.parent.chars().skip(3).take(8).collect()
+        };
+        println!(
+            "created line {} ({}) from {parent}",
+            meta.name,
+            short_line_id(id)
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut all = false;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--all" | "-a" => all = true,
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown line list option: {other}"))),
+        }
+    }
+    let repo = global.open()?;
+    let current = repo.line_id();
+    let mut lines = Vec::new();
+    for meta in repo.list_lines()? {
+        if !all && meta.status != "open" {
+            continue;
+        }
+        let id = line_id_of(&meta)?;
+        lines.push((meta, repo.line_head(id)?, id == current));
+    }
+    if json {
+        let mut out = String::from("{\"lines\":[");
+        for (position, (meta, head, is_current)) in lines.iter().enumerate() {
+            if position > 0 {
+                out.push(',');
+            }
+            out.push_str(&line_json(meta, *head, *is_current));
+        }
+        out.push_str("]}");
+        println!("{out}");
+    } else {
+        let width = lines
+            .iter()
+            .map(|(meta, _, _)| meta.name.len())
+            .max()
+            .unwrap_or(0);
+        for (meta, head, is_current) in lines {
+            let marker = if is_current { '*' } else { ' ' };
+            println!(
+                "{marker} {:<width$}  {:<7}  {:<8}  ({})",
+                meta.name,
+                meta.status,
+                short_or_unborn(head),
+                &meta.id[..8],
+                width = width
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut spec: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown line show option: {value}")))
+            }
+            value => {
+                if spec.is_some() {
+                    return Err(usage("line show takes exactly one name or id"));
+                }
+                spec = Some(value.to_owned());
+            }
+        }
+    }
+    let spec = spec.ok_or_else(|| usage("line show requires a name or id"))?;
+    let repo = global.open()?;
+    let meta = repo.line_meta(&spec)?;
+    let id = line_id_of(&meta)?;
+    let head = repo.line_head(id)?;
+    if json {
+        print_line_json(&meta, head, id == repo.line_id());
+    } else {
+        println!("name:        {}", meta.name);
+        println!("id:          {}", meta.id);
+        println!("status:      {}", meta.status);
+        println!("head:        {}", short_or_unborn(head));
+        println!(
+            "parent:      {}",
+            if meta.parent.is_empty() {
+                "-"
+            } else {
+                &meta.parent
+            }
+        );
+        println!(
+            "parent_line: {}",
+            if meta.parent_line.is_empty() {
+                "-"
+            } else {
+                &meta.parent_line
+            }
+        );
+        if id == repo.line_id() {
+            println!("current:     yes");
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_rename(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut names: Vec<String> = Vec::new();
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown line rename option: {value}")))
+            }
+            value => names.push(value.to_owned()),
+        }
+    }
+    if names.len() != 2 {
+        return Err(usage("line rename takes <old> <new>"));
+    }
+    let repo = global.open()?;
+    let meta = repo.rename_line(&names[0], &names[1])?;
+    let id = line_id_of(&meta)?;
+    let head = repo.line_head(id)?;
+    if json {
+        print_line_json(&meta, head, id == repo.line_id());
+    } else {
+        println!("renamed {} -> {}", names[0], meta.name);
+    }
+    Ok(EXIT_OK)
+}
+
+fn line_id_of(meta: &LineMeta) -> Result<LineId, CliError> {
+    LineId::from_hex(&meta.id).map_err(|_| CliError::Core(CoreError::InvalidLineId))
+}
+
+fn short_line_id(id: LineId) -> String {
+    id.to_hex()[..8].to_owned()
+}
+
+fn short_or_unborn(id: ObjectId) -> String {
+    if id.is_zero() {
+        "unborn".to_owned()
+    } else {
+        short_id(id)
+    }
+}
+
+fn line_json(meta: &LineMeta, head: ObjectId, current: bool) -> String {
+    format!(
+        "{{\"id\":{},\"name\":{},\"status\":{},\"head\":{},\"parent\":{},\"parent_line\":{},\"current\":{}}}",
+        json_string(&meta.id),
+        json_string(&meta.name),
+        json_string(&meta.status),
+        if head.is_zero() {
+            "null".to_owned()
+        } else {
+            json_string(&head.to_string())
+        },
+        if meta.parent.is_empty() {
+            "null".to_owned()
+        } else {
+            json_string(&meta.parent)
+        },
+        json_string(&meta.parent_line),
+        current
+    )
+}
+
+fn print_line_json(meta: &LineMeta, head: ObjectId, current: bool) {
+    println!("{{\"line\":{}}}", line_json(meta, head, current));
 }
 
 fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {

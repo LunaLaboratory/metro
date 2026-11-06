@@ -37,6 +37,11 @@ pub enum CoreError {
     UntrackedConflict(String),
     SymlinkUnsupported(String),
     EmptyCommitMessage,
+    LineNotFound(String),
+    LineExists(String),
+    InvalidLineName(String),
+    LineClosed(String),
+    CurrentLine,
 }
 
 impl From<io::Error> for CoreError {
@@ -112,6 +117,11 @@ impl std::fmt::Display for CoreError {
                 write!(f, "symlinks are not supported in v0.1: {path}")
             }
             Self::EmptyCommitMessage => f.write_str("commit message is empty"),
+            Self::LineNotFound(value) => write!(f, "line not found: {value}"),
+            Self::LineExists(value) => write!(f, "line already exists: {value}"),
+            Self::InvalidLineName(value) => write!(f, "invalid line name: {value}"),
+            Self::LineClosed(value) => write!(f, "line is closed: {value}"),
+            Self::CurrentLine => f.write_str("cannot end the current line"),
         }
     }
 }
