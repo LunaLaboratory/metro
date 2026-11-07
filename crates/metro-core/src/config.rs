@@ -21,6 +21,9 @@ pub struct RepoConfig {
     pub max_path_bytes: usize,
     pub durability: DurabilityConfig,
     pub user: UserConfig,
+    /// Present in sideline repositories (`<id>` or `<branchline>-<sideline>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sideline_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +51,7 @@ impl RepoConfig {
                 name: name.into(),
                 email: email.into(),
             },
+            sideline_id: None,
         }
     }
 
@@ -78,6 +82,20 @@ impl RepoConfig {
             )));
         }
         self.line_id()?;
+        if let Some(id) = &self.sideline_id {
+            let valid = match id.split_once('-') {
+                Some((left, right)) => {
+                    left.len() == 32
+                        && right.len() == 32
+                        && left.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && right.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }
+                None => id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            };
+            if !valid {
+                return Err(CoreError::Config(format!("invalid sideline id: {id}")));
+            }
+        }
         Ok(())
     }
 

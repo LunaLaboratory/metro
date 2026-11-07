@@ -25,6 +25,25 @@ pub struct Sidelines {
     pub sidelines: BTreeMap<String, SidelineEntry>,
 }
 
+/// `.metro/sidelines/<id>/pack.toml`: enough metadata to rebuild a sideline
+/// repository from the packed objects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackMeta {
+    pub sideline_id: String,
+    pub line_id: String,
+    pub head: String,
+    pub generation: u64,
+    pub packed_ns: i64,
+}
+
+pub fn pack_dir(metro_dir: &Path, sideline_id: &str) -> PathBuf {
+    metro_dir.join("sidelines").join(sideline_id)
+}
+
+pub fn pack_meta_path(metro_dir: &Path, sideline_id: &str) -> PathBuf {
+    pack_dir(metro_dir, sideline_id).join("pack.toml")
+}
+
 impl Sidelines {
     pub fn path(metro_dir: &Path) -> PathBuf {
         metro_dir.join(SIDELINES_FILE)

@@ -50,6 +50,7 @@ commands:
   line sideline add <path>
   line sideline list
   line sideline merge <path>
+  line sideline restore <path>
   change <name|id> [--force]
   close <name|id>
   end <name|id> [--reason <text>]
@@ -403,8 +404,41 @@ fn cmd_line_sideline(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "add" => cmd_line_sideline_add(global, rest),
         "list" | "ls" => cmd_line_sideline_list(global, rest),
         "merge" => cmd_line_sideline_merge(global, rest),
+        "restore" => cmd_line_sideline_restore(global, rest),
         other => Err(usage(format!("unknown line sideline subcommand: {other}"))),
     }
+}
+
+fn cmd_line_sideline_restore(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut path: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown sideline restore option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("sideline restore takes exactly one path"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("sideline restore requires a path"))?;
+    let repo = global.open()?;
+    let entry = repo.restore_sideline(&path)?;
+    if json {
+        println!(
+            "{{\"sideline\":{{\"id\":{},\"path\":{}}}}}",
+            json_string(&entry.id),
+            json_string(&entry.path)
+        );
+    } else if !global.quiet {
+        println!("restored sideline {} at {}", &entry.id[..8], entry.path);
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_line_sideline_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {

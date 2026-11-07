@@ -17,7 +17,7 @@ use crate::index::{validate_index_path, Index, IndexEntry};
 use crate::line::{self, LineMeta, LineStore};
 use crate::recovery::{self, IndexRecovery, IndexState, RefState};
 use crate::refs::{Ref, RefStore};
-use crate::sideline::{self, SidelineEntry, Sidelines};
+use crate::sideline::{self, PackMeta, SidelineEntry, Sidelines};
 use crate::tree::{flatten_tree, flatten_tree_with_mounts, write_tree_with_mounts, MountEntry};
 use crate::worktree;
 
@@ -170,6 +170,17 @@ impl Repository {
 
     pub fn line_id(&self) -> LineId {
         self.line_id
+    }
+
+    pub fn sideline_id(&self) -> Option<String> {
+        self.config.sideline_id.clone()
+    }
+
+    pub fn set_sideline_id(&mut self, id: impl Into<String>) -> Result<(), CoreError> {
+        self.config.sideline_id = Some(id.into());
+        self.config.validate()?;
+        self.config.save(&self.metro_dir.join("config.toml"))?;
+        Ok(())
     }
 
     pub fn central_line_id(&self) -> LineId {
@@ -409,6 +420,13 @@ impl Repository {
             let destination = worktree::safe_worktree_path(&branch_dir, &mount.path)?
                 .join(sideline::SIDELINE_DIR);
             copy_dir_all(&sidecar, &destination)?;
+            let fork_root = destination
+                .parent()
+                .ok_or_else(|| CoreError::InvalidPath(mount.path.clone()))?;
+            let mut fork = Repository::open_named(fork_root, sideline::SIDELINE_DIR)?;
+            if let Some(original) = fork.sideline_id() {
+                fork.set_sideline_id(format!("{}-{original}", meta.id))?;
+            }
         }
 
         let view = Repository::open(central_root)?
@@ -469,12 +487,14 @@ impl Repository {
             return Err(CoreError::SidelineExists(relative));
         }
 
-        let nested = Repository::init_named(
+        let id = generate_line_id();
+        let mut nested = Repository::init_named(
             &full,
             sideline::SIDELINE_DIR,
             self.config.user.name.clone(),
             self.config.user.email.clone(),
         )?;
+        nested.set_sideline_id(id.to_hex())?;
         let head = if !worktree::list_files(&full)?.is_empty() {
             nested.add_paths(&[".".to_owned()])?;
             nested.commit("sideline init")?
@@ -482,7 +502,6 @@ impl Repository {
             nested.commit_empty("sideline init")?
         };
 
-        let id = generate_line_id();
         let entry = SidelineEntry {
             id: id.to_hex(),
             name: relative.clone(),
@@ -551,7 +570,66 @@ impl Repository {
             copied += 1;
         }
         let _ = crate::audit::record(&self.metro_dir, "sideline.pack", ObjectId::ZERO);
+        let meta = PackMeta {
+            sideline_id: entry.id.clone(),
+            line_id: nested.line_id().to_hex(),
+            head: format!("{}", nested.head()?),
+            generation: nested.ref_state()?.generation,
+            packed_ns: now_ns(),
+        };
+        let text =
+            toml::to_string_pretty(&meta).map_err(|error| CoreError::Config(error.to_string()))?;
+        atomic_write(
+            &sideline::pack_meta_path(&self.metro_dir, &entry.id),
+            text.as_bytes(),
+        )?;
         Ok(copied)
+    }
+
+    /// Rebuild a deleted sideline checkout from its central pack.
+    pub fn restore_sideline(&self, path: &str) -> Result<SidelineEntry, CoreError> {
+        let relative = worktree::normalize_relative(path)?;
+        let registry = Sidelines::read(&self.metro_dir)?;
+        let entry = registry
+            .sidelines
+            .values()
+            .find(|entry| entry.path == relative)
+            .cloned()
+            .ok_or_else(|| CoreError::SidelineNotFound(relative.clone()))?;
+        let root = worktree::safe_worktree_path(&self.root, &relative)?;
+        if root.join(sideline::SIDELINE_DIR).exists() {
+            return Err(CoreError::SidelineExists(relative));
+        }
+        let meta_path = sideline::pack_meta_path(&self.metro_dir, &entry.id);
+        let text = fs::read_to_string(&meta_path)
+            .map_err(|_| CoreError::SidelineNotFound(relative.clone()))?;
+        let meta: PackMeta =
+            toml::from_str(&text).map_err(|error| CoreError::Config(error.to_string()))?;
+        let head = ObjectId::from_hex(&meta.head)
+            .map_err(|_| CoreError::CorruptRef("invalid packed head".to_owned()))?;
+
+        fs::create_dir_all(&root)?;
+        let mut nested = Repository::init_named(
+            &root,
+            sideline::SIDELINE_DIR,
+            self.config.user.name.clone(),
+            self.config.user.email.clone(),
+        )?;
+        copy_dir_all(
+            &sideline::pack_dir(&self.metro_dir, &entry.id).join("objects"),
+            &nested.metro_dir().join("objects"),
+        )?;
+        nested.refs().write(
+            Some(Ref::UNBORN),
+            Ref {
+                head,
+                generation: meta.generation,
+            },
+        )?;
+        nested.set_sideline_id(meta.sideline_id)?;
+        nested.rebuild_index_from_head()?;
+        let _ = crate::audit::record(&self.metro_dir, "sideline.restore", head);
+        Ok(entry)
     }
 
     /// Update the parent's Mount head to the sideline's current HEAD.
@@ -2329,6 +2407,28 @@ mod tests {
     }
 
     #[test]
+    fn restore_sideline_from_pack() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        let entry = repo.add_sideline("sub").unwrap();
+        repo.pack_sideline("sub").unwrap();
+
+        let nested_before = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        let head = nested_before.head().unwrap();
+        drop(nested_before);
+        fs::remove_dir_all(dir.0.join("sub").join(".metro_sideline")).unwrap();
+
+        repo.restore_sideline("sub").unwrap();
+        let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        assert_eq!(nested.sideline_id().unwrap(), entry.id);
+        assert_eq!(nested.head().unwrap(), head);
+        assert!(nested.fsck().unwrap().ok());
+    }
+
+    #[test]
     fn branchline_forks_sidelines() {
         let dir = TestDir::new();
         let mut repo = init(&dir);
@@ -2343,6 +2443,11 @@ mod tests {
         assert!(branch_dir.join("sub/a.txt").is_file());
 
         let fork = Repository::open_named(branch_dir.join("sub"), ".metro_sideline").unwrap();
+        let fork_id = fork.sideline_id().unwrap();
+        assert!(
+            fork_id.contains('-'),
+            "fork id should be composite: {fork_id}"
+        );
         fs::write(branch_dir.join("sub/b.txt"), b"two\n").unwrap();
         fork.add_paths(&["b.txt".to_owned()]).unwrap();
         let fork_head = fork.commit("fork").unwrap();

@@ -27,4 +27,4 @@ pub use index::{Index, IndexEntry};
 pub use line::{LineMeta, LineStore};
 pub use refs::Ref;
 pub use repository::{ChangeKind, LogEntry, Repository, Status, StatusEntry};
-pub use sideline::{SidelineEntry, Sidelines};
+pub use sideline::{PackMeta, SidelineEntry, Sidelines};
