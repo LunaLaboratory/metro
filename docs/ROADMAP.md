@@ -131,7 +131,7 @@
 - chunking（content-defined chunk、chunklist object）。**実装済み（2026-11-07）**
 - pack / 圧縮の改善
 - GC（tombstone を root、未到達 object 削除）。**`metro gc [--dry-run]` 実装済み（2026-11-07）**
-- 100k files / 10 GB の bench
+- 100k files / 10 GB の bench。**計測済み（2026-11-07、`PERF-2026-11-07-100k.md`）。status 1.3 s / commit 2.4 s / 初回 add 792 s。stretch 目標は未達**
 - `max_path_bytes` の config 貫通。**実装済み（2026-11-07）**
 
 完了条件:

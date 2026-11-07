@@ -1039,6 +1039,13 @@ impl Repository {
                 },
             ));
         }
+        if let Some(existing) = index.entries().iter().find(|entry| entry.path == relative) {
+            if metadata_matches_entry(existing, &metadata, index.written_at_ns)
+                && file_mode(&metadata) == existing.mode
+            {
+                return Ok(existing.clone());
+            }
+        }
         let contents = fs::read(&full)?;
         let (blob_id, flags) = if contents.len() as u64 >= metro_domain::CHUNK_THRESHOLD_BYTES {
             (crate::chunk::chunk_and_store(&self.store, &contents)?, 1)
@@ -1115,9 +1122,19 @@ impl Repository {
             let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
             match fs::symlink_metadata(&full) {
                 Ok(metadata) if metadata.is_file() => {
-                    if self.hash_worktree_entry(&full, entry.is_chunked())? != entry.blob_id
-                        || file_mode(&metadata) != entry.mode
-                    {
+                    if file_mode(&metadata) != entry.mode {
+                        unstaged.push(StatusEntry {
+                            path: entry.path.clone(),
+                            kind: ChangeKind::Modified,
+                        });
+                        continue;
+                    }
+                    // Stat cache: an unchanged size/mtime/ctime is trusted
+                    // unless the timestamp is as new as the index itself.
+                    if metadata_matches_entry(entry, &metadata, index.written_at_ns) {
+                        continue;
+                    }
+                    if self.hash_worktree_entry(&full, entry.is_chunked())? != entry.blob_id {
                         unstaged.push(StatusEntry {
                             path: entry.path.clone(),
                             kind: ChangeKind::Modified,
@@ -2013,6 +2030,18 @@ impl Repository {
     fn line_dir(&self) -> PathBuf {
         self.metro_dir.join("lines").join(self.line_id.to_hex())
     }
+}
+
+fn metadata_matches_entry(
+    entry: &IndexEntry,
+    metadata: &fs::Metadata,
+    index_written_at_ns: i64,
+) -> bool {
+    metadata.is_file()
+        && metadata.len() == entry.size
+        && metadata.modified().map(system_time_ns).unwrap_or(-1) == entry.mtime_ns
+        && metadata.created().map(system_time_ns).unwrap_or(-1) == entry.ctime_ns
+        && entry.mtime_ns < index_written_at_ns
 }
 
 fn path_under_mount(path: &str, mounts: &[MountEntry]) -> bool {

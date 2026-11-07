@@ -100,6 +100,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File projects\software\metro\scri
 | `F:\metro\operational\results` | 生 JSON + `summary.md` |
 | `F:\metro\operational\bin\metro.exe` | release バイナリ |
 | `F:\metro\perf\repo10k` | Windows 10k files repo |
+| `/home/nekomakura/metro-100k/repo` | WSL ext4 100k files bench repo |
+| `F:\metro\perf\bench100k.sh` | 100k bench スクリプト |
 | `F:\metro\perf\10k_perf.ps1` | 10k 計測 |
 | `F:\metro\perf\wsl10k.sh` | WSL ext4 10k 計測 |
 | `F:\metro\vm` | VM crash スクリプト、QEMU イメージ、ログ |
