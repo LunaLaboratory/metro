@@ -54,7 +54,7 @@
 | ID | 内容 | 備考 |
 |---|---|---|
 | R5 | fault feature の release 分離 | v0.1.x は CI 検査済み（D5）。crate 分離は v0.2 |
-| R6 | `max_path_bytes` の config 貫通 | v0.1.x は 32,767 固定 + 非既定値拒否（完了）。貫通は v0.2.3（D8） |
+| R6 | `max_path_bytes` の config 貫通 | 完了（v0.2.3 で全経路に貫通） |
 | R10 | 100k files / repo 全体の fuzz | decode fuzz は完了（`metro-fuzz`、1M 回）。100k は v0.2.3 |
 | — | branch / merge / remote / tag / team features | v0.2 / v0.3 |
 

@@ -41,7 +41,7 @@
 | R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 完了 |
 | R4 | 非 UTF-8 argv は `args_os` + `UnsupportedPathEncoding` で拒否（M9） | 完了 |
 | R5 | fault hook の production 混入 | v0.1.x は CI 検査で防止（D5）。v0.2 で crate 分離 | 完了（v0.1.x） |
-| R6 | `max_path_bytes` は v0.1.x で 32,767 固定（非既定値は Config エラー）。貫通は v0.2.3（D8） | 完了（v0.1.x） |
+| R6 | `max_path_bytes` の config 貫通（1〜32,767 を index / tree / fsck / checkout で検査） | 完了 |
 | R7 | format の厳密性（timestamp 範囲、NUL、未ソート index、flags） | 完了 |
 | R8 | staged 変更がある checkout は拒否。`--force` で明示上書き可（D3/D3a 決定済み） | 完了 |
 | R9 | 性能: 10k files で status/commit 目標を達成（Windows 0.95s / 0.67s、WSL 0.15s / 0.53s） | 完了（10k） |
@@ -132,7 +132,7 @@
 - pack / 圧縮の改善
 - GC（tombstone を root、未到達 object 削除）。**`metro gc [--dry-run]` 実装済み（2026-11-07）**
 - 100k files / 10 GB の bench
-- `max_path_bytes` の config 貫通
+- `max_path_bytes` の config 貫通。**実装済み（2026-11-07）**
 
 完了条件:
 

@@ -231,7 +231,7 @@ email = "..."
 - `line_id` は 32 hex。v0.1 は 1 line。
 - `durability.mode` は v0.1 では `critical` のみ。`none` / `all` は v0.2。
 - `max_object_size` の上限は 4 GiB - 1。既定 1 GiB。
-- `max_path_bytes` は v0.1 では **32,767 固定**。32,767 以外の値は `Config` エラー（D8）。値の貫通は v0.2.3。
+- `max_path_bytes` は 1〜32,767。index / tree / fsck / checkout の path 長検査に使う（D8、v0.2.3）。
 
 ---
 

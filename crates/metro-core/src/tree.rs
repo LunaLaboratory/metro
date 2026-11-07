@@ -35,9 +35,19 @@ pub fn write_tree_with_mounts(
     entries: &[IndexEntry],
     mounts: &[MountEntry],
 ) -> Result<ObjectId, CoreError> {
+    write_tree_with_limits(store, entries, mounts, MAX_PATH_BYTES)
+}
+
+/// Build a tree with an explicit path-length limit.
+pub fn write_tree_with_limits(
+    store: &ObjectStore,
+    entries: &[IndexEntry],
+    mounts: &[MountEntry],
+    max_path_bytes: usize,
+) -> Result<ObjectId, CoreError> {
     let mut root = BTreeMap::new();
     for entry in entries {
-        if entry.path.len() > MAX_PATH_BYTES {
+        if entry.path.len() > max_path_bytes {
             return Err(CoreError::InvalidPath(entry.path.clone()));
         }
         let components: Vec<&str> = entry.path.split('/').collect();
@@ -47,7 +57,7 @@ pub fn write_tree_with_mounts(
         insert(&mut root, &components, entry)?;
     }
     for mount in mounts {
-        if mount.path.len() > MAX_PATH_BYTES {
+        if mount.path.len() > max_path_bytes {
             return Err(CoreError::InvalidPath(mount.path.clone()));
         }
         let components: Vec<&str> = mount.path.split('/').collect();

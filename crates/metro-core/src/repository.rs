@@ -18,7 +18,7 @@ use crate::line::{self, LineMeta, LineStore};
 use crate::recovery::{self, IndexRecovery, IndexState, RefState};
 use crate::refs::{Ref, RefStore};
 use crate::sideline::{self, PackMeta, SidelineEntry, Sidelines};
-use crate::tree::{flatten_tree, flatten_tree_with_mounts, write_tree_with_mounts, MountEntry};
+use crate::tree::{flatten_tree, flatten_tree_with_mounts, write_tree_with_limits, MountEntry};
 use crate::worktree;
 
 static LINE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -844,7 +844,22 @@ impl Repository {
     }
 
     pub fn read_index(&self) -> Result<Index, CoreError> {
-        Index::read(&self.index_path(), self.line_id)
+        let index = Index::read(&self.index_path(), self.line_id)?;
+        self.check_index_limits(&index)?;
+        Ok(index)
+    }
+
+    fn check_index_limits(&self, index: &Index) -> Result<(), CoreError> {
+        for entry in index.entries() {
+            if entry.path.len() > self.config.max_path_bytes {
+                return Err(CoreError::CorruptIndex(format!(
+                    "path too long: {} bytes (max_path_bytes = {})",
+                    entry.path.len(),
+                    self.config.max_path_bytes
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn head_commit(&self) -> Result<Option<Commit>, CoreError> {
@@ -987,6 +1002,9 @@ impl Repository {
 
     fn stage_into_index(&self, index: &mut Index, relative: &str) -> Result<IndexEntry, CoreError> {
         validate_index_path(relative)?;
+        if relative.len() > self.config.max_path_bytes {
+            return Err(CoreError::InvalidPath(relative.to_owned()));
+        }
         let full = worktree::safe_worktree_path(&self.root, relative)?;
         let metadata = fs::symlink_metadata(&full)?;
         if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) {
@@ -1166,7 +1184,12 @@ impl Repository {
         {
             return Err(CoreError::NoChanges);
         }
-        let tree_id = write_tree_with_mounts(&self.store, index.entries(), &mounts)?;
+        let tree_id = write_tree_with_limits(
+            &self.store,
+            index.entries(),
+            &mounts,
+            self.config.max_path_bytes,
+        )?;
 
         let parents = if ref_state.head.is_zero() {
             Vec::new()
@@ -1432,6 +1455,9 @@ impl Repository {
 
         // ---------------------------------------------------------- preflight
         for entry in target_entries {
+            if entry.path.len() > self.config.max_path_bytes {
+                return Err(CoreError::InvalidPath(entry.path.clone()));
+            }
             if entry.mode == FileMode::Symlink {
                 return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
             }
@@ -1631,6 +1657,7 @@ impl Repository {
             &self.index_path(),
             &self.index_next_path(),
             self.line_id,
+            self.config.max_path_bytes,
         )
     }
 
@@ -1648,7 +1675,14 @@ impl Repository {
                 .map_err(|_| CoreError::CorruptRef(format!("invalid tombstone head for {id}")))?;
             tombstones.push((id, head));
         }
-        crate::fsck::run_all(&self.store, &self.metro_dir, &lines, &tags, &tombstones)
+        crate::fsck::run_all(
+            &self.store,
+            &self.metro_dir,
+            &lines,
+            &tags,
+            &tombstones,
+            self.config.max_path_bytes,
+        )
     }
 
     /// Bump the repository format to v2 (Mount / sideline support). Trees are
@@ -1687,7 +1721,8 @@ impl Repository {
             ));
         }
         let roots = self.gc_roots()?;
-        let reachable = crate::fsck::reachable_from(&self.store, &roots);
+        let reachable =
+            crate::fsck::reachable_from(&self.store, &roots, self.config.max_path_bytes);
         let all = self.store.list_object_ids()?;
         let scanned = all.len();
         let unreachable: Vec<ObjectId> = all
@@ -1825,7 +1860,10 @@ impl Repository {
         };
         let next = if self.index_next_path().is_file() {
             match Index::read(&self.index_next_path(), self.line_id) {
-                Ok(index) => Some(index),
+                Ok(index) => {
+                    self.check_index_limits(&index)?;
+                    Some(index)
+                }
                 Err(CoreError::CorruptIndex(_)) => {
                     remove_if_exists(&self.index_next_path())?;
                     let _ = crate::audit::record(
@@ -2584,6 +2622,46 @@ mod tests {
 
         assert!(central.store().exists(feature_head));
         assert!(central.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn max_path_bytes_limits_staging_and_index_reads() {
+        let dir = TestDir::new();
+        let _ = init(&dir);
+        let config_path = dir.0.join(".metro").join("config.toml");
+        let text = fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("max_path_bytes = 32767", "max_path_bytes = 8");
+        fs::write(&config_path, text).unwrap();
+        let repo = Repository::open(dir.0.as_path()).unwrap();
+        assert_eq!(repo.config().max_path_bytes, 8);
+
+        write(&dir, "longname.txt", "x\n");
+        assert!(matches!(
+            repo.add_paths(&["longname.txt".to_owned()]),
+            Err(CoreError::InvalidPath(_))
+        ));
+
+        let index = Index::new(
+            repo.line_id(),
+            ObjectId::ZERO,
+            0,
+            0,
+            vec![IndexEntry::new(
+                "longname.txt",
+                FileMode::Regular,
+                ObjectId::ZERO,
+                1,
+                0,
+                0,
+                [0; 24],
+                0,
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        index.write(&repo.index_path()).unwrap();
+        assert!(matches!(repo.read_index(), Err(CoreError::CorruptIndex(_))));
     }
 
     #[test]

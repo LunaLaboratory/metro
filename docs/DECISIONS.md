@@ -93,10 +93,9 @@
 - 選択肢:
   - (a) config 値を index / tree / fsck に貫通させる
   - (b) config から削除し、32,767 固定を明記
-- **決定**: **(a)**。貫通は v0.2.3 で行う。
-  - v0.1.x: **32,767 固定**。config の `max_path_bytes` が 32,767 以外なら `Config` エラーにする（黙って無視しない）。
-  - v0.2.3: config 値を index / tree / fsck / checkout に貫通させる。上限は 32,767。
-- 実装（v0.1.x）: `RepoConfig::validate` で非既定値を拒否。テスト追加。
+- **決定**: **(a)**。貫通は v0.2.3 で完了。
+  - 1〜32,767 の `max_path_bytes` を index / tree / fsck / checkout で検査する。
+- **実施状況（2026-11-07）**: v0.2.3 で config 値を index / tree / fsck / checkout に貫通。1〜32,767 を許可し、`Index::read` / add / commit / checkout / fsck が `max_path_bytes` を検査する。
 - 完了条件（v0.2.3）: `max_path_bytes = 4096` の repo で 4,097 バイトの path が add / tree / fsck で拒否され、4,096 バイトは通る。
 
 ---

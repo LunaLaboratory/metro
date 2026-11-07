@@ -44,6 +44,7 @@ pub fn run(
     index_path: &Path,
     index_next_path: &Path,
     line_id: LineId,
+    max_path_bytes: usize,
 ) -> Result<FsckReport, CoreError> {
     let mut report = FsckReport::default();
 
@@ -97,6 +98,7 @@ pub fn run(
         walk_commit(
             store,
             reference.head,
+            max_path_bytes,
             &mut report,
             &mut reachable,
             &mut visited,
@@ -146,11 +148,10 @@ pub fn run(
     Ok(report)
 }
 
-const MAX_PATH_BYTES: usize = 32_767;
-
 fn walk_commit(
     store: &ObjectStore,
     root: ObjectId,
+    max_path_bytes: usize,
     report: &mut FsckReport,
     reachable: &mut BTreeSet<ObjectId>,
     visited: &mut HashSet<ObjectId>,
@@ -165,7 +166,16 @@ fn walk_commit(
         match store.read(id) {
             Ok(Object::Commit(commit)) => {
                 reachable.insert(id);
-                walk_tree(store, commit.tree(), "", 0, report, reachable, visited);
+                walk_tree(
+                    store,
+                    commit.tree(),
+                    "",
+                    0,
+                    max_path_bytes,
+                    report,
+                    reachable,
+                    visited,
+                );
                 for parent in commit.parents() {
                     if !visited.contains(parent) {
                         pending.push(*parent);
@@ -181,11 +191,13 @@ fn walk_commit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_tree(
     store: &ObjectStore,
     id: ObjectId,
     prefix: &str,
     depth: usize,
+    max_path_bytes: usize,
     report: &mut FsckReport,
     reachable: &mut BTreeSet<ObjectId>,
     visited: &mut HashSet<ObjectId>,
@@ -206,7 +218,7 @@ fn walk_tree(
                 } else {
                     format!("{prefix}/{}", entry.name)
                 };
-                if path.len() > MAX_PATH_BYTES {
+                if path.len() > max_path_bytes {
                     report.error("path_too_long", format!("{path}: {} bytes", path.len()));
                     continue;
                 }
@@ -216,6 +228,7 @@ fn walk_tree(
                         entry.id,
                         &path,
                         depth + 1,
+                        max_path_bytes,
                         report,
                         reachable,
                         visited,
@@ -253,6 +266,7 @@ pub fn run_all(
     lines: &[(LineId, String)],
     tags: &[(String, ObjectId)],
     tombstones: &[(String, ObjectId)],
+    max_path_bytes: usize,
 ) -> Result<FsckReport, CoreError> {
     let mut merged = FsckReport::default();
     let mut warnings = BTreeSet::new();
@@ -261,7 +275,15 @@ pub fn run_all(
         let refs = RefStore::new(metro_dir, *id);
         let index_path = metro_dir.join("lines").join(id.to_hex()).join("index");
         let index_next_path = metro_dir.join("lines").join(id.to_hex()).join("index.next");
-        let report = run(store, &refs, metro_dir, &index_path, &index_next_path, *id)?;
+        let report = run(
+            store,
+            &refs,
+            metro_dir,
+            &index_path,
+            &index_next_path,
+            *id,
+            max_path_bytes,
+        )?;
         for issue in report.errors {
             merged.errors.push(FsckIssue {
                 code: issue.code,
@@ -311,6 +333,7 @@ pub fn run_all(
                 walk_commit(
                     store,
                     reference.head,
+                    max_path_bytes,
                     &mut ignored,
                     &mut reachable,
                     &mut visited,
@@ -320,7 +343,14 @@ pub fn run_all(
     }
     for (_, head) in tags.iter().chain(tombstones.iter()) {
         if !head.is_zero() {
-            walk_commit(store, *head, &mut ignored, &mut reachable, &mut visited);
+            walk_commit(
+                store,
+                *head,
+                max_path_bytes,
+                &mut ignored,
+                &mut reachable,
+                &mut visited,
+            );
         }
     }
     for id in store.list_object_ids()? {
@@ -335,13 +365,24 @@ pub fn run_all(
 
 /// Collect every object reachable from `roots` (commits, trees, blobs).
 /// Missing objects are ignored; callers should run `fsck` first.
-pub fn reachable_from(store: &ObjectStore, roots: &[ObjectId]) -> BTreeSet<ObjectId> {
+pub fn reachable_from(
+    store: &ObjectStore,
+    roots: &[ObjectId],
+    max_path_bytes: usize,
+) -> BTreeSet<ObjectId> {
     let mut report = FsckReport::default();
     let mut reachable = BTreeSet::new();
     let mut visited = HashSet::new();
     for root in roots {
         if !root.is_zero() {
-            walk_commit(store, *root, &mut report, &mut reachable, &mut visited);
+            walk_commit(
+                store,
+                *root,
+                max_path_bytes,
+                &mut report,
+                &mut reachable,
+                &mut visited,
+            );
         }
     }
     reachable
