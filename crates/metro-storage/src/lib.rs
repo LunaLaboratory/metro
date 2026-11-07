@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fs4::fs_std::FileExt;
-use metro_domain::{Object, ObjectId};
+use metro_domain::{Object, ObjectId, ObjectType};
 use metro_format::{
     decode_header, decode_object, encode_object, object_id, verify_object_id, FormatError,
     HEADER_LEN,
@@ -113,6 +113,21 @@ impl ObjectStore {
 
     pub fn exists(&self, id: ObjectId) -> bool {
         self.object_path(id).is_file()
+    }
+
+    /// Read only the header and return the object type.
+    pub fn object_type(&self, id: ObjectId) -> Result<ObjectType, StorageError> {
+        let path = self.object_path(id);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StorageError::ObjectNotFound(id))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut header = [0u8; HEADER_LEN];
+        file.read_exact(&mut header)?;
+        Ok(decode_header(&header, self.max_object_size)?.object_type)
     }
 
     /// List all object IDs with valid `objects/<2 hex>/<62 hex>` names.

@@ -16,9 +16,15 @@ pub struct MountEntry {
 
 #[derive(Clone, Debug)]
 enum Node {
-    File { mode: FileMode, id: ObjectId },
+    File {
+        mode: FileMode,
+        id: ObjectId,
+        kind: TreeEntryKind,
+    },
     Dir(BTreeMap<String, Node>),
-    Mount { head: ObjectId },
+    Mount {
+        head: ObjectId,
+    },
 }
 
 /// Build a nested tree from index entries and write it to the object store.
@@ -86,6 +92,11 @@ fn insert(
             Node::File {
                 mode: entry.mode,
                 id: entry.blob_id,
+                kind: if entry.is_chunked() {
+                    TreeEntryKind::ChunkList
+                } else {
+                    TreeEntryKind::Blob
+                },
             },
         );
         return Ok(());
@@ -136,12 +147,9 @@ fn write_dir(
     let mut entries = Vec::with_capacity(children.len());
     for (name, node) in children {
         match node {
-            Node::File { mode, id } => entries.push(TreeEntry::new(
-                name.clone(),
-                *mode,
-                TreeEntryKind::Blob,
-                *id,
-            )?),
+            Node::File { mode, id, kind } => {
+                entries.push(TreeEntry::new(name.clone(), *mode, *kind, *id)?)
+            }
             Node::Dir(children) => {
                 let id = write_dir(store, children, depth + 1)?;
                 entries.push(TreeEntry::new(
@@ -224,6 +232,9 @@ fn flatten_tree_at(
         match entry.kind {
             TreeEntryKind::Blob => out.push(IndexEntry::new(
                 path, entry.mode, entry.id, 0, 0, 0, [0; 24], 0,
+            )?),
+            TreeEntryKind::ChunkList => out.push(IndexEntry::new(
+                path, entry.mode, entry.id, 0, 0, 0, [0; 24], 1,
             )?),
             TreeEntryKind::Tree => flatten_tree_at(store, entry.id, &path, depth + 1, out, mounts)?,
             TreeEntryKind::Mount => mounts.push(MountEntry {

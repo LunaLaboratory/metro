@@ -1535,6 +1535,7 @@ fn cmd_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
                                 metro_domain::TreeEntryKind::Blob => "blob",
                                 metro_domain::TreeEntryKind::Tree => "tree",
                                 metro_domain::TreeEntryKind::Mount => "mount",
+                                metro_domain::TreeEntryKind::ChunkList => "chunklist",
                             },
                             json_string(&entry.id.to_string())
                         )
@@ -1555,6 +1556,7 @@ fn cmd_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
                             metro_domain::TreeEntryKind::Blob => "blob",
                             metro_domain::TreeEntryKind::Tree => "tree",
                             metro_domain::TreeEntryKind::Mount => "mount",
+                            metro_domain::TreeEntryKind::ChunkList => "chunklist",
                         },
                         entry.name
                     );
@@ -1573,6 +1575,23 @@ fn cmd_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 println!("blob {id} ({} bytes, binary)", bytes.len());
             } else {
                 print!("{}", String::from_utf8_lossy(bytes));
+            }
+        }
+        Object::ChunkList(list) => {
+            let bytes = repo.blob_bytes(id)?;
+            if json {
+                println!(
+                    "{{\"type\":\"chunklist\",\"id\":{},\"size\":{},\"chunks\":{}}}",
+                    json_string(&id.to_string()),
+                    bytes.len(),
+                    list.chunks().len()
+                );
+            } else {
+                println!(
+                    "chunklist {id} ({} bytes, {} chunks)",
+                    bytes.len(),
+                    list.chunks().len()
+                );
             }
         }
     }

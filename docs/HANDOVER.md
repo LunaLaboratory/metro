@@ -41,7 +41,7 @@
 
 ### 検証済み
 
-- workspace **125 tests**、fault **81 tests**（Windows）
+- workspace **171 tests**、fault **112 tests**（Windows）
 - WSL2 Ubuntu 24.04 / ext4 でも同じテストが通る（`scripts/ci-wsl.ps1`）
 - 10k files: status 0.95 s（Windows）/ 0.15 s（WSL）、commit 0.67 s / 0.53 s
 - 並列 120 commit / 120 add / 720 read、実プロセス kill 12 回、`.metro` 破壊 7 種（`STRESS-TEST-2026-11-04.md`）

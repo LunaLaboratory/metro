@@ -130,8 +130,9 @@ id:   ObjectId
 - 重複 name は拒否する。
 - `kind=3..15` は予約。v0.1 の reader は未知 kind を `UnsupportedTreeEntryKind` として拒否する。
 - **v2**: `kind=3` を Mount として扱う。Mount は `mode=040000`、`id` は sideline の head commit。v1 の reader は kind=3 を拒否する。
+- **v2**: `kind=4` を ChunkList として扱う。`id` は chunk list object（type=5）。v1 の reader は kind=4 を拒否する。
 - Mount の sideline id は tree に含めない（`sidelines.toml` で管理。v0.3 で tree に追加する余地を残す）。
-- tree は Mount を含む場合のみ version 2 で書く。それ以外は v1。
+- tree は Mount / ChunkList を含む場合のみ version 2 で書く。それ以外は v1。
 - `mode` は blob が 100644 / 100755 / 120000、tree が 040000。kind と mode の組み合わせが不正なら `InvalidTreeEntryMode`。
 - tree の深さは最大 1024。
 - tree の総 path 長は `max_path_bytes`（既定 32,767）以下。
@@ -142,6 +143,19 @@ id:   ObjectId
 - v0.1 は chunking を行わない。
 - `payload_len` は `max_object_size` 以下。
 - 大きいファイルは v0.2 の chunklist（type=5）で扱う。
+
+### 3.7 ChunkList（v2）
+
+```text
+chunk_count: u32
+chunks:      [ObjectId; chunk_count] + [u64 length; chunk_count]
+```
+
+- `type=5`、version=2。
+- 各 chunk は Blob（type=3）。length は chunk のバイト数。
+- chunk 境界は gear hash の content-defined chunking。min 64 KiB、avg 256 KiB、max 1 MiB。
+- 1 MiB 以上のファイルは ChunkList として保存し、tree では `kind=4` で参照する。
+- `chunk_count` は 1〜1,000,000。空の ChunkList は不正。
 
 ---
 

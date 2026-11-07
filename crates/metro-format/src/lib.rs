@@ -6,8 +6,8 @@
 //! `docs/FORMAT.md`. It does not touch the filesystem or compress payloads.
 
 use metro_domain::{
-    Blob, Commit, DomainError, FileMode, Identity, LineId, Object, ObjectId, ObjectType, Tree,
-    TreeEntry, TreeEntryKind, MAX_TREE_ENTRIES,
+    Blob, ChunkList, ChunkRef, Commit, DomainError, FileMode, Identity, LineId, Object, ObjectId,
+    ObjectType, Tree, TreeEntry, TreeEntryKind, MAX_CHUNKS, MAX_TREE_ENTRIES,
 };
 
 pub const MAGIC: &[u8; 9] = b"METROOBJ\0";
@@ -141,13 +141,13 @@ pub fn encode_object(object: &Object) -> Result<Vec<u8>, FormatError> {
     })?;
     let version = match object {
         Object::Tree(tree)
-            if tree
-                .entries()
-                .iter()
-                .any(|entry| entry.kind == TreeEntryKind::Mount) =>
+            if tree.entries().iter().any(|entry| {
+                entry.kind == TreeEntryKind::Mount || entry.kind == TreeEntryKind::ChunkList
+            }) =>
         {
             TREE_FORMAT_VERSION
         }
+        Object::ChunkList(_) => TREE_FORMAT_VERSION,
         _ => FORMAT_VERSION,
     };
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
@@ -175,6 +175,7 @@ pub fn decode_header(bytes: &[u8], max_object_size: u32) -> Result<ObjectHeader,
     let version = bytes[MAGIC.len() + 1];
     let supported = match object_type {
         ObjectType::Tree => version == FORMAT_VERSION || version == TREE_FORMAT_VERSION,
+        ObjectType::ChunkList => version == TREE_FORMAT_VERSION,
         _ => version == FORMAT_VERSION,
     };
     if !supported {
@@ -236,6 +237,13 @@ fn encode_payload(object: &Object) -> Vec<u8> {
             }
         }
         Object::Blob(blob) => writer.put_bytes(blob.bytes()),
+        Object::ChunkList(list) => {
+            writer.put_u32(list.chunks().len() as u32);
+            for chunk in list.chunks() {
+                writer.put_object_id(chunk.id);
+                writer.put_u64(chunk.len);
+            }
+        }
     }
     writer.into_inner()
 }
@@ -289,15 +297,38 @@ fn decode_payload(
                 let name = reader.read_string()?;
                 let mode = FileMode::from_u32(reader.read_u32()?)?;
                 let kind = TreeEntryKind::from_u8(reader.read_u8()?)?;
-                if kind == TreeEntryKind::Mount && version < TREE_FORMAT_VERSION {
+                if version < TREE_FORMAT_VERSION
+                    && matches!(kind, TreeEntryKind::Mount | TreeEntryKind::ChunkList)
+                {
                     return Err(FormatError::Domain(DomainError::UnsupportedTreeEntryKind(
-                        3,
+                        kind.as_u8(),
                     )));
                 }
                 let id = reader.read_object_id()?;
                 entries.push(TreeEntry::new(name, mode, kind, id)?);
             }
             Object::Tree(Tree::new(entries)?)
+        }
+        ObjectType::ChunkList => {
+            let count = reader.read_u32()? as usize;
+            if count == 0 || count > MAX_CHUNKS {
+                return Err(FormatError::Domain(DomainError::InvalidChunkList));
+            }
+            const MIN_CHUNK_ENTRY: usize = 32 + 8;
+            let needed = count.saturating_mul(MIN_CHUNK_ENTRY);
+            if needed > reader.remaining() {
+                return Err(FormatError::TooShort {
+                    need: needed,
+                    got: reader.remaining(),
+                });
+            }
+            let mut chunks = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = reader.read_object_id()?;
+                let len = reader.read_u64()?;
+                chunks.push(ChunkRef { id, len });
+            }
+            Object::ChunkList(ChunkList::new(chunks)?)
         }
         ObjectType::Blob => {
             let bytes = reader.read_bytes(payload.len())?;
@@ -335,6 +366,10 @@ impl Writer {
     }
 
     fn put_i64(&mut self, value: i64) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(&mut self, value: u64) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
@@ -420,6 +455,13 @@ impl<'a> Reader<'a> {
     fn read_i64(&mut self) -> Result<i64, FormatError> {
         let bytes = self.read_bytes(8)?;
         Ok(i64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, FormatError> {
+        let bytes = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]))
     }

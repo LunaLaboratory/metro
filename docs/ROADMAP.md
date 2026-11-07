@@ -128,7 +128,7 @@
 
 #### v0.2.3 規模
 
-- chunking（content-defined chunk、chunklist object）
+- chunking（content-defined chunk、chunklist object）。**実装済み（2026-11-07）**
 - pack / 圧縮の改善
 - GC（tombstone を root、未到達 object 削除）。**`metro gc [--dry-run]` 実装済み（2026-11-07）**
 - 100k files / 10 GB の bench

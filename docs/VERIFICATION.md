@@ -307,11 +307,11 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 
 ### 10.4 レビュー後の検証
 
-- `cargo test --workspace --locked`: 125 tests
-- `cargo test -p metro-core --features fault --locked`: 81 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
+- `cargo test --workspace --locked`: 171 tests
+- `cargo test -p metro-core --features fault --locked`: 112 tests（in-process 8 境界 + 実プロセス 8 境界 + add + 状態/型検査）
 - `cargo run --release -p metro-fuzz -- 1000000`: OK（object / index / ref decode、panic / OOM なし）
 - `cargo clippy --workspace --all-targets -- -D warnings`: OK
-- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、長い commit 親チェーンの fsck、負の timestamp / NUL / 未ソート index / flags、巨大 entry_count の事前拒否、prefix 衝突の解消、ref 欠落の検出、壊れた index の recover、JSON 出力。
+- 追加テスト: symlink escape（Unix）、case collision の非破壊 checkout（Windows）、file↔dir 遷移、ref→blob の fsck 検出、壊れた index.next の回復、rebuild 後の index.next 削除、mode-only 変更、空 tree commit、cwd 相対 add、lock-timeout の拒否、非 UTF-8 argv、長い commit 親チェーンの fsck、負の timestamp / NUL / 未ソート index / flags、巨大 entry_count の事前拒否、prefix 衝突の解消、ref 欠落の検出、壊れた index の recover、chunking の roundtrip / gc、JSON 出力。
 
 ### 10.5 D1 電源断試験で発見した不具合
 

@@ -6,6 +6,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod audit;
 pub mod branchline;
+pub mod chunk;
 pub mod config;
 pub mod diff;
 pub mod error;

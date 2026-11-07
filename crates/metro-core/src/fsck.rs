@@ -109,10 +109,14 @@ pub fn run(
             Ok(Object::Blob(_)) => {
                 reachable.insert(entry.blob_id);
             }
+            Ok(Object::ChunkList(list)) => {
+                reachable.insert(entry.blob_id);
+                collect_chunklist(store, &list, &entry.path, &mut report, &mut reachable);
+            }
             Ok(other) => report.error(
                 "index_entry_type",
                 format!(
-                    "index entry {} points to {:?}, expected blob",
+                    "index entry {} points to {:?}, expected blob or chunk list",
                     entry.path,
                     other.object_type()
                 ),
@@ -146,6 +150,34 @@ pub fn run(
     }
 
     Ok(report)
+}
+
+fn collect_chunklist(
+    store: &ObjectStore,
+    list: &metro_domain::ChunkList,
+    path: &str,
+    report: &mut FsckReport,
+    reachable: &mut BTreeSet<ObjectId>,
+) {
+    for chunk in list.chunks() {
+        match store.read(chunk.id) {
+            Ok(Object::Blob(blob)) => {
+                if blob.bytes().len() as u64 != chunk.len {
+                    report.error(
+                        "chunk_length",
+                        format!("{path}: chunk {} has an unexpected length", chunk.id),
+                    );
+                } else {
+                    reachable.insert(chunk.id);
+                }
+            }
+            Ok(other) => report.error(
+                "chunk_type",
+                format!("{path}: chunk {} is {:?}", chunk.id, other.object_type()),
+            ),
+            Err(error) => report.error("object", format!("{path}: {error}")),
+        }
+    }
 }
 
 fn walk_commit(
@@ -249,6 +281,17 @@ fn walk_tree(
                         // sideline merge, so only record the head here.
                         reachable.insert(entry.id);
                     }
+                    TreeEntryKind::ChunkList => match store.read(entry.id) {
+                        Ok(Object::ChunkList(list)) => {
+                            reachable.insert(entry.id);
+                            collect_chunklist(store, &list, &path, report, reachable);
+                        }
+                        Ok(other) => report.error(
+                            "tree_entry_type",
+                            format!("{path}: expected chunk list, got {:?}", other.object_type()),
+                        ),
+                        Err(error) => report.error("object", format!("{path}: {error}")),
+                    },
                 }
             }
         }

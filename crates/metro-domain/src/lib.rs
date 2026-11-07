@@ -148,6 +148,7 @@ pub enum ObjectType {
     Commit = 1,
     Tree = 2,
     Blob = 3,
+    ChunkList = 5,
 }
 
 impl ObjectType {
@@ -160,6 +161,7 @@ impl ObjectType {
             1 => Ok(Self::Commit),
             2 => Ok(Self::Tree),
             3 => Ok(Self::Blob),
+            5 => Ok(Self::ChunkList),
             other => Err(DomainError::UnsupportedObjectType(other)),
         }
     }
@@ -196,6 +198,7 @@ pub enum TreeEntryKind {
     Blob = 1,
     Tree = 2,
     Mount = 3,
+    ChunkList = 4,
 }
 
 impl TreeEntryKind {
@@ -208,6 +211,7 @@ impl TreeEntryKind {
             1 => Ok(Self::Blob),
             2 => Ok(Self::Tree),
             3 => Ok(Self::Mount),
+            4 => Ok(Self::ChunkList),
             other => Err(DomainError::UnsupportedTreeEntryKind(other)),
         }
     }
@@ -235,6 +239,10 @@ impl TreeEntry {
             (TreeEntryKind::Tree, _) => return Err(DomainError::InvalidTreeEntryMode),
             (TreeEntryKind::Mount, FileMode::Directory) => {}
             (TreeEntryKind::Mount, _) => return Err(DomainError::InvalidTreeEntryMode),
+            (TreeEntryKind::ChunkList, FileMode::Directory) => {
+                return Err(DomainError::InvalidTreeEntryMode)
+            }
+            (TreeEntryKind::ChunkList, _) => {}
             (TreeEntryKind::Blob, FileMode::Directory) => {
                 return Err(DomainError::InvalidTreeEntryMode)
             }
@@ -455,11 +463,53 @@ impl Blob {
     }
 }
 
+pub const MAX_CHUNKS: usize = 1_000_000;
+pub const CHUNK_MIN_BYTES: usize = 64 * 1024;
+pub const CHUNK_AVG_BYTES: usize = 256 * 1024;
+pub const CHUNK_MAX_BYTES: usize = 1024 * 1024;
+/// Files at or above this size are stored as a chunk list.
+pub const CHUNK_THRESHOLD_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkRef {
+    pub id: ObjectId,
+    pub len: u64,
+}
+
+/// A large file split into content-defined chunks (blob objects).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkList {
+    chunks: Vec<ChunkRef>,
+}
+
+impl ChunkList {
+    pub fn new(chunks: Vec<ChunkRef>) -> Result<Self, DomainError> {
+        if chunks.is_empty() || chunks.len() > MAX_CHUNKS {
+            return Err(DomainError::InvalidChunkList);
+        }
+        for chunk in &chunks {
+            if chunk.len == 0 || chunk.len > CHUNK_MAX_BYTES as u64 {
+                return Err(DomainError::InvalidChunkList);
+            }
+        }
+        Ok(Self { chunks })
+    }
+
+    pub fn chunks(&self) -> &[ChunkRef] {
+        &self.chunks
+    }
+
+    pub fn total_len(&self) -> u64 {
+        self.chunks.iter().map(|chunk| chunk.len).sum()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Object {
     Commit(Commit),
     Tree(Tree),
     Blob(Blob),
+    ChunkList(ChunkList),
 }
 
 impl Object {
@@ -468,6 +518,7 @@ impl Object {
             Self::Commit(_) => ObjectType::Commit,
             Self::Tree(_) => ObjectType::Tree,
             Self::Blob(_) => ObjectType::Blob,
+            Self::ChunkList(_) => ObjectType::ChunkList,
         }
     }
 }
@@ -486,6 +537,7 @@ pub enum DomainError {
     MessageTooLong(usize),
     InvalidTimestamp(i64),
     NulInString,
+    InvalidChunkList,
     InvalidObjectIdHex,
     InvalidLineIdHex,
 }
@@ -511,6 +563,7 @@ impl fmt::Display for DomainError {
             Self::MessageTooLong(value) => write!(f, "message too long: {value} bytes"),
             Self::InvalidTimestamp(value) => write!(f, "invalid timestamp: {value}"),
             Self::NulInString => f.write_str("string contains NUL"),
+            Self::InvalidChunkList => f.write_str("invalid chunk list"),
             Self::InvalidObjectIdHex => f.write_str("invalid object id hex"),
             Self::InvalidLineIdHex => f.write_str("invalid line id hex"),
         }

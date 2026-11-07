@@ -877,8 +877,9 @@ impl Repository {
     pub fn blob_bytes(&self, id: ObjectId) -> Result<Vec<u8>, CoreError> {
         match self.store.read(id)? {
             Object::Blob(blob) => Ok(blob.into_bytes()),
+            Object::ChunkList(list) => crate::chunk::assemble(&self.store, &list),
             other => Err(CoreError::CorruptRef(format!(
-                "expected blob, got {:?}: {id}",
+                "expected blob or chunk list, got {:?}: {id}",
                 other.object_type()
             ))),
         }
@@ -908,6 +909,23 @@ impl Repository {
         })?;
         let mut file = fs::File::open(path)?;
         Ok(metro_format::hash_blob_stream(&mut file, payload_len)?)
+    }
+
+    fn hash_worktree_entry(&self, path: &Path, chunked: bool) -> Result<ObjectId, CoreError> {
+        if !chunked {
+            return self.hash_worktree_file(path);
+        }
+        let metadata = fs::metadata(path)?;
+        if metadata.len() > u64::from(self.store.max_object_size()) {
+            return Err(CoreError::Storage(
+                metro_storage::StorageError::PayloadTooLarge {
+                    len: metadata.len() as usize,
+                    max: self.store.max_object_size() as usize,
+                },
+            ));
+        }
+        let bytes = fs::read(path)?;
+        crate::chunk::hash_chunked(&bytes)
     }
 
     // ---------------------------------------------------------------- staging
@@ -1022,7 +1040,11 @@ impl Repository {
             ));
         }
         let contents = fs::read(&full)?;
-        let blob_id = self.store.write(&Object::Blob(Blob::new(contents)))?;
+        let (blob_id, flags) = if contents.len() as u64 >= metro_domain::CHUNK_THRESHOLD_BYTES {
+            (crate::chunk::chunk_and_store(&self.store, &contents)?, 1)
+        } else {
+            (self.store.write(&Object::Blob(Blob::new(contents)))?, 0)
+        };
         let entry = IndexEntry::new(
             relative,
             file_mode(&metadata),
@@ -1031,7 +1053,7 @@ impl Repository {
             metadata.modified().map(system_time_ns).unwrap_or(0),
             metadata.created().map(system_time_ns).unwrap_or(0),
             [0; 24],
-            0,
+            flags,
         )?;
         index.upsert(entry.clone());
         Ok(entry)
@@ -1093,7 +1115,7 @@ impl Repository {
             let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
             match fs::symlink_metadata(&full) {
                 Ok(metadata) if metadata.is_file() => {
-                    if self.hash_worktree_file(&full)? != entry.blob_id
+                    if self.hash_worktree_entry(&full, entry.is_chunked())? != entry.blob_id
                         || file_mode(&metadata) != entry.mode
                     {
                         unstaged.push(StatusEntry {
@@ -1481,7 +1503,9 @@ impl Repository {
                         match index_map.get(prefix.as_str()) {
                             Some(previous) => {
                                 if !force
-                                    && self.hash_worktree_file(&prefix_path)? != previous.blob_id
+                                    && self
+                                        .hash_worktree_entry(&prefix_path, previous.is_chunked())?
+                                        != previous.blob_id
                                 {
                                     return Err(CoreError::DirtyWorktree(prefix.clone()));
                                 }
@@ -1501,10 +1525,14 @@ impl Repository {
                 }
                 Ok(metadata) if metadata.is_file() => {
                     if let Some(previous) = index_map.get(entry.path.as_str()) {
-                        if !force && self.hash_worktree_file(&full)? != previous.blob_id {
+                        if !force
+                            && self.hash_worktree_entry(&full, previous.is_chunked())?
+                                != previous.blob_id
+                        {
                             return Err(CoreError::DirtyWorktree(entry.path.clone()));
                         }
-                    } else if self.hash_worktree_file(&full)? != entry.blob_id {
+                    } else if self.hash_worktree_entry(&full, entry.is_chunked())? != entry.blob_id
+                    {
                         return Err(CoreError::UntrackedConflict(entry.path.clone()));
                     }
                 }
@@ -1519,7 +1547,9 @@ impl Repository {
                             Some(previous) => {
                                 let file_path = worktree::safe_worktree_path(&self.root, &file)?;
                                 if !force
-                                    && self.hash_worktree_file(&file_path)? != previous.blob_id
+                                    && self
+                                        .hash_worktree_entry(&file_path, previous.is_chunked())?
+                                        != previous.blob_id
                                 {
                                     return Err(CoreError::DirtyWorktree(file));
                                 }
@@ -1547,7 +1577,9 @@ impl Repository {
                     return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
                 }
                 Ok(metadata) if metadata.is_file() => {
-                    if !force && self.hash_worktree_file(&full)? != entry.blob_id {
+                    if !force
+                        && self.hash_worktree_entry(&full, entry.is_chunked())? != entry.blob_id
+                    {
                         return Err(CoreError::DirtyWorktree(entry.path.clone()));
                     }
                 }
@@ -1953,6 +1985,11 @@ impl Repository {
                     }
                 }
                 Object::Blob(_) => {}
+                Object::ChunkList(list) => {
+                    for chunk in list.chunks() {
+                        stack.push(chunk.id);
+                    }
+                }
                 Object::Commit(_) => {
                     return Err(CoreError::CorruptIndex(format!(
                         "tree points at a commit: {id}"
@@ -2662,6 +2699,35 @@ mod tests {
         .unwrap();
         index.write(&repo.index_path()).unwrap();
         assert!(matches!(repo.read_index(), Err(CoreError::CorruptIndex(_))));
+    }
+
+    #[test]
+    fn large_files_are_chunked_and_roundtrip() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        let data: Vec<u8> = (0..2 * 1024 * 1024)
+            .map(|index| (index * 31 % 251) as u8)
+            .collect();
+        fs::write(dir.0.join("big.bin"), &data).unwrap();
+        repo.add_paths(&["big.bin".to_owned()]).unwrap();
+        let entry = repo.read_index().unwrap().entries()[0].clone();
+        assert!(entry.is_chunked());
+        let commit_id = repo.commit("big").unwrap();
+        let commit = repo.head_commit().unwrap().unwrap();
+        let tree = match repo.store().read(commit.tree()).unwrap() {
+            Object::Tree(tree) => tree,
+            other => panic!("expected tree, got {other:?}"),
+        };
+        assert_eq!(tree.entries()[0].kind, TreeEntryKind::ChunkList);
+
+        fs::remove_file(dir.0.join("big.bin")).unwrap();
+        repo.checkout(&commit_id.to_string()).unwrap();
+        assert_eq!(fs::read(dir.0.join("big.bin")).unwrap(), data);
+        assert!(repo.status().unwrap().unstaged.is_empty());
+        assert!(repo.fsck().unwrap().ok());
+
+        repo.gc(false).unwrap();
+        assert!(repo.fsck().unwrap().ok());
     }
 
     #[test]

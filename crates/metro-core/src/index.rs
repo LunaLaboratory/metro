@@ -47,6 +47,11 @@ impl IndexEntry {
                 "directory is not an index entry: {path}"
             )));
         }
+        if flags & !1 != 0 {
+            return Err(CoreError::CorruptIndex(format!(
+                "unsupported flags: {flags} ({path})"
+            )));
+        }
         Ok(Self {
             path,
             mode,
@@ -57,6 +62,10 @@ impl IndexEntry {
             file_id,
             flags,
         })
+    }
+
+    pub fn is_chunked(&self) -> bool {
+        self.flags & 1 != 0
     }
 }
 
@@ -166,7 +175,7 @@ impl Index {
                 self.entries.len()
             )));
         }
-        if let Some(entry) = self.entries.iter().find(|entry| entry.flags != 0) {
+        if let Some(entry) = self.entries.iter().find(|entry| entry.flags & !1 != 0) {
             return Err(CoreError::CorruptIndex(format!(
                 "unsupported flags: {} ({})",
                 entry.flags, entry.path
@@ -252,7 +261,7 @@ impl Index {
             let mut file_id = [0u8; 24];
             file_id.copy_from_slice(reader.read_bytes(24)?);
             let flags = reader.read_u32()?;
-            if flags != 0 {
+            if flags & !1 != 0 {
                 return Err(CoreError::CorruptIndex(format!(
                     "unsupported flags: {flags} ({path})"
                 )));
@@ -611,7 +620,7 @@ mod tests {
     #[test]
     fn decode_rejects_nonzero_flags() {
         let mut flagged = entry("a.txt");
-        flagged.flags = 1;
+        flagged.flags = 2;
         let bytes = raw_index(&[flagged]);
         assert!(matches!(
             Index::decode(&bytes, LineId::ZERO),
@@ -669,7 +678,7 @@ mod tests {
     #[test]
     fn encode_rejects_nonzero_flags() {
         let mut flagged = entry("a.txt");
-        flagged.flags = 1;
+        flagged.flags = 2;
         let index = Index::new(LineId::ZERO, ObjectId::ZERO, 0, 0, vec![flagged]).unwrap();
         assert!(matches!(
             index.encode(),
