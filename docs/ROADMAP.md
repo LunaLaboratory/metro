@@ -130,7 +130,7 @@
 
 - chunking（content-defined chunk、chunklist object）
 - pack / 圧縮の改善
-- GC（tombstone を root、未到達 object 削除）
+- GC（tombstone を root、未到達 object 削除）。**`metro gc [--dry-run]` 実装済み（2026-11-07）**
 - 100k files / 10 GB の bench
 - `max_path_bytes` の config 貫通
 

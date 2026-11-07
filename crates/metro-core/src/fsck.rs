@@ -333,6 +333,20 @@ pub fn run_all(
     Ok(merged)
 }
 
+/// Collect every object reachable from `roots` (commits, trees, blobs).
+/// Missing objects are ignored; callers should run `fsck` first.
+pub fn reachable_from(store: &ObjectStore, roots: &[ObjectId]) -> BTreeSet<ObjectId> {
+    let mut report = FsckReport::default();
+    let mut reachable = BTreeSet::new();
+    let mut visited = HashSet::new();
+    for root in roots {
+        if !root.is_zero() {
+            walk_commit(store, *root, &mut report, &mut reachable, &mut visited);
+        }
+    }
+    reachable
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

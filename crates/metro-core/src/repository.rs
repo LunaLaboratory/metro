@@ -45,6 +45,14 @@ pub struct Status {
     pub mounts: Vec<MountEntry>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GcReport {
+    pub scanned: usize,
+    pub reachable: usize,
+    pub unreachable: Vec<ObjectId>,
+    pub removed: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct LogEntry {
     pub id: ObjectId,
@@ -1656,6 +1664,83 @@ impl Repository {
         Ok(self.config.format_version)
     }
 
+    /// Delete objects that are not reachable from any line, tag or tombstone.
+    /// `dry_run` only reports them. Refuses to run when `fsck` finds errors.
+    pub fn gc(&self, dry_run: bool) -> Result<GcReport, CoreError> {
+        let _repo = self.repo_lock()?;
+        let mut metas = self.list_lines()?;
+        metas.sort_by(|left, right| left.id.cmp(&right.id));
+        let mut _locks = Vec::new();
+        for meta in &metas {
+            let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
+            let path = self
+                .metro_dir
+                .join("locks")
+                .join("lines")
+                .join(format!("{}.lock", id.to_hex()));
+            _locks.push(WriterLock::acquire_file(&path, self.lock_timeout)?);
+        }
+        let check = self.fsck_all_lines()?;
+        if !check.ok() {
+            return Err(CoreError::Config(
+                "gc refused: fsck reports errors".to_owned(),
+            ));
+        }
+        let roots = self.gc_roots()?;
+        let reachable = crate::fsck::reachable_from(&self.store, &roots);
+        let all = self.store.list_object_ids()?;
+        let scanned = all.len();
+        let unreachable: Vec<ObjectId> = all
+            .into_iter()
+            .filter(|id| !reachable.contains(id))
+            .collect();
+        let mut removed = 0;
+        if !dry_run {
+            for id in &unreachable {
+                let path = self.store.object_path(*id);
+                match fs::remove_file(&path) {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let _ = crate::audit::record(&self.metro_dir, "gc", ObjectId::ZERO);
+        }
+        Ok(GcReport {
+            scanned,
+            reachable: reachable.len(),
+            unreachable,
+            removed,
+        })
+    }
+
+    fn gc_roots(&self) -> Result<Vec<ObjectId>, CoreError> {
+        let mut roots = Vec::new();
+        for meta in self.list_lines()? {
+            let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
+            if let Some(reference) = RefStore::new(&self.metro_dir, id).read()? {
+                if !reference.head.is_zero() {
+                    roots.push(reference.head);
+                }
+            }
+            let index = Index::read(&self.lines.line_dir(id).join("index"), id)?;
+            for entry in index.entries() {
+                roots.push(entry.blob_id);
+            }
+        }
+        for (_, head) in self.list_tags()? {
+            roots.push(head);
+        }
+        for (_, tombstone) in self.lines.read_tombstones()?.lines {
+            let head = ObjectId::from_hex(&tombstone.head)
+                .map_err(|_| CoreError::CorruptRef("invalid tombstone head".to_owned()))?;
+            if !head.is_zero() {
+                roots.push(head);
+            }
+        }
+        Ok(roots)
+    }
+
     /// Rebuild the index from the current ref head. Staged changes are lost.
     pub fn rebuild_index_from_head(&self) -> Result<(), CoreError> {
         let _lock = self.lock()?;
@@ -2455,6 +2540,50 @@ mod tests {
         let central = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
         assert_ne!(central.head().unwrap(), fork_head);
         assert!(!dir.0.join("sub/b.txt").exists());
+    }
+
+    #[test]
+    fn gc_removes_unreachable_and_keeps_reachable_objects() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let head = commit_files(&repo, "first");
+        repo.create_tag("v1", None).unwrap();
+        let orphan = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"orphan".to_vec())))
+            .unwrap();
+
+        let report = repo.gc(true).unwrap();
+        assert!(report.unreachable.contains(&orphan));
+        assert!(repo.store().exists(orphan));
+
+        let report = repo.gc(false).unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(!repo.store().exists(orphan));
+        assert!(repo.store().exists(head));
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn gc_keeps_tombstoned_line_objects() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature_id = LineId::from_hex(&meta.id).unwrap();
+        let feature = repo.select_line(feature_id).unwrap();
+        write(&dir, "b.txt", "two\n");
+        let feature_head = commit_files(&feature, "second");
+
+        let central = Repository::open(dir.0.as_path()).unwrap();
+        central.end_line("feature", "done").unwrap();
+        central.gc(false).unwrap();
+
+        assert!(central.store().exists(feature_head));
+        assert!(central.fsck_all_lines().unwrap().ok());
     }
 
     #[test]

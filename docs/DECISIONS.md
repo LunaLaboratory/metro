@@ -116,6 +116,7 @@
   - (a) tombstone を root にし、未到達 object は **明示 `gc` のみ**削除
   - (b) 一定期間後に自動削除
 - **決定**: **(a)**。自動削除はしない。grace period は設けず、`gc --dry-run` を必須にする。root は open / closed line の ref、tag、ended line の tombstone。
+- **実施状況（2026-11-07）**: `metro gc [--dry-run]` を実装。root は line ref / tag / tombstone / index の blob。`fsck --all-lines` が error の場合は拒否。repo-wide lock + 全 line lock を取る。
 
 ### D10. 署名・policy の時期（決定済み 2026-11-07）
 

@@ -578,3 +578,23 @@ fn sideline_merge_up_to_date_succeeds() {
         stdout(&output)
     );
 }
+
+#[test]
+fn gc_dry_run_and_delete() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    let output = metro(&dir, &["gc", "--dry-run", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\"dry_run\":true"),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = metro(&dir, &["gc"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}

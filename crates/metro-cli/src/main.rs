@@ -55,6 +55,7 @@ commands:
   close <name|id>
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
+  gc [--dry-run]
   migrate";
 
 fn main() -> ExitCode {
@@ -239,6 +240,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "close" => cmd_close(&global, rest),
         "end" => cmd_end(&global, rest),
         "tag" => cmd_tag(&global, rest),
+        "gc" => cmd_gc(&global, rest),
         "migrate" => cmd_migrate(&global, rest),
         other => Err(usage(format!("unknown command: {other}"))),
     }
@@ -852,6 +854,47 @@ fn line_json(meta: &LineMeta, head: ObjectId, current: bool) -> String {
 
 fn print_line_json(meta: &LineMeta, head: ObjectId, current: bool) {
     println!("{{\"line\":{}}}", line_json(meta, head, current));
+}
+
+fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut dry_run = false;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown gc option: {other}"))),
+        }
+    }
+    let repo = global.open()?;
+    let report = repo.gc(dry_run)?;
+    if json {
+        let ids: Vec<String> = report
+            .unreachable
+            .iter()
+            .map(|id| json_string(&id.to_string()))
+            .collect();
+        println!(
+            "{{\"gc\":{{\"scanned\":{},\"reachable\":{},\"unreachable\":[{}],\"removed\":{},\"dry_run\":{}}}}}",
+            report.scanned,
+            report.reachable,
+            ids.join(","),
+            report.removed,
+            dry_run
+        );
+    } else {
+        println!(
+            "scanned {}, reachable {}, unreachable {}, removed {}",
+            report.scanned,
+            report.reachable,
+            report.unreachable.len(),
+            report.removed
+        );
+        for id in &report.unreachable {
+            println!("  {id}");
+        }
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_migrate(global: &Global, args: &[String]) -> Result<u8, CliError> {
