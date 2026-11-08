@@ -136,3 +136,23 @@ sh scripts/perf-gate.sh 100000   # 100k, report only
 
 CI へ組み込む場合は、WSL の `ci-wsl.ps1` から smoke を呼ぶ。cold / warm は別途記録し、CI では warm のみと明記する。
 
+## 11. 並列 add ベンチマーク
+
+- `METRO_WORKERS=<n>`（1〜64、既定 1）で add の read / hash / compress / file_sync / rename を並列化する。
+- index 更新と ref 更新は単一スレッドのまま（single writer を維持）。
+- 実装は **静的なチャンク分割**。動的な bounded queue ではないため、同時処理数 = worker 数、メモリはおおよそ `workers × 最大ファイルサイズ`。
+- `scripts/parallel-bench.sh` でサイズと worker 数の組み合わせを測定する。
+
+```sh
+# 10 / 100 / 1k / 10k / 100k を 8,1,16,2,4 worker で（順序を固定しない）
+SIZES=10,100,1000,10000,100000 WORKERS=8,1,16,2,4 sh scripts/parallel-bench.sh
+```
+
+結果は `/home/nekomakura/parallel-bench/results.jsonl` に JSONL で追記される。wall time、最大 RSS、object 数、logical / allocated size、位相別 profile を保存する。
+
+注意:
+
+- worker 数を増やすと file_sync の並列度が上がるが、ディスクのキュー深度で頭打ちになる。
+- 小規模（10〜100 files）では worker 起動のオーバーヘッドが勝つ場合がある。64 files 未満は常に逐次実行する。
+- 累積時間（profile）と wall-clock の両方を記録する。
+

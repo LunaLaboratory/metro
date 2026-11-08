@@ -73,6 +73,7 @@ pub struct Repository {
     lines: LineStore,
     line_id: LineId,
     lock_timeout: Duration,
+    workers: Option<usize>,
 }
 
 impl Repository {
@@ -150,12 +151,19 @@ impl Repository {
             lines,
             line_id,
             lock_timeout: Duration::ZERO,
+            workers: None,
         })
     }
 
     /// Set how long write commands wait for the writer lock.
     pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
         self.lock_timeout = timeout;
+        self
+    }
+
+    /// Set the number of add workers (1..=64). Overrides `METRO_WORKERS`.
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = Some(workers.clamp(1, 64));
         self
     }
 
@@ -952,7 +960,7 @@ impl Repository {
         self.ensure_line_open()?;
         self.recover_locked()?;
         let mut index = self.read_index()?;
-        let mut count = 0;
+        let mut files = BTreeSet::new();
         for path in paths {
             let relative = worktree::normalize_relative(path)?;
             let full = worktree::safe_worktree_path(&self.root, &relative)?;
@@ -967,17 +975,15 @@ impl Repository {
                 return Err(CoreError::SymlinkUnsupported(relative));
             }
             if metadata.is_dir() {
-                for file in worktree::list_files_under(&self.root, &relative)? {
-                    self.stage_into_index(&mut index, &file)?;
-                    count += 1;
-                }
+                files.extend(worktree::list_files_under(&self.root, &relative)?);
             } else if metadata.is_file() {
-                self.stage_into_index(&mut index, &relative)?;
-                count += 1;
+                files.insert(relative);
             } else {
                 return Err(CoreError::InvalidPath(relative));
             }
         }
+        let files: Vec<String> = files.into_iter().collect();
+        let count = self.stage_files(&mut index, &files)?;
         self.store.flush_pending_dirs()?;
         self.write_index(&index)?;
         Ok(count)
@@ -991,6 +997,7 @@ impl Repository {
         self.recover_locked()?;
         let mut index = self.read_index()?;
         let paths: Vec<String> = index.entries().iter().map(|e| e.path.clone()).collect();
+        let mut to_stage = Vec::new();
         let mut count = 0;
         for path in paths {
             let full = worktree::safe_worktree_path(&self.root, &path)?;
@@ -1001,10 +1008,7 @@ impl Repository {
                 {
                     return Err(CoreError::SymlinkUnsupported(path));
                 }
-                Ok(metadata) if metadata.is_file() => {
-                    self.stage_into_index(&mut index, &path)?;
-                    count += 1;
-                }
+                Ok(metadata) if metadata.is_file() => to_stage.push(path),
                 Ok(metadata) if metadata.is_dir() => {
                     // A tracked file was replaced by a directory; stage the
                     // deletion, then the caller can add the new directory.
@@ -1019,12 +1023,101 @@ impl Repository {
                 Err(error) => return Err(error.into()),
             }
         }
+        count += self.stage_files(&mut index, &to_stage)?;
         self.store.flush_pending_dirs()?;
         self.write_index(&index)?;
         Ok(count)
     }
 
+    fn worker_count(&self) -> usize {
+        if let Some(workers) = self.workers {
+            return workers;
+        }
+        std::env::var("METRO_WORKERS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| (1..=64).contains(value))
+            .unwrap_or(1)
+    }
+
+    /// Stage independent files. Reads, hashes, compresses and writes objects in
+    /// parallel when `METRO_WORKERS` > 1; index updates stay single-threaded.
+    fn stage_files(&self, index: &mut Index, files: &[String]) -> Result<usize, CoreError> {
+        if files.is_empty() {
+            return Ok(0);
+        }
+        let workers = self.worker_count().min(files.len());
+        if workers <= 1 || files.len() < 64 {
+            for path in files {
+                self.stage_into_index(index, path)?;
+            }
+            return Ok(files.len());
+        }
+
+        let snapshot: BTreeMap<String, IndexEntry> = index
+            .entries()
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.clone()))
+            .collect();
+        let written_at = index.written_at_ns;
+        let chunk_size = files.len().div_ceil(workers).max(1);
+        let mut collected: Vec<IndexEntry> = Vec::with_capacity(files.len());
+        let mut error: Option<CoreError> = None;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for slice in files.chunks(chunk_size) {
+                let snapshot = &snapshot;
+                handles.push(scope.spawn(move || -> Result<Vec<IndexEntry>, CoreError> {
+                    let mut out = Vec::with_capacity(slice.len());
+                    for path in slice {
+                        out.push(self.stage_entry(path, snapshot.get(path), written_at)?);
+                    }
+                    Ok(out)
+                }));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(entries)) => collected.extend(entries),
+                    Ok(Err(found)) => {
+                        if error.is_none() {
+                            error = Some(found);
+                        }
+                    }
+                    Err(_) => {
+                        if error.is_none() {
+                            error =
+                                Some(CoreError::Config("add worker thread panicked".to_owned()));
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(found) = error {
+            return Err(found);
+        }
+        for entry in collected {
+            index.upsert(entry);
+        }
+        Ok(files.len())
+    }
+
     fn stage_into_index(&self, index: &mut Index, relative: &str) -> Result<IndexEntry, CoreError> {
+        let existing = index
+            .entries()
+            .iter()
+            .find(|entry| entry.path == relative)
+            .cloned();
+        let entry = self.stage_entry(relative, existing.as_ref(), index.written_at_ns)?;
+        index.upsert(entry.clone());
+        Ok(entry)
+    }
+
+    fn stage_entry(
+        &self,
+        relative: &str,
+        existing: Option<&IndexEntry>,
+        index_written_at: i64,
+    ) -> Result<IndexEntry, CoreError> {
         validate_index_path(relative)?;
         if relative.len() > self.config.max_path_bytes {
             return Err(CoreError::InvalidPath(relative.to_owned()));
@@ -1045,8 +1138,8 @@ impl Repository {
                 },
             ));
         }
-        if let Some(existing) = index.entries().iter().find(|entry| entry.path == relative) {
-            if metadata_matches_entry(existing, &metadata, index.written_at_ns)
+        if let Some(existing) = existing {
+            if metadata_matches_entry(existing, &metadata, index_written_at)
                 && file_mode(&metadata) == existing.mode
             {
                 return Ok(existing.clone());
@@ -1064,7 +1157,7 @@ impl Repository {
                 0,
             )
         };
-        let entry = IndexEntry::new(
+        IndexEntry::new(
             relative,
             file_mode(&metadata),
             blob_id,
@@ -1073,9 +1166,7 @@ impl Repository {
             metadata.created().map(system_time_ns).unwrap_or(0),
             [0; 24],
             flags,
-        )?;
-        index.upsert(entry.clone());
-        Ok(entry)
+        )
     }
 
     fn write_index(&self, index: &Index) -> Result<(), CoreError> {
@@ -2873,6 +2964,24 @@ mod tests {
         assert!(repo.fsck().unwrap().ok());
 
         repo.gc(false).unwrap();
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn parallel_add_stages_all_files() {
+        let dir = TestDir::new();
+        let repo = init(&dir).with_workers(4);
+        for index in 0..200 {
+            write(
+                &dir,
+                &format!("d{}/f{index}.txt", index % 10),
+                &format!("{index}\n"),
+            );
+        }
+        let count = repo.add_paths(&[".".to_owned()]).unwrap();
+        assert_eq!(count, 200);
+        assert_eq!(repo.read_index().unwrap().entries().len(), 200);
+        repo.commit("parallel").unwrap();
         assert!(repo.fsck().unwrap().ok());
     }
 

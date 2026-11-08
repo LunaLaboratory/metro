@@ -187,7 +187,7 @@
 |---|---|---|
 | P0 | commit の全 object 再検証を整理（D15） | **実装済み（存在 + header 型。hash は fsck）** |
 | P0 | directory fsync のバッチ化（D13 の一部） | **実装済み（file fsync は維持）** |
-| P0 | bounded parallel object processing | single writer を維持し、read / hash / compress / object 書き込みを 1/2/4/8/16 で測定 |
+| P0 | bounded parallel object processing | **実装済み（`METRO_WORKERS`、静的チャンク）。1/2/4/8/16 を測定中** |
 | P0 | Transactional Bulk Durability（D13） | 決議後に `durability.mode` を追加。ref が指す object の消失を防ぐ |
 | P1 | tree object の再利用 | 変更のないサブツリーを再生成しない。部分変更 commit で検証 |
 | P1 | pack index / pack 読み込み | fsck / commit の open 回数を削減 |
