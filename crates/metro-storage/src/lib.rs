@@ -48,7 +48,8 @@ pub mod profile {
     pub const READ_IO: usize = 12;
     pub const READ_DECOMPRESS: usize = 13;
     pub const READ_VERIFY: usize = 14;
-    pub const TOTAL: usize = 15;
+    pub const VERIFY_OBJECTS: usize = 15;
+    pub const TOTAL: usize = 16;
 
     const NAMES: [&str; TOTAL] = [
         "write.encode",
@@ -66,6 +67,7 @@ pub mod profile {
         "read.io",
         "read.decompress",
         "read.verify",
+        "verify.objects",
     ];
 
     static ENABLED: AtomicU8 = AtomicU8::new(0);

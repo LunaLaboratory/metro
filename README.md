@@ -43,6 +43,7 @@ v0.1 の規範:
 - `docs/PERF-ADVISORY-2026-11-08.md`: 性能改善アドバイザリの評価
 - `docs/BENCHMARK.md`: ベンチマーク方針（multi-VCS / cold-warm / durability）
 - `docs/bench/2026-11-08-10k.md` / `-100k.md`: cold 位相別計測
+- `docs/bench/2026-11-08-v2-10k.md` / `-v2-100k.md`: dir_sync バッチ / commit 検証分離の改善後
 - `docs/bench/2026-11-08-D13-D14.md`: D13 / D14 判断材料
 - `docs/VM-POWERLOSS.md`: QEMU + Ubuntu 24.04 電源断近似試験
 - `DEPENDENCIES.md`: 依存と MSRV

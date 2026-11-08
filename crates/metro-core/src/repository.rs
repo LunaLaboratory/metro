@@ -2028,6 +2028,7 @@ impl Repository {
         }
         let mut stack = vec![tree_id];
         let mut visited = HashSet::new();
+        let mut checks: Vec<(ObjectId, ObjectType)> = Vec::new();
         while let Some(id) = stack.pop() {
             if !visited.insert(id) {
                 continue;
@@ -2036,11 +2037,27 @@ impl Repository {
                 ObjectType::Tree => match self.store.read(id)? {
                     Object::Tree(tree) => {
                         for entry in tree.entries() {
-                            if entry.kind == TreeEntryKind::Mount {
-                                // The sideline head lives in its own store.
-                                continue;
+                            match entry.kind {
+                                TreeEntryKind::Mount => {
+                                    // The sideline head lives in its own store.
+                                }
+                                TreeEntryKind::Tree => stack.push(entry.id),
+                                TreeEntryKind::Blob => checks.push((entry.id, ObjectType::Blob)),
+                                TreeEntryKind::ChunkList => match self.store.read(entry.id)? {
+                                    Object::ChunkList(list) => {
+                                        for chunk in list.chunks() {
+                                            checks.push((chunk.id, ObjectType::Blob));
+                                        }
+                                    }
+                                    other => {
+                                        return Err(CoreError::CorruptIndex(format!(
+                                            "{} is {:?}, expected chunk list",
+                                            entry.id,
+                                            other.object_type()
+                                        )))
+                                    }
+                                },
                             }
-                            stack.push(entry.id);
                         }
                     }
                     other => {
@@ -2050,25 +2067,11 @@ impl Repository {
                         )))
                     }
                 },
-                ObjectType::Blob => {}
-                ObjectType::ChunkList => match self.store.read(id)? {
-                    Object::ChunkList(list) => {
-                        for chunk in list.chunks() {
-                            if self.store.object_type(chunk.id)? != ObjectType::Blob {
-                                return Err(CoreError::CorruptIndex(format!(
-                                    "chunk {} is not a blob",
-                                    chunk.id
-                                )));
-                            }
-                        }
-                    }
-                    other => {
-                        return Err(CoreError::CorruptIndex(format!(
-                            "{id} is {:?}, expected chunk list",
-                            other.object_type()
-                        )))
-                    }
-                },
+                ObjectType::Blob | ObjectType::ChunkList => {
+                    return Err(CoreError::CorruptIndex(format!(
+                        "tree entry {id} is not a tree"
+                    )))
+                }
                 ObjectType::Commit => {
                     return Err(CoreError::CorruptIndex(format!(
                         "tree points at a commit: {id}"
@@ -2076,7 +2079,59 @@ impl Repository {
                 }
             }
         }
-        Ok(())
+        self.verify_checked_objects(checks)
+    }
+
+    /// Check existence and object kind for the referenced blobs in parallel.
+    /// Headers only; content hashes are `fsck`'s responsibility (D15).
+    fn verify_checked_objects(&self, checks: Vec<(ObjectId, ObjectType)>) -> Result<(), CoreError> {
+        if checks.is_empty() {
+            return Ok(());
+        }
+        const WORKERS: usize = 8;
+        let workers = WORKERS.min(checks.len());
+        let chunk_size = checks.len().div_ceil(workers).max(1);
+        let store = &self.store;
+        let verify_start = profile::stamp();
+        let mut error: Option<CoreError> = None;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for slice in checks.chunks(chunk_size) {
+                handles.push(scope.spawn(move || -> Result<(), CoreError> {
+                    for (id, expected) in slice {
+                        let actual = store.object_type(*id)?;
+                        if actual != *expected {
+                            return Err(CoreError::CorruptIndex(format!(
+                                "{id} is {actual:?}, expected {expected:?}"
+                            )));
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(found)) => {
+                        if error.is_none() {
+                            error = Some(found);
+                        }
+                    }
+                    Err(_) => {
+                        if error.is_none() {
+                            error = Some(CoreError::CorruptIndex(
+                                "object verification thread panicked".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+        profile::since(profile::VERIFY_OBJECTS, verify_start);
+        match error {
+            Some(found) => Err(found),
+            None => Ok(()),
+        }
     }
 
     fn read_commit(&self, id: ObjectId) -> Result<Commit, CoreError> {

@@ -201,11 +201,11 @@
 
 | 操作 | 現状（cold 100k） | 次の目標 | 中長期 |
 |---|---:|---:|---:|
-| 初回 add | 747.5 s | < 120 s（dir batch + parallel） | pack 直接取り込み後に再評価 |
-| 再 add | 17.4 s | < 3 s | |
-| status | 1.77 s | < 500 ms | < 200 ms |
-| commit | 18.2 s | < 2 s（検証削減） | < 500 ms |
-| fsck | 17.6 s | pack 化後に再評価 | < 5 s |
+| 初回 add | 338.2 s（v2） | < 120 s（並列 fsync） | pack 直接取り込み後に再評価 |
+| 再 add | 12.1 s（v2） | < 3 s | |
+| status | 1.66 s（cold）/ 1.03 s（warm） | < 500 ms | < 200 ms |
+| commit | 3.4 s（v3） | < 2 s（pack index） | < 500 ms |
+| fsck | 16.3 s（v2） | pack 化後に再評価 | < 5 s |
 | log | < 10 ms | < 10 ms | |
 
 > 初回 add < 10 s は撤回し、< 120 s を暫定目標とする。durability を下げて目標を達成しない。
