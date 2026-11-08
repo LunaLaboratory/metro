@@ -146,6 +146,8 @@
 
 ### v0.2.5 — 所有権・署名（任意だが推奨）
 
+設計: `docs/V0.2.5-SIGNING.md`（2026-11-08）。
+
 - Ed25519 署名（commit v2）
 - key generate/list/trust/revoke
 - owners / policy（line 名でなく line ID）

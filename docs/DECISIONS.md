@@ -144,6 +144,16 @@
   - (c) v0.3 では read-only clone のみ
 - 推奨: **(a)**。transport を SSH に限定すると認証を自前実装しなくて済む。
 
+### D13. add の fsync バッチ化 / durability mode（決議待ち）
+
+- 背景: 100k files の初回 `add .` が 791.9 秒。object ごとの fsync が支配的（`PERF-2026-11-07-100k.md`）。
+- 選択肢:
+  - (a) 現状維持（`critical` のみ）。並列 fsync / 並列 object 書き込みだけで改善し、契約は変えない
+  - (b) `durability.mode = "fast"` を追加し、object の fsync を省略して commit 時に ref だけ fsync する（電源断で object 消失のリスクを明示的に受容）
+  - (c) `durability.mode = "bulk"`: object を fsync せずに書き、commit 前に store 全体を一括同期する（Linux の `syncfs` 等が必要。可搬性の設計が必要）
+- 推奨: **(a) を既定**。性能が必要なユーザー向けに (b) を明示 opt-in で追加する場合は、D1 の合格条件（電源断で fsck 0）を (b) に適用しないことを明記する。
+- 期限: v0.3 の性能作業前。
+
 ---
 
 ## 5. 決議の期限
@@ -155,6 +165,7 @@
 | v0.2 設計前 | D7, D9, D10（**2026-11-07 決定済み**） |
 | 追加 | D8（**2026-11-07 決定済み**。v0.1.x は固定 + 非既定値拒否、v0.2.3 で貫通） |
 | v0.3 設計前 | D11, D12 |
+| v0.3 性能作業前 | D13 |
 
 ---
 

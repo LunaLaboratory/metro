@@ -35,6 +35,7 @@ v0.1 の規範:
 - `docs/V0.2-LINE.md`: v0.2.0 line 基本の設計（2026-11-07）
 - `docs/V0.2.1-BRANCHLINE.md`: v0.2.1 branchline の設計・実装（2026-11-07）
 - `docs/V0.2.2-SIDELINE.md`: v0.2.2 sideline / Mount の設計（2026-11-07）
+- `docs/V0.2.5-SIGNING.md`: v0.2.5 署名・owners / policy の設計（2026-11-08）
 - `docs/DECISIONS.md`: 決定済み事項と決議待ち事項
 - `docs/HANDOVER.md`: 引き継ぎ資料（環境・再現手順・既知の制約）
 - `docs/PERF-2026-11-05.md`: 10k files 性能
