@@ -43,7 +43,10 @@ pub mod profile {
     pub const STATUS_STAT: usize = 9;
     pub const STATUS_UNTRACKED: usize = 10;
     pub const FSCK: usize = 11;
-    pub const TOTAL: usize = 12;
+    pub const READ_IO: usize = 12;
+    pub const READ_DECOMPRESS: usize = 13;
+    pub const READ_VERIFY: usize = 14;
+    pub const TOTAL: usize = 15;
 
     const NAMES: [&str; TOTAL] = [
         "write.encode",
@@ -58,23 +61,13 @@ pub mod profile {
         "status.stat",
         "status.untracked",
         "fsck",
+        "read.io",
+        "read.decompress",
+        "read.verify",
     ];
 
     static ENABLED: AtomicU8 = AtomicU8::new(0);
-    static COUNTERS: [AtomicU64; TOTAL] = [
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-    ];
+    static COUNTERS: [AtomicU64; TOTAL] = [const { AtomicU64::new(0) }; TOTAL];
 
     pub fn enabled() -> bool {
         match ENABLED.load(Ordering::Relaxed) {
@@ -366,7 +359,9 @@ impl ObjectStore {
         if metadata.len() > max_file {
             return Err(StorageError::CorruptObject(id));
         }
+        let io_start = profile::stamp();
         let bytes = fs::read(&path)?;
+        profile::since(profile::READ_IO, io_start);
 
         let header = decode_header(&bytes, self.max_object_size)?;
         if bytes.len() < HEADER_LEN {
@@ -374,6 +369,7 @@ impl ObjectStore {
         }
         let compressed = &bytes[HEADER_LEN..];
         let limit = u64::from(header.payload_len);
+        let decompress_start = profile::stamp();
         let mut decoder = zstd::stream::read::Decoder::new(compressed)
             .map_err(|_| StorageError::CorruptObject(id))?;
         let mut payload = Vec::new();
@@ -382,15 +378,19 @@ impl ObjectStore {
             .take(limit + 1)
             .read_to_end(&mut payload)
             .map_err(|_| StorageError::CorruptObject(id))?;
+        profile::since(profile::READ_DECOMPRESS, decompress_start);
         if payload.len() as u64 != limit {
             return Err(StorageError::CorruptObject(id));
         }
 
+        let verify_start = profile::stamp();
         let mut raw = Vec::with_capacity(HEADER_LEN + payload.len());
         raw.extend_from_slice(&bytes[..HEADER_LEN]);
         raw.extend_from_slice(&payload);
         verify_object_id(id, &raw)?;
-        decode_object(&raw, self.max_object_size).map_err(Into::into)
+        let object = decode_object(&raw, self.max_object_size).map_err(StorageError::from)?;
+        profile::since(profile::READ_VERIFY, verify_start);
+        Ok(object)
     }
 
     pub fn verify(&self, id: ObjectId) -> Result<(), StorageError> {
