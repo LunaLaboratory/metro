@@ -26,6 +26,7 @@ pub use error::CoreError;
 pub use fsck::{reachable_from, FsckIssue, FsckReport};
 pub use index::{Index, IndexEntry};
 pub use line::{LineMeta, LineStore};
+pub use metro_storage::profile;
 pub use refs::Ref;
 pub use repository::{ChangeKind, GcReport, LogEntry, Repository, Status, StatusEntry};
 pub use sideline::{PackMeta, SidelineEntry, Sidelines};

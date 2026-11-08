@@ -26,6 +26,104 @@ use metro_format::{
 const COMPRESSION_LEVEL: i32 = 3;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Optional phase timing, enabled with `METRO_PROFILE=1`.
+pub mod profile {
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::time::Duration;
+
+    pub const ENCODE: usize = 0;
+    pub const COMPRESS: usize = 1;
+    pub const TEMP_WRITE: usize = 2;
+    pub const FILE_SYNC: usize = 3;
+    pub const RENAME: usize = 4;
+    pub const DIR_SYNC: usize = 5;
+    pub const ADD_READ: usize = 6;
+    pub const TREE_BUILD: usize = 7;
+    pub const STATUS_WALK: usize = 8;
+    pub const STATUS_STAT: usize = 9;
+    pub const STATUS_UNTRACKED: usize = 10;
+    pub const FSCK: usize = 11;
+    pub const TOTAL: usize = 12;
+
+    const NAMES: [&str; TOTAL] = [
+        "write.encode",
+        "write.compress",
+        "write.temp",
+        "write.file_sync",
+        "write.rename",
+        "write.dir_sync",
+        "add.read",
+        "commit.tree_build",
+        "status.walk",
+        "status.stat",
+        "status.untracked",
+        "fsck",
+    ];
+
+    static ENABLED: AtomicU8 = AtomicU8::new(0);
+    static COUNTERS: [AtomicU64; TOTAL] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+
+    pub fn enabled() -> bool {
+        match ENABLED.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let value = std::env::var_os("METRO_PROFILE").is_some();
+                ENABLED.store(if value { 1 } else { 2 }, Ordering::Relaxed);
+                value
+            }
+        }
+    }
+
+    pub fn add(slot: usize, duration: Duration) {
+        if !enabled() || slot >= TOTAL {
+            return;
+        }
+        COUNTERS[slot].fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Start a phase timer when profiling is enabled.
+    pub fn stamp() -> Option<std::time::Instant> {
+        if enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        }
+    }
+
+    pub fn since(slot: usize, start: Option<std::time::Instant>) {
+        if let Some(start) = start {
+            add(slot, start.elapsed());
+        }
+    }
+
+    pub fn dump(label: &str) {
+        if !enabled() {
+            return;
+        }
+        eprintln!("[profile] {label}");
+        for (slot, name) in NAMES.iter().enumerate() {
+            let ns = COUNTERS[slot].load(Ordering::Relaxed);
+            if ns > 0 {
+                eprintln!("[profile]   {name}: {:.3} s", ns as f64 / 1e9);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum StorageError {
     Io(io::Error),
@@ -183,7 +281,9 @@ impl ObjectStore {
     }
 
     pub fn write(&self, object: &Object) -> Result<ObjectId, StorageError> {
+        let encode_start = profile::stamp();
         let raw = encode_object(object)?;
+        profile::since(profile::ENCODE, encode_start);
         let id = object_id(&raw);
         let payload = &raw[HEADER_LEN..];
         if payload.len() > self.max_object_size as usize {
@@ -208,12 +308,17 @@ impl ObjectStore {
         let fanout_existed = parent.is_dir();
         fs::create_dir_all(parent)?;
 
+        let compress_start = profile::stamp();
         let compressed = zstd::bulk::compress(payload, COMPRESSION_LEVEL)?;
+        profile::since(profile::COMPRESS, compress_start);
+        let temp_start = profile::stamp();
         let temp = self.write_temp(&raw[..HEADER_LEN], &compressed)?;
+        profile::since(profile::TEMP_WRITE, temp_start);
 
         #[cfg(feature = "fault")]
         crate::fault::hit(crate::fault::FaultPoint::ObjectBeforeRename)?;
 
+        let rename_start = profile::stamp();
         match rename_with_retry(&temp, &final_path) {
             Ok(()) => {}
             Err(error) => {
@@ -225,9 +330,12 @@ impl ObjectStore {
                 return Err(error.into());
             }
         }
+        profile::since(profile::RENAME, rename_start);
         #[cfg(feature = "fault")]
         crate::fault::hit(crate::fault::FaultPoint::ObjectAfterRename)?;
+        let dir_start = profile::stamp();
         fsync_dir(parent)?;
+        profile::since(profile::DIR_SYNC, dir_start);
         // A newly created fanout directory is a new entry in `objects/`.
         // Without syncing the parent, a power loss can drop the directory
         // (and the object inside it) while the later, synced ref survives.
@@ -305,7 +413,9 @@ impl ObjectStore {
             };
             file.write_all(header)?;
             file.write_all(compressed)?;
+            let sync_start = profile::stamp();
             file.sync_all()?;
+            profile::since(profile::FILE_SYNC, sync_start);
             return Ok(path);
         }
         Err(io::Error::new(
@@ -337,7 +447,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
             Err(error) => return Err(error.into()),
         };
         file.write_all(bytes)?;
+        let sync_start = profile::stamp();
         file.sync_all()?;
+        profile::since(profile::FILE_SYNC, sync_start);
         #[cfg(feature = "fault")]
         crate::fault::hit(crate::fault::FaultPoint::AtomicWriteBeforeRename)?;
         match rename_with_retry(&temp, path) {

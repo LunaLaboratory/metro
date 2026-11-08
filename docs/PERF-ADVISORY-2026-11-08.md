@@ -95,3 +95,12 @@
 
 - 本評価は `ROADMAP.md` の v0.3 性能ワークストリームと `BENCHMARK.md` に反映する。
 - D13 / D14 の決議待ちを `DECISIONS.md` に追加する。
+
+## 8. Performance Regression Gate（追加提案の採用）
+
+`BENCHMARK.md` §9-10 と `scripts/perf-gate.sh` で実装。
+
+- 2,000 files の smoke を CI（WSL）で実行し、fsck 0 と add / commit / status / fsck の閾値を検査する。
+- 10k / 100k は時間が長いため CI では計測のみ（レポート）とし、リリース前に手動で確認する。
+- `METRO_PROFILE=1` で位相別の累積時間を取得できるようにした（ObjectStore の encode / compress / temp / file_sync / rename / dir_sync、add read、tree build、status walk/stat/untracked、fsck）。
+- cold / warm は CI では warm のみ。cold は手動で `drop_caches` を使い、使えない場合は条件を記録する。

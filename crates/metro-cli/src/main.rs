@@ -77,8 +77,12 @@ fn main() -> ExitCode {
         }
     };
     match run(args) {
-        Ok(code) => ExitCode::from(code),
+        Ok(code) => {
+            metro_core::profile::dump("metro");
+            ExitCode::from(code)
+        }
         Err(error) => {
+            metro_core::profile::dump("metro");
             report_error(&error, json_requested);
             ExitCode::from(error.exit_code())
         }

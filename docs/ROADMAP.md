@@ -192,6 +192,7 @@
 | P1 | Parallel Object Processing | single writer を維持し、read / hash / compress / object 書き込みを並列化 |
 | P2 | Stat Cache Extension | file_id を実装し、再 add / status を改善 |
 | P2 | Commit Graph | 履歴大規模化時に再評価（現状は保留） |
+| Gate | Performance Regression Gate | 2k smoke を CI で実行（`scripts/perf-gate.sh`）。10k / 100k は計測のみ |
 
 暫定目標（開発目標、保証値ではない）:
 

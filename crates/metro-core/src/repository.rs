@@ -8,6 +8,7 @@ use metro_domain::{Blob, Commit, FileMode, Identity, LineId, Object, ObjectId, T
 use metro_format::object_id;
 #[cfg(feature = "fault")]
 use metro_storage::fault::{self, FaultPoint};
+use metro_storage::profile;
 use metro_storage::{atomic_replace, atomic_write, ObjectStore, WriterLock};
 
 use crate::branchline::{self, BranchlineConfig, BranchlineEntry, Branchlines};
@@ -1046,7 +1047,9 @@ impl Repository {
                 return Ok(existing.clone());
             }
         }
+        let read_start = profile::stamp();
         let contents = fs::read(&full)?;
+        profile::since(profile::ADD_READ, read_start);
         let (blob_id, flags) = if contents.len() as u64 >= metro_domain::CHUNK_THRESHOLD_BYTES {
             (crate::chunk::chunk_and_store(&self.store, &contents)?, 1)
         } else {
@@ -1081,6 +1084,9 @@ impl Repository {
     pub fn status(&self) -> Result<Status, CoreError> {
         let head = self.head()?;
         let index = self.read_index()?;
+        let walk_start = profile::stamp();
+        let all_files = worktree::list_files(&self.root)?;
+        profile::since(profile::STATUS_WALK, walk_start);
         let (head_entries, mounts) = self.tree_entries_and_mounts_at(head)?;
 
         let head_map: BTreeMap<&str, &IndexEntry> = head_entries
@@ -1117,6 +1123,7 @@ impl Repository {
             }
         }
 
+        let stat_start = profile::stamp();
         let mut unstaged = Vec::new();
         for entry in index.entries() {
             let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
@@ -1154,12 +1161,15 @@ impl Repository {
                 Err(error) => return Err(error.into()),
             }
         }
+        profile::since(profile::STATUS_STAT, stat_start);
 
-        let untracked = worktree::list_files(&self.root)?
+        let untracked_start = profile::stamp();
+        let untracked = all_files
             .into_iter()
             .filter(|path| !index_map.contains_key(path.as_str()))
             .filter(|path| !path_under_mount(path, &mounts))
             .collect();
+        profile::since(profile::STATUS_UNTRACKED, untracked_start);
 
         Ok(Status {
             head,
@@ -1223,12 +1233,14 @@ impl Repository {
         {
             return Err(CoreError::NoChanges);
         }
+        let tree_start = profile::stamp();
         let tree_id = write_tree_with_limits(
             &self.store,
             index.entries(),
             &mounts,
             self.config.max_path_bytes,
         )?;
+        profile::since(profile::TREE_BUILD, tree_start);
 
         let parents = if ref_state.head.is_zero() {
             Vec::new()
@@ -1699,7 +1711,8 @@ impl Repository {
     }
 
     pub fn fsck(&self) -> Result<crate::fsck::FsckReport, CoreError> {
-        crate::fsck::run(
+        let start = profile::stamp();
+        let report = crate::fsck::run(
             &self.store,
             &self.refs,
             &self.metro_dir,
@@ -1707,7 +1720,9 @@ impl Repository {
             &self.index_next_path(),
             self.line_id,
             self.config.max_path_bytes,
-        )
+        )?;
+        profile::since(profile::FSCK, start);
+        Ok(report)
     }
 
     /// Check every line, tag and tombstone in the repository.
@@ -1724,14 +1739,17 @@ impl Repository {
                 .map_err(|_| CoreError::CorruptRef(format!("invalid tombstone head for {id}")))?;
             tombstones.push((id, head));
         }
-        crate::fsck::run_all(
+        let start = profile::stamp();
+        let report = crate::fsck::run_all(
             &self.store,
             &self.metro_dir,
             &lines,
             &tags,
             &tombstones,
             self.config.max_path_bytes,
-        )
+        )?;
+        profile::since(profile::FSCK, start);
+        Ok(report)
     }
 
     /// Bump the repository format to v2 (Mount / sideline support). Trees are

@@ -29,4 +29,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # R10: deterministic decode fuzz (1M iterations).
 wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && cargo run --release -p metro-fuzz --locked -- 1000000"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# v0.3 performance regression gate (smoke, 2k files).
+wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && sh scripts/perf-gate.sh 2000"
 exit $LASTEXITCODE

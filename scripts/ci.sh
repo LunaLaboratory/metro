@@ -13,6 +13,9 @@ cargo test -p metro-core --features fault --locked
 # R10: deterministic decode fuzz (1M iterations).
 cargo run --release -p metro-fuzz --locked -- 1000000
 
+# v0.3 performance regression gate (smoke, 2k files).
+sh scripts/perf-gate.sh 2000
+
 if command -v cargo-deny >/dev/null 2>&1; then
     cargo deny check
 else

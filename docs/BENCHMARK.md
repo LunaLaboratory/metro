@@ -91,3 +91,48 @@ metro 単体の数値ではなく、同じ環境・データ・操作・耐久�
 - 他 VCS の公開ベンチマークと条件が違う数値を比較しない。
 - 単一実行の結果を断定に使わない（最低 3 回、中央値と範囲を記録）。
 - 性能のために default の耐久性を下げない。下げる場合は D13 の決議と明示的な opt-in を必要とする。
+
+## 9. 位相別プロファイリング
+
+`METRO_PROFILE=1` を付けると、CLI が処理終了時に位相別の累積時間を stderr に出す。
+
+```sh
+METRO_PROFILE=1 target/release/metro add . 2> profile.txt
+```
+
+| スロット | 内容 |
+|---|---|
+| `write.encode` | object header + payload のエンコード |
+| `write.compress` | zstd 圧縮 |
+| `write.temp` | temp file の作成・書き込み |
+| `write.file_sync` | `sync_all` |
+| `write.rename` | temp → object の rename |
+| `write.dir_sync` | fanout / objects / .metro の fsync |
+| `add.read` | worktree ファイルの読み込み |
+| `commit.tree_build` | index → tree の構築 |
+| `status.walk` | ディレクトリ走査 |
+| `status.stat` | stat / hash / mode 比較 |
+| `status.untracked` | untracked 判定 |
+| `fsck` | fsck 全体 |
+
+- これらは累積値。1 操作あたりの平均は「累積 / 対象件数」で求める。
+- 本番の性能に影響しないよう、`METRO_PROFILE` 未設定時はタイマーを取らない。
+
+## 10. Performance Regression Gate
+
+`scripts/perf-gate.sh` がスモーク（既定 2,000 files）を実行し、以下を検査する。
+
+- `fsck` が 0
+- 初回 add / commit / status / fsck が閾値内（2k 用の緩い閾値）
+- 3,000 件以上は計測のみ（v0.3 目標の追跡用）
+
+実行:
+
+```sh
+sh scripts/perf-gate.sh          # 2,000 files, gate
+sh scripts/perf-gate.sh 10000    # 10k, report only
+sh scripts/perf-gate.sh 100000   # 100k, report only
+```
+
+CI へ組み込む場合は、WSL の `ci-wsl.ps1` から smoke を呼ぶ。cold / warm は別途記録し、CI では warm のみと明記する。
+
