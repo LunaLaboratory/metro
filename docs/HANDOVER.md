@@ -239,9 +239,9 @@ Start-VM -Name metro-test
 
 ## 9. 直近の次タスク
 
-1. v0.2.2 sideline 本体（metro dir 名のパラメータ化、line sideline add/list、Mount の status/checkout/commit 対応）
+1. v0.3 性能ワークストリーム: D13 / D14 を決議し、BENCHMARK.md の環境を整備（`PERF-ADVISORY-2026-11-08.md`）
 2. fault feature の crate 分離（R5、v0.2）
-3. central pack / sideline merge / fork sideline（v0.2.2 後半〜v0.3）
+3. 初回 `add .` の性能改善（batch / 圧縮 / fsync のまとめ）
 4. branchline の `remove` / orphan 検出 / `branchline_root` 設定
 
 ---

@@ -40,6 +40,8 @@ v0.1 の規範:
 - `docs/HANDOVER.md`: 引き継ぎ資料（環境・再現手順・既知の制約）
 - `docs/PERF-2026-11-05.md`: 10k files 性能
 - `docs/PERF-2026-11-07-100k.md`: 100k files 性能（WSL ext4）
+- `docs/PERF-ADVISORY-2026-11-08.md`: 性能改善アドバイザリの評価
+- `docs/BENCHMARK.md`: ベンチマーク方針（multi-VCS / cold-warm / durability）
 - `docs/VM-POWERLOSS.md`: QEMU + Ubuntu 24.04 電源断近似試験
 - `DEPENDENCIES.md`: 依存と MSRV
 

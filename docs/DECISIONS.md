@@ -154,6 +154,16 @@
 - 推奨: **(a) を既定**。性能が必要なユーザー向けに (b) を明示 opt-in で追加する場合は、D1 の合格条件（電源断で fsck 0）を (b) に適用しないことを明記する。
 - 期限: v0.3 の性能作業前。
 
+### D14. packfile の採用と形式（決議待ち）
+
+- 背景: 100k files で loose object 100,102 個 / 416 MiB（元データの約 136 倍）。`PERF-ADVISORY-2026-11-08.md` の P0。
+- 選択肢:
+  - (a) loose object を維持し、pack は任意のバックアップ形式に限定する
+  - (b) packfile を primary storage にし、loose は一時領域のみとする
+  - (c) loose と pack を併存させ、`gc` で pack に統合する（読み取りは両方）
+- 推奨: **(c)**。まず loose との共存と `gc --pack` を実装し、crash recovery / fsck / delta の可否を検証してから primary 化を判断する。
+- 検討必須: pack index、delta compression の採用可否、pack の atomic 更新、部分破損時の復旧、pack 内 object の verify。
+
 ---
 
 ## 5. 決議の期限
@@ -165,7 +175,7 @@
 | v0.2 設計前 | D7, D9, D10（**2026-11-07 決定済み**） |
 | 追加 | D8（**2026-11-07 決定済み**。v0.1.x は固定 + 非既定値拒否、v0.2.3 で貫通） |
 | v0.3 設計前 | D11, D12 |
-| v0.3 性能作業前 | D13 |
+| v0.3 性能作業前 | D13, D14 |
 
 ---
 

@@ -99,7 +99,7 @@
 
 #### v0.2.1 branchline（external checkout）
 
-設計・実装: `docs/V0.2.1-BRANCHLINE.md`（2026-11-07）。**最小実装済み**。
+設計・実装: `docs/V0.2.1-BRANCHLINE.md`（2026-11-07）。**実装済み（`remove` / orphan 検出は残）**。
 
 - `.metro_branchline`、`checkouts/<line-id>`
 - 共有 object store、worktree のみ複製
@@ -113,7 +113,7 @@
 
 #### v0.2.2 sideline（nested repo + Mount）
 
-設計: `docs/V0.2.2-SIDELINE.md`（2026-11-07）。**基盤（tree v2 / Mount / migrate）実装済み、sideline 本体は未実装**。
+設計: `docs/V0.2.2-SIDELINE.md`（2026-11-07）。**add / list / merge / pack / restore / fork 実装済み。`remove` / sparse view は残**。
 
 - `.metro_sideline`、Mount tree entry（kind=3）
 - fork ID `[BranchlineID]-[SidelineID]`
@@ -129,7 +129,7 @@
 #### v0.2.3 規模
 
 - chunking（content-defined chunk、chunklist object）。**実装済み（2026-11-07）**
-- pack / 圧縮の改善
+- pack / 圧縮の改善（D14 決議後）
 - GC（tombstone を root、未到達 object 削除）。**`metro gc [--dry-run]` 実装済み（2026-11-07）**
 - 100k files / 10 GB の bench。**計測済み（2026-11-07、`PERF-2026-11-07-100k.md`）。status 1.3 s / commit 2.4 s / 初回 add 792 s。stretch 目標は未達**
 - `max_path_bytes` の config 貫通。**実装済み（2026-11-07）**
@@ -178,6 +178,32 @@
 - 2 line の merge が conflict を含めて再現可能
 - push / pull で object 欠落がなく、`fsck` が通る
 - merge 競合の自動テスト
+
+#### v0.3 性能ワークストリーム
+
+評価: `docs/PERF-ADVISORY-2026-11-08.md` / 測定方針: `docs/BENCHMARK.md`。D13 / D14 の決議後に着手する。
+
+| 優先 | 作業 | 完了条件 |
+|---|---|---|
+| P0 | Transactional Bulk Durability（D13） | `durability.mode` を追加し、ref が指す object の消失を防ぐ。QEMU 電源断で fsck 0 |
+| P0 | Pack-based Object Storage（D14） | loose と pack の共存、`gc --pack`、pack の verify / crash recovery。100k で storage と fsck が改善 |
+| P1 | Incremental Filesystem Scanning | directory mtime / file_id で status を短縮。OS 通知は抽象化 + 再スキャン |
+| P1 | Tree Construction Optimization | 100k entries の commit < 500 ms |
+| P1 | Parallel Object Processing | single writer を維持し、read / hash / compress / object 書き込みを並列化 |
+| P2 | Stat Cache Extension | file_id を実装し、再 add / status を改善 |
+| P2 | Commit Graph | 履歴大規模化時に再評価（現状は保留） |
+
+暫定目標（開発目標、保証値ではない）:
+
+| 操作 | v0.2.3 | v0.3 目標 |
+|---|---:|---:|
+| 初回 add（100k） | 791.9 s | < 10 s（durability 契約の変更が前提） |
+| 再 add（100k） | 10.8 s | < 3 s |
+| status（100k） | 1.30 s | < 200 ms |
+| commit（100k） | 2.40 s | < 500 ms |
+| fsck（100k） | 2.54〜16.9 s | < 5 s |
+
+> 初回 add < 10 s は D13 で `critical` を維持する場合に再設定する可能性がある。耐久性を下げて目標を達成しない。
 
 ---
 
@@ -239,7 +265,8 @@ v0.2.0 line 基本
 7. fault feature の crate 分離（R5、v0.2）
 8. decode fuzz（R10）— 完了（`metro-fuzz`、1M 回）
 9. line 基本（tag / line add/change/end）の設計確定 — 完了（`V0.2-LINE.md`）
-10. branchline / sideline の最小 e2e
+10. branchline / sideline の最小 e2e — 完了（v0.2.1 / v0.2.2）
+11. v0.3 性能ワークストリーム（D13 / D14 決議後、`PERF-ADVISORY-2026-11-08.md`）
 
 ---
 
