@@ -69,7 +69,7 @@
 | Windows の atomic replace | PARTIAL | `std::fs::rename` | `ReplaceFileW` のメタデータ保持は未使用 |
 | Windows の directory fsync | PARTIAL | best-effort（no-op） | 仕様どおり |
 | critical: object fsync → ref 更新 | OK | `Repository::commit` | |
-| critical: 参照先 object の存在とハッシュを再検証 | OK | `verify_object_graph` | commit 前に到達可能 object を全読み |
+| critical: 参照先 object の存在と型を再検証（内容 hash は fsck） | PARTIAL | `verify_new_commit` | 全 object read を廃止（D15）。hash は fsck が全件検査 |
 | index.next を書く → ref CAS → index apply | OK | `Repository::commit` | fault test 8 境界 |
 | reset --soft / --mixed | OK | `Repository::reset_soft` / `reset_mixed` | |
 | index 破損 → `fsck --rebuild-index` | OK | `Repository::rebuild_index_from_head` | |
@@ -111,7 +111,7 @@
 | checkout は ref を変えない | OK | `checkout_entries` | |
 | fsck は読み取り専用 | OK | `fsck::run` | |
 | commit 手順 1-3（tree / object / fsync） | OK | `commit` | |
-| commit 手順 4（参照 object の検証） | OK | `verify_object_graph` | |
+| commit 手順 4（参照 object の存在と型の検証） | PARTIAL | `verify_new_commit` | 内容 hash は fsck（D15） |
 | commit 手順 5-6（index.next / fsync） | OK | `Index::write` | |
 | commit 手順 7-9（ref temp / replace / dir fsync） | OK | `atomic_write` | |
 | commit 手順 10-11（index apply / dir fsync） | OK | `atomic_replace` | |

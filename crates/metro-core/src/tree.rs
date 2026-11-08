@@ -168,7 +168,7 @@ fn write_dir(
         }
     }
     let tree = Tree::new(entries)?;
-    Ok(store.write(&Object::Tree(tree))?)
+    Ok(store.write_deferred(&Object::Tree(tree))?)
 }
 
 /// Flatten a tree into index entries. Stat fields are zeroed and must be

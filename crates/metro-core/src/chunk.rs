@@ -44,14 +44,14 @@ pub fn chunk_and_store(store: &ObjectStore, data: &[u8]) -> Result<ObjectId, Cor
     let mut chunks = Vec::new();
     for (offset, length) in split_ranges(data) {
         let blob = Blob::new(data[offset..offset + length].to_vec());
-        let id = store.write(&Object::Blob(blob))?;
+        let id = store.write_deferred(&Object::Blob(blob))?;
         chunks.push(ChunkRef {
             id,
             len: length as u64,
         });
     }
     let list = ChunkList::new(chunks)?;
-    Ok(store.write(&Object::ChunkList(list))?)
+    Ok(store.write_deferred(&Object::ChunkList(list))?)
 }
 
 /// Compute the chunk list id for `data` without writing any object.

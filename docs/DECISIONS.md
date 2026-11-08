@@ -152,7 +152,7 @@
   - (b) `durability.mode = "fast"` を追加し、object の fsync を省略して commit 時に ref だけ fsync する（電源断で object 消失のリスクを明示的に受容）
   - (c) `durability.mode = "bulk"`: object を fsync せずに書き、commit 前に store 全体を一括同期する（Linux の `syncfs` 等が必要。可搬性の設計が必要）
 - 推奨: **(a) を既定**。性能が必要なユーザー向けに (b) を明示 opt-in で追加する場合は、D1 の合格条件（電源断で fsck 0）を (b) に適用しないことを明記する。
-- 期限: v0.3 の性能作業前。
+- **実施状況（2026-11-08）**: directory fsync を `write_deferred` + `flush_pending_dirs` でバッチ化。file fsync は各 object で維持し、add は index 更新前、commit は ref 更新前に flush する。bulk / fast モードは未決。
 
 ### D14. packfile の採用と形式（決議待ち）
 
@@ -163,6 +163,14 @@
   - (c) loose と pack を併存させ、`gc` で pack に統合する（読み取りは両方）
 - 推奨: **(c)**。まず loose との共存と `gc --pack` を実装し、crash recovery / fsck / delta の可否を検証してから primary 化を判断する。
 - 検討必須: pack index、delta compression の採用可否、pack の atomic 更新、部分破損時の復旧、pack 内 object の verify。
+
+### D15. commit 時の object 検証範囲（決定済み 2026-11-08）
+
+- 背景: 100k commit の 18.2 s のうち 16.7 s が `verify_new_commit` の全 object read（`docs/bench/2026-11-08-100k.md`）。
+- **決定**: commit は新しい tree の全参照について **存在 + 型（header）** を検証する。内容ハッシュ / 展開の全件検証は `fsck` が担う。`add` は書き込み時に内容を検証する。
+- 維持する保証: **ref は存在しない object / 型の違う object を指さない**。
+- 失う保証: commit 時点での bitrot 検出。破損 object は commit を通り得るが、`fsck` が全件検査する。
+- 追加条件: add と commit が別プロセスの場合も、参照先の存在確認は commit で行う。
 
 ---
 

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use metro_domain::{Blob, Commit, FileMode, Identity, LineId, Object, ObjectId, TreeEntryKind};
+use metro_domain::{
+    Blob, Commit, FileMode, Identity, LineId, Object, ObjectId, ObjectType, TreeEntryKind,
+};
 use metro_format::object_id;
 #[cfg(feature = "fault")]
 use metro_storage::fault::{self, FaultPoint};
@@ -938,6 +940,7 @@ impl Repository {
         self.recover_locked()?;
         let mut index = self.read_index()?;
         let entry = self.stage_into_index(&mut index, &relative)?;
+        self.store.flush_pending_dirs()?;
         self.write_index(&index)?;
         Ok(entry)
     }
@@ -975,6 +978,7 @@ impl Repository {
                 return Err(CoreError::InvalidPath(relative));
             }
         }
+        self.store.flush_pending_dirs()?;
         self.write_index(&index)?;
         Ok(count)
     }
@@ -1015,6 +1019,7 @@ impl Repository {
                 Err(error) => return Err(error.into()),
             }
         }
+        self.store.flush_pending_dirs()?;
         self.write_index(&index)?;
         Ok(count)
     }
@@ -1053,7 +1058,11 @@ impl Repository {
         let (blob_id, flags) = if contents.len() as u64 >= metro_domain::CHUNK_THRESHOLD_BYTES {
             (crate::chunk::chunk_and_store(&self.store, &contents)?, 1)
         } else {
-            (self.store.write(&Object::Blob(Blob::new(contents)))?, 0)
+            (
+                self.store
+                    .write_deferred(&Object::Blob(Blob::new(contents)))?,
+                0,
+            )
         };
         let entry = IndexEntry::new(
             relative,
@@ -1266,8 +1275,9 @@ impl Repository {
             message,
             self.line_id,
         )?;
-        let commit_id = self.store.write(&Object::Commit(commit))?;
+        let commit_id = self.store.write_deferred(&Object::Commit(commit))?;
         self.verify_new_commit(commit_id, tree_id)?;
+        self.store.flush_pending_dirs()?;
 
         let next_generation = ref_state
             .generation
@@ -2002,30 +2012,64 @@ impl Repository {
     /// Parents are verified by `read_commit` in the commit path; deep history
     /// verification is `fsck`'s job.
     fn verify_new_commit(&self, commit_id: ObjectId, tree_id: ObjectId) -> Result<(), CoreError> {
-        self.store.verify(commit_id)?;
+        // The commit object is small; read it fully. The 100k blobs referenced
+        // by the tree are checked for existence and kind only (header read),
+        // not hash/decompress: `add` validated content at write time and
+        // `fsck` performs the full hash pass. This keeps "a ref never points
+        // at a missing/mistyped object" without re-reading every blob.
+        match self.store.read(commit_id)? {
+            Object::Commit(_) => {}
+            other => {
+                return Err(CoreError::CorruptIndex(format!(
+                    "new object is {:?}, expected commit: {commit_id}",
+                    other.object_type()
+                )))
+            }
+        }
         let mut stack = vec![tree_id];
         let mut visited = HashSet::new();
         while let Some(id) = stack.pop() {
             if !visited.insert(id) {
                 continue;
             }
-            match self.store.read(id)? {
-                Object::Tree(tree) => {
-                    for entry in tree.entries() {
-                        if entry.kind == TreeEntryKind::Mount {
-                            // The sideline head lives in its own store.
-                            continue;
+            match self.store.object_type(id)? {
+                ObjectType::Tree => match self.store.read(id)? {
+                    Object::Tree(tree) => {
+                        for entry in tree.entries() {
+                            if entry.kind == TreeEntryKind::Mount {
+                                // The sideline head lives in its own store.
+                                continue;
+                            }
+                            stack.push(entry.id);
                         }
-                        stack.push(entry.id);
                     }
-                }
-                Object::Blob(_) => {}
-                Object::ChunkList(list) => {
-                    for chunk in list.chunks() {
-                        stack.push(chunk.id);
+                    other => {
+                        return Err(CoreError::CorruptIndex(format!(
+                            "{id} is {:?}, expected tree",
+                            other.object_type()
+                        )))
                     }
-                }
-                Object::Commit(_) => {
+                },
+                ObjectType::Blob => {}
+                ObjectType::ChunkList => match self.store.read(id)? {
+                    Object::ChunkList(list) => {
+                        for chunk in list.chunks() {
+                            if self.store.object_type(chunk.id)? != ObjectType::Blob {
+                                return Err(CoreError::CorruptIndex(format!(
+                                    "chunk {} is not a blob",
+                                    chunk.id
+                                )));
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(CoreError::CorruptIndex(format!(
+                            "{id} is {:?}, expected chunk list",
+                            other.object_type()
+                        )))
+                    }
+                },
+                ObjectType::Commit => {
                     return Err(CoreError::CorruptIndex(format!(
                         "tree points at a commit: {id}"
                     )))

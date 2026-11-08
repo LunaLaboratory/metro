@@ -54,6 +54,7 @@
 - temp file 名は `<pid>-<random>.tmp`。内容の意味は持たせない。
 - Windows の atomic replace は `ReplaceFileW` 相当を使う。`std::fs::rename` は既存ファイルを置換できない場合があるため、`tempfile` の persist / `MoveFileExW` をラップする。
 - Unix では rename 後に親ディレクトリを fsync する。これを省略すると、電源断で rename が失われる可能性がある。
+- **directory fsync はバッチ化できる**（`write_deferred` + `flush_pending_dirs`）。各 object の file fsync は維持し、directory だけをまとめて同期する。deterministic な順序として、add は index 更新前、commit は ref 更新前に flush する。
 - Windows にはディレクトリ fsync がない。file の FlushFileBuffers と replace を使い、directory の耐久性は best-effort とする。この差は `STORAGE.md` の検証項目に含める。
 
 ---
@@ -70,9 +71,9 @@ mode = "critical"
 - v0.1 は `critical` のみ。
 - `critical` の意味:
   1. object / tree / commit を書く
-  2. 各 object を fsync する
-  3. object の親ディレクトリを fsync する
-  4. 参照先 object の存在とハッシュを検証する
+  2. 各 object の file を fsync する（directory fsync はバッチでまとめる）
+  3. object の親ディレクトリを flush で fsync する
+  4. 参照先 object の存在と型（header）を検証する（内容 hash は fsck）
   5. ref を temp に書き、fsync する
   6. ref を atomic replace する
   7. ref の親ディレクトリを fsync する
@@ -80,7 +81,7 @@ mode = "critical"
   9. index を更新する（後述）
   10. audit を append する（best-effort）
 
-- **object を fsync する前に ref を更新してはならない。**
+- **object の file fsync 前に ref を更新してはならない。** directory fsync はバッチ化できるが、ref 更新前に flush 済みであること。
 - ref が指す object が存在しない状態は `CorruptRepository`。書き込みを拒否する。
 - `none` / `all` は v0.2。v0.1 では設定を受け付けない。
 

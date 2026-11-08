@@ -11,10 +11,12 @@
 //! The header is kept uncompressed so `payload_len` can be checked before
 //! decompression. Object IDs are computed over the uncompressed header+payload.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use fs4::fs_std::FileExt;
 use metro_domain::{Object, ObjectId, ObjectType};
@@ -166,10 +168,11 @@ impl std::error::Error for StorageError {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ObjectStore {
     metro_dir: PathBuf,
     max_object_size: u32,
+    pending_dirs: Mutex<BTreeSet<PathBuf>>,
 }
 
 impl ObjectStore {
@@ -177,6 +180,7 @@ impl ObjectStore {
         Self {
             metro_dir: metro_dir.into(),
             max_object_size,
+            pending_dirs: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -274,6 +278,35 @@ impl ObjectStore {
     }
 
     pub fn write(&self, object: &Object) -> Result<ObjectId, StorageError> {
+        self.write_internal(object, false)
+    }
+
+    /// Like `write`, but defers directory fsync until `flush_pending_dirs`.
+    /// File data is still fsynced per object; only the directory entries are
+    /// batched. Callers must flush before making objects reachable from a ref.
+    pub fn write_deferred(&self, object: &Object) -> Result<ObjectId, StorageError> {
+        self.write_internal(object, true)
+    }
+
+    /// Fsync all directories touched by `write_deferred` calls.
+    pub fn flush_pending_dirs(&self) -> Result<(), StorageError> {
+        let dirs: Vec<PathBuf> = {
+            let mut pending = self
+                .pending_dirs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut *pending).into_iter().collect()
+        };
+        for dir in dirs {
+            fsync_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    fn write_internal(&self, object: &Object, defer_dirs: bool) -> Result<ObjectId, StorageError> {
         let encode_start = profile::stamp();
         let raw = encode_object(object)?;
         profile::since(profile::ENCODE, encode_start);
@@ -326,17 +359,29 @@ impl ObjectStore {
         profile::since(profile::RENAME, rename_start);
         #[cfg(feature = "fault")]
         crate::fault::hit(crate::fault::FaultPoint::ObjectAfterRename)?;
-        let dir_start = profile::stamp();
-        fsync_dir(parent)?;
-        profile::since(profile::DIR_SYNC, dir_start);
-        // A newly created fanout directory is a new entry in `objects/`.
-        // Without syncing the parent, a power loss can drop the directory
-        // (and the object inside it) while the later, synced ref survives.
-        if !fanout_existed {
-            fsync_dir(&objects_dir)?;
-            if !objects_existed {
-                if let Some(metro_dir) = objects_dir.parent() {
-                    fsync_dir(metro_dir)?;
+        if defer_dirs {
+            let mut pending = self
+                .pending_dirs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.insert(parent.to_path_buf());
+            pending.insert(objects_dir.clone());
+            if let Some(metro_dir) = objects_dir.parent() {
+                pending.insert(metro_dir.to_path_buf());
+            }
+        } else {
+            let dir_start = profile::stamp();
+            fsync_dir(parent)?;
+            profile::since(profile::DIR_SYNC, dir_start);
+            // A newly created fanout directory is a new entry in `objects/`.
+            // Without syncing the parent, a power loss can drop the directory
+            // (and the object inside it) while the later, synced ref survives.
+            if !fanout_existed {
+                fsync_dir(&objects_dir)?;
+                if !objects_existed {
+                    if let Some(metro_dir) = objects_dir.parent() {
+                        fsync_dir(metro_dir)?;
+                    }
                 }
             }
         }

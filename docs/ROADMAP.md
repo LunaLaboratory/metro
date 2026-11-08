@@ -181,30 +181,34 @@
 
 #### v0.3 性能ワークストリーム
 
-評価: `docs/PERF-ADVISORY-2026-11-08.md` / 測定方針: `docs/BENCHMARK.md`。D13 / D14 の決議後に着手する。
+評価: `docs/PERF-ADVISORY-2026-11-08.md` / 測定方針: `docs/BENCHMARK.md` / 材料: `docs/bench/2026-11-08-D13-D14.md`。
 
-| 優先 | 作業 | 完了条件 |
+| 優先 | 作業 | 状態 / 完了条件 |
 |---|---|---|
-| P0 | Transactional Bulk Durability（D13） | `durability.mode` を追加し、ref が指す object の消失を防ぐ。QEMU 電源断で fsck 0 |
-| P0 | Pack-based Object Storage（D14） | loose と pack の共存、`gc --pack`、pack の verify / crash recovery。100k で storage と fsck が改善 |
-| P1 | Incremental Filesystem Scanning | directory mtime / file_id で status を短縮。OS 通知は抽象化 + 再スキャン |
-| P1 | Tree Construction Optimization | 100k entries の commit < 500 ms |
-| P1 | Parallel Object Processing | single writer を維持し、read / hash / compress / object 書き込みを並列化 |
-| P2 | Stat Cache Extension | file_id を実装し、再 add / status を改善 |
-| P2 | Commit Graph | 履歴大規模化時に再評価（現状は保留） |
-| Gate | Performance Regression Gate | 2k smoke を CI で実行（`scripts/perf-gate.sh`）。10k / 100k は計測のみ |
+| P0 | commit の全 object 再検証を整理（D15） | **実装済み（存在 + header 型。hash は fsck）** |
+| P0 | directory fsync のバッチ化（D13 の一部） | **実装済み（file fsync は維持）** |
+| P0 | bounded parallel object processing | single writer を維持し、read / hash / compress / object 書き込みを 1/2/4/8/16 で測定 |
+| P0 | Transactional Bulk Durability（D13） | 決議後に `durability.mode` を追加。ref が指す object の消失を防ぐ |
+| P1 | tree object の再利用 | 変更のないサブツリーを再生成しない。部分変更 commit で検証 |
+| P1 | pack index / pack 読み込み | fsck / commit の open 回数を削減 |
+| P1 | `gc --pack` | loose を pack に統合。storage / fsck の改善を確認 |
+| P1 | Incremental Filesystem Scanning | directory mtime / file_id で status を短縮。OS 通知は再スキャン付き |
+| P2 | pack への直接 add | 初回 add を pack として永続化（形式と recovery の検証後） |
+| P2 | Stat Cache Extension / Commit Graph | file_id 実装 / 履歴大規模化時に再評価 |
+| Gate | Performance Regression Gate | 2k smoke を CI。10k / 100k は計測のみ |
 
 暫定目標（開発目標、保証値ではない）:
 
-| 操作 | v0.2.3 | v0.3 目標 |
-|---|---:|---:|
-| 初回 add（100k） | 791.9 s | < 10 s（durability 契約の変更が前提） |
-| 再 add（100k） | 10.8 s | < 3 s |
-| status（100k） | 1.30 s | < 200 ms |
-| commit（100k） | 2.40 s | < 500 ms |
-| fsck（100k） | 2.54〜16.9 s | < 5 s |
+| 操作 | 現状（cold 100k） | 次の目標 | 中長期 |
+|---|---:|---:|---:|
+| 初回 add | 747.5 s | < 120 s（dir batch + parallel） | pack 直接取り込み後に再評価 |
+| 再 add | 17.4 s | < 3 s | |
+| status | 1.77 s | < 500 ms | < 200 ms |
+| commit | 18.2 s | < 2 s（検証削減） | < 500 ms |
+| fsck | 17.6 s | pack 化後に再評価 | < 5 s |
+| log | < 10 ms | < 10 ms | |
 
-> 初回 add < 10 s は D13 で `critical` を維持する場合に再設定する可能性がある。耐久性を下げて目標を達成しない。
+> 初回 add < 10 s は撤回し、< 120 s を暫定目標とする。durability を下げて目標を達成しない。
 
 ---
 
