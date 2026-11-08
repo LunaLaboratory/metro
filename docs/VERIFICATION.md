@@ -218,7 +218,7 @@
 | 実プロセス kill | OK | `tests/process_crash.rs` |
 | 電源断 | OK | QEMU + Ubuntu 24.04（`cache=unsafe`）でランダム 50 + 境界別 50 サイクル。全 100 サイクルで `fsck` 0、untracked sentinel 消失 0。`docs/VM-POWERLOSS.md` |
 | Linux / ARM64 実機 | PARTIAL | WSL2 Ubuntu x86_64 は全テスト通過。ARM64 は対象外（A2/A3） |
-| 10 万ファイル性能 | PARTIAL | 100k cold: add 338 s（v2、dir_sync バッチ後）/ commit 3.4 s（v3、検証並列）/ status 1.66 s / fsck 16.3 s。`docs/bench/2026-11-08-v2-100k.md` |
+| 10 万ファイル性能 | PARTIAL | 100k cold: add 55.9 s（16w）/ 107.7 s（4w）、commit 3.4 s、status 1.66 s、fsck 16.3 s。`docs/bench/2026-11-09-parallel-add.md` |
 | malicious repo fuzz | PARTIAL | `metro-fuzz` で object / index / ref の decode を 1M 回（CI も 1M）。repo 全体（fsck / checkout / add の悪性入力）は v0.2 |
 
 ---

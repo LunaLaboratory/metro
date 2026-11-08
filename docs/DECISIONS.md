@@ -152,6 +152,8 @@
   - (b) `durability.mode = "fast"` を追加し、object の fsync を省略して commit 時に ref だけ fsync する（電源断で object 消失のリスクを明示的に受容）
   - (c) `durability.mode = "bulk"`: object を fsync せずに書き、commit 前に store 全体を一括同期する（Linux の `syncfs` 等が必要。可搬性の設計が必要）
 - 推奨: **(a) を既定**。性能が必要なユーザー向けに (b) を明示 opt-in で追加する場合は、D1 の合格条件（電源断で fsck 0）を (b) に適用しないことを明記する。
+- **並列化の実測（2026-11-09）**: critical のまま 100k add が 55.9 s（16 worker、12 vCPU）。現時点で bulk は不要と判断し、**採用しない**。
+- 既定 worker 数は `min(2 × CPU, 16)`。`METRO_WORKERS` で上書きできる。低コア環境で再評価する。
 - **実施状況（2026-11-08）**: directory fsync を `write_deferred` + `flush_pending_dirs` でバッチ化。file fsync は各 object で維持し、add は index 更新前、commit は ref 更新前に flush する。bulk / fast モードは未決。
 - **並列化（2026-11-09）**: `METRO_WORKERS` で add の read / hash / compress / file_sync / rename を並列化（静的チャンク、index と ref は単一 writer）。critical を維持したままの改善幅を測定中。
 

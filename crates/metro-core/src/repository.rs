@@ -1033,11 +1033,18 @@ impl Repository {
         if let Some(workers) = self.workers {
             return workers;
         }
-        std::env::var("METRO_WORKERS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| (1..=64).contains(value))
+        if let Ok(value) = std::env::var("METRO_WORKERS") {
+            if let Ok(workers) = value.parse::<usize>() {
+                if (1..=64).contains(&workers) {
+                    return workers;
+                }
+            }
+        }
+        // I/O-bound default: oversubscribe the CPU count a little, capped at 16.
+        std::thread::available_parallelism()
+            .map(|parallelism| (parallelism.get() * 2).min(16))
             .unwrap_or(1)
+            .max(1)
     }
 
     /// Stage independent files. Reads, hashes, compresses and writes objects in

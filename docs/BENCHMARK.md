@@ -138,7 +138,7 @@ CI へ組み込む場合は、WSL の `ci-wsl.ps1` から smoke を呼ぶ。cold
 
 ## 11. 並列 add ベンチマーク
 
-- `METRO_WORKERS=<n>`（1〜64、既定 1）で add の read / hash / compress / file_sync / rename を並列化する。
+- `METRO_WORKERS=<n>`（1〜64）で add の read / hash / compress / file_sync / rename を並列化する。既定は `min(2 × CPU, 16)`。
 - index 更新と ref 更新は単一スレッドのまま（single writer を維持）。
 - 実装は **静的なチャンク分割**。動的な bounded queue ではないため、同時処理数 = worker 数、メモリはおおよそ `workers × 最大ファイルサイズ`。
 - `scripts/parallel-bench.sh` でサイズと worker 数の組み合わせを測定する。
