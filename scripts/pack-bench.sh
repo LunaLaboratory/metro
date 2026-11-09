@@ -44,7 +44,7 @@ profile_line() {
     # Sum of the named profile slot, in seconds, or 0.
     local file=$1 name=$2
     [ -f "$file" ] || { echo 0; return; }
-    awk -v name="$name" '$2 == name { printf "%.3f", $3 }' "$file" | tail -n1 | grep . || echo 0
+    awk -v name="$name:" '$2 == name { printf "%.3f", $3 }' "$file" | tail -n1 | grep . || echo 0
 }
 
 storage() {

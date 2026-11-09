@@ -178,6 +178,8 @@
   - (c) loose と pack を併存させ、`gc` で pack に統合する（読み取りは両方）
 - 推奨: **(c)**。まず loose との共存と `gc --pack` を実装し、crash recovery / fsck / delta の可否を検証してから primary 化を判断する。
 - 検討必須: pack index、delta compression の採用可否、pack の atomic 更新、部分破損時の復旧、pack 内 object の verify。
+- **実測（2026-11-10、100k cold）**: fsck 18.53 → **1.85 s**（read.io 14.28 → 0.37 s）、commit 3.06 → **0.72 s**（verify.objects 2.73 → 0.13 s）、allocated 416 MiB → **26 MiB**、`gc --pack` 13.1 s。`docs/bench/2026-11-10-pack.md`。
+- **実装（2026-11-10）**: `crates/metro-storage/src/pack.rs`、`ObjectStore` の loose→pack フォールバック、`gc --pack`（増分・冪等・loose は残す）、fsck の pack 検証。削除フェーズ（`gc --prune-packed`）は未実装のため、loose が残る限り読み込みは loose 優先のまま。
 
 ### D15. commit 時の object 検証範囲（決定済み 2026-11-08）
 

@@ -74,6 +74,11 @@
 | reset --soft / --mixed | OK | `Repository::reset_soft` / `reset_mixed` | |
 | index 破損 → `fsck --rebuild-index` | OK | `Repository::rebuild_index_from_head` | |
 | single writer / multiple reader | OK | `WriterLock` | reader は lock なし |
+| pack の atomic publish（pack → fsync → rename → dir fsync → index → …） | OK | `metro_storage::pack::write_pack` | 再検証まで含む。孤立 pack は無視 |
+| pack の読み込み（loose 優先 → pack index → `pread`） | OK | `PackSet` / `ObjectStore::read` | 壊れた pack は warning で飛ばす |
+| pack index による存在 / 型の確認 | OK | `ObjectStore::exists` / `object_type` | I/O なし |
+| `gc --pack`（loose は残す、増分・冪等） | OK | `Repository::pack_all` | 削除フェーズは未実装 |
+| fsck の pack 検証（checksum / index / offset） | OK | `fsck::add_pack_problems` | 1 回だけ実行 |
 | persistent lock / stale lock を消さない | OK | `locks/write.lock` | |
 | lock timeout 既定 5 秒 | OK | CLI `--lock-timeout` 既定 5 | core 単体の既定は即時 |
 | `unlock` を提供しない | OK | なし | |
@@ -218,7 +223,7 @@
 | 実プロセス kill | OK | `tests/process_crash.rs` |
 | 電源断 | OK | QEMU + Ubuntu 24.04（`cache=unsafe`）でランダム 50 + 境界別 50 サイクル。全 100 サイクルで `fsck` 0、untracked sentinel 消失 0。`docs/VM-POWERLOSS.md` |
 | Linux / ARM64 実機 | PARTIAL | WSL2 Ubuntu x86_64 は全テスト通過。ARM64 は対象外（A2/A3） |
-| 10 万ファイル性能 | PARTIAL | 100k cold: add 55.9 s（16w）/ 107.7 s（4w）、commit 3.4 s、status 1.66 s、fsck 16.3 s。`docs/bench/2026-11-09-parallel-add.md` |
+| 10 万ファイル性能 | PARTIAL | 100k cold: add 55.9 s（16w）/ 107.7 s（4w）、commit 0.72 s（pack 後）/ 3.06 s（loose）、status 1.66 s、fsck 1.85 s（pack 後）/ 18.5 s（loose）。`docs/bench/2026-11-09-parallel-add.md` / `2026-11-10-pack.md` |
 | malicious repo fuzz | PARTIAL | `metro-fuzz` で object / index / ref の decode を 1M 回（CI も 1M）。repo 全体（fsck / checkout / add の悪性入力）は v0.2 |
 
 ---

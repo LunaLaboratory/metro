@@ -145,3 +145,15 @@ payload_len:   u32        # 展開後の payload 長
 - pack の最大サイズ / 分割単位。
 - 削除フェーズの安全規則（reader との競合）。
 - format v1 freeze 時の pack version の扱い。
+
+## 11. 実装メモ（2026-11-10）
+
+- 実装: `crates/metro-storage/src/pack.rs`。
+- index magic は `METROPIDX` の 9 バイト（本仕様の初版は 8 と誤記していた）。
+- `gc --pack` は**増分**。既に pack にある object は再格納しない（`pack id` は内容から決まるので冪等）。
+- pack に格納する前に各 loose object の**内容を検証**する（壊れた object があれば中断し、pack を作らない）。
+- `gc --pack` は repo-wide lock と全 line lock を取る（`gc` と排他、`--prune-temp` との競合回避）。
+- 読み込みは loose 優先のまま。**削除フェーズが未実装なので、loose を残す限り fsck / commit は loose を読む**。
+- 実測（100k cold、`docs/bench/2026-11-10-pack.md`）: fsck 18.53 → 1.85 s、commit 3.06 → 0.72 s、allocated 416 MiB → 26 MiB、`gc --pack` 13.1 s。
+- `packs/tmp/` の残骸は既存の `fsck` / `--prune-temp` が `.tmp` として検出・削除する。
+- 壊れた pack / index は読み込み時に warning として飛ばし、`fsck` が error にする（1 つの破損で全体が読めなくならない）。

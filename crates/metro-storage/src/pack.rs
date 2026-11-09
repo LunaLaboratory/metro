@@ -337,13 +337,13 @@ impl PackSet {
             }
         }
         indexes.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut matched = Vec::new();
+        let mut matched = std::collections::BTreeSet::new();
         for (id, index_path) in indexes {
             let Some(pack_path) = packs.get(&id) else {
                 set.orphan_indexes.push(index_path);
                 continue;
             };
-            matched.push(id.clone());
+            matched.insert(id.clone());
             match load_pair(&id, pack_path, &index_path) {
                 Ok(loaded) => set.push(loaded),
                 Err(error) => set.warnings.push(format!("pack-{id}: {error}")),

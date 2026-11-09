@@ -190,9 +190,9 @@
 | P0 | bounded parallel object processing | **実装済み（`METRO_WORKERS`、静的チャンク）。100k add 55.9 s（16w）、既定 `min(2 × CPU, 16)`** |
 | P0 | Transactional Bulk Durability（D13） | **不採用（2026-11-10）**。既定 `critical` を維持。別バックエンド / 耐久性モード導入時に再検討 |
 | P1 | tree object の再利用 | 変更のないサブツリーを再生成しない。部分変更 commit で検証 |
-| P1 | pack format / writer / reader / index | `docs/PACK.md` v1。round-trip・破損検出・offset 検証 |
-| P1 | ObjectStore 統合（loose / pack 共存） | loose 優先、なければ pack。commit / fsck の open 回数を削減 |
-| P1 | `gc --pack` | loose を pack に統合（削除しない）。storage / fsck の改善を確認 |
+| P1 | pack format / writer / reader / index | **実装済み（`docs/PACK.md` v1、2026-11-10）** |
+| P1 | ObjectStore 統合（loose / pack 共存） | **実装済み。100k fsck 18.5 s → 1.85 s、commit 3.06 s → 0.72 s** |
+| P1 | `gc --pack` | **実装済み（増分・冪等・loose は残す）**。削除フェーズは未実装 |
 | P1 | Incremental Filesystem Scanning | directory mtime / file_id で status を短縮。OS 通知は再スキャン付き |
 | P2 | pack への直接 add | 初回 add を pack として永続化（形式と recovery の検証後） |
 | P2 | Stat Cache Extension / Commit Graph | file_id 実装 / 履歴大規模化時に再評価 |
@@ -205,8 +205,9 @@
 | 初回 add | 55.9 s（16w）/ 107.7 s（4w） | **達成（< 120 s、12 vCPU）** | pack 直接取り込み後に再評価 |
 | 再 add | 12.1 s（v2） | < 3 s | |
 | status | 1.66 s（cold）/ 1.03 s（warm） | < 500 ms | < 200 ms |
-| commit | 3.4 s（v3） | < 2 s（pack index） | < 500 ms |
-| fsck | 16.3 s（v2） | pack 化後に再評価 | < 5 s |
+| commit | **0.72 s（pack 後）** / 3.4 s（loose） | **達成（< 2 s）** | < 500 ms |
+| fsck | **1.85 s（pack 後）** / 18.5 s（loose） | **達成（< 5 s）** | |
+| `gc --pack` | 13.1 s（100k、1 回） | 並列構築で短縮 | |
 | log | < 10 ms | < 10 ms | |
 
 > 初回 add < 10 s は撤回し、< 120 s を暫定目標とする。durability を下げて目標を達成しない。
@@ -219,9 +220,11 @@
 | D14-B | pack writer / reader | round-trip・破損検出 |
 | D14-C | pack index | ID 検索・offset 検証 |
 | D14-D | ObjectStore 統合 | loose / pack 共存、既存テストが通る |
-| D14-E | `gc --pack` | atomic publish・再実行安全性 |
-| D14-F | fsck 統合 | pack 内 object の完全検証 |
-| D14-G | 性能計測 | 10k / 100k の commit / fsck / storage を再計測 |
+| D14-E | `gc --pack` | atomic publish・再実行安全性 | **実装済み（増分・冪等、loose は残す）** |
+| D14-F | fsck 統合 | pack 内 object の完全検証 | **実装済み（`add_pack_problems`）** |
+| D14-G | 性能計測 | 10k / 100k の commit / fsck / storage を再計測 | **完了（`docs/bench/2026-11-10-pack.md`）** |
+
+残: 削除フェーズ（`gc --prune-packed`）、並列 pack 構築、複数 pack の compaction。
 
 ---
 
