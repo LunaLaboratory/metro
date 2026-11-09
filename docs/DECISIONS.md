@@ -127,7 +127,7 @@
 
 ---
 
-## 4. 決議待ち（v0.3 まで）
+## 4. v0.3 の決議（D13 / D14 決定済み、D11 / D12 待ち）
 
 ### D11. merge の範囲
 
@@ -144,7 +144,13 @@
   - (c) v0.3 では read-only clone のみ
 - 推奨: **(a)**。transport を SSH に限定すると認証を自前実装しなくて済む。
 
-### D13. add の fsync バッチ化 / durability mode（決議待ち）
+### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
+
+- **決定**:
+  - 既定は `critical`。object の file fsync と、ref 更新前の directory flush を維持する。
+  - **bulk durability は採用しない**（現時点）。
+  - 並列 object 処理を採用し、既定 worker は `min(2 × CPU, 16)`。`METRO_WORKERS` で上書きできる。
+  - 将来、別のストレージバックエンドや耐久性モードを導入する際に再検討する。
 
 - 背景: 100k files の初回 `add .` が 791.9 秒。object ごとの fsync が支配的（`PERF-2026-11-07-100k.md`）。
 - 選択肢:
@@ -154,10 +160,16 @@
 - 推奨: **(a) を既定**。性能が必要なユーザー向けに (b) を明示 opt-in で追加する場合は、D1 の合格条件（電源断で fsck 0）を (b) に適用しないことを明記する。
 - **並列化の実測（2026-11-09）**: critical のまま 100k add が 55.9 s（16 worker、12 vCPU）。現時点で bulk は不要と判断し、**採用しない**。
 - 既定 worker 数は `min(2 × CPU, 16)`。`METRO_WORKERS` で上書きできる。低コア環境で再評価する。
-- **実施状況（2026-11-08）**: directory fsync を `write_deferred` + `flush_pending_dirs` でバッチ化。file fsync は各 object で維持し、add は index 更新前、commit は ref 更新前に flush する。bulk / fast モードは未決。
-- **並列化（2026-11-09）**: `METRO_WORKERS` で add の read / hash / compress / file_sync / rename を並列化（静的チャンク、index と ref は単一 writer）。critical を維持したままの改善幅を測定中。
+- **実施状況（2026-11-08）**: directory fsync を `write_deferred` + `flush_pending_dirs` でバッチ化。file fsync は各 object で維持し、add は index 更新前、commit は ref 更新前に flush する。bulk / fast モードは D13 で不採用（現時点）。
+- **並列化（2026-11-09）**: `METRO_WORKERS` で add の read / hash / compress / file_sync / rename を並列化（静的チャンク、index と ref は単一 writer）。critical を維持したまま 100k add 55.9 s を確認し、D13 の根拠とした。
 
-### D14. packfile の採用と形式（決議待ち）
+### D14. packfile の採用と形式（決定済み 2026-11-10）
+
+- **決定**: (c) loose と pack を共存させ、`gc --pack` で pack に統合する（読み取りは loose 優先、次に pack）。
+  - packfile 形式は `docs/PACK.md` v1 で固定。delta compression は初期実装では使わない。
+  - pack → index の順で atomic publish。index のない pack は孤立として無視する。
+  - `gc --pack` は loose を pack にまとめるだけで削除しない。loose 削除は別フェーズ。
+  - commit の `verify.objects` は pack index のメタデータ参照で存在 + 型を確認できる（hash は fsck）。
 
 - 背景: 100k files で loose object 100,102 個 / 416 MiB（元データの約 136 倍）。`PERF-ADVISORY-2026-11-08.md` の P0。
 - 選択肢:
@@ -186,7 +198,7 @@
 | v0.2 設計前 | D7, D9, D10（**2026-11-07 決定済み**） |
 | 追加 | D8（**2026-11-07 決定済み**。v0.1.x は固定 + 非既定値拒否、v0.2.3 で貫通） |
 | v0.3 設計前 | D11, D12 |
-| v0.3 性能作業前 | D13, D14 |
+| v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 
 ---
 

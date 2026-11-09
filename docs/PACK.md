@@ -1,0 +1,146 @@
+# metro packfile 仕様（v1）
+
+- 版: 0.1
+- 日付: 2026-11-10
+- 状態: 設計確定（D14-A）。実装は v0.3。
+- 関連: `DECISIONS.md`（D14）/ `STORAGE.md` / `FORMAT.md`
+
+---
+
+## 1. 方針
+
+- loose object と pack を**共存**させる。既存の loose object は削除しない（削除は別フェーズ）。
+- 読み込みは **loose 優先、なければ pack**。
+- delta compression は初期実装では**使わない**。
+- pack は「loose object のファイルバイト列を連結したもの」。object の再エンコードはしない。
+- pack と index は別ファイル。index がない pack は孤立として無視する。
+- GC の削除は pack の読み込み・fsck が安定してから別フェーズで行う。
+
+---
+
+## 2. 配置
+
+```text
+.metro/
+├── objects/            # loose（既存）
+└── packs/
+    ├── pack-<id>.pack
+    └── pack-<id>.idx
+```
+
+- `<id>` は pack 内容（checksum を除く）の BLAKE3 先頭 16 バイトの hex（32 文字）。
+- pack と index は同じ `<id>` を持たなければならない。不一致は無視し、fsck が警告する。
+
+---
+
+## 3. Pack file `pack-<id>.pack`
+
+```text
+magic:        "METROPACK" (9 bytes)
+version:      u32 = 1
+object_count: u32
+objects:      object_count 個の「loose object file のバイト列」
+checksum:     [u8; 32]   # 直前までの BLAKE3
+```
+
+- 「loose object file のバイト列」= `magic || type || version || payload_len || zstd(payload)`（`FORMAT.md` §3）。
+- 各 object の長さ・オフセットは index にのみ記録する。pack 単体では境界を復元できない。
+- `object_count` は最大 10,000,000。
+- checksum は pack の末尾 32 バイト。読み込み時に全バイトを検証する。
+
+---
+
+## 4. Index file `pack-<id>.idx`
+
+```text
+magic:        "METROPIDX" (8)
+version:      u32 = 1
+pack_checksum:[u8; 32]   # pack 末尾の checksum と同じ
+entry_count:  u32
+entries:      entry_count 個（id の昇順、重複なし）
+checksum:     [u8; 32]   # 直前までの BLAKE3
+```
+
+`entry`:
+
+```text
+id:            [u8; 32]
+offset:        u64        # pack 内の object 先頭
+stored_len:    u32        # loose object file の長さ
+object_type:   u8         # 1=commit, 2=tree, 3=blob, 5=chunklist
+object_version:u8
+payload_len:   u32        # 展開後の payload 長
+```
+
+- `entry_count` は 10,000,000 以下。
+- `id` は昇順・重複なし。違反は index 破損。
+- `offset + stored_len` は pack の object 領域内でなければならない。
+- `pack_checksum` が pack の実際の checksum と一致しない index は無効。
+
+---
+
+## 5. 生成（atomic publish）
+
+1. 対象 loose object の ID を昇順に並べる。
+2. 一時 pack（`packs/tmp/…`）に magic / version / count / objects を書き、checksum を計算して付ける。
+3. pack 全体を fsync する。
+4. `<id>` を内容から計算する。
+5. `pack-<id>.pack` に rename する。
+6. `packs/` を fsync する。
+7. 一時 index を書き、fsync する。
+8. `pack-<id>.idx` に rename する。
+9. `packs/` を fsync する。
+10. pack と index の checksum / count / offset を再検証する。
+
+- **pack が先、index が後**。index のない pack は孤立として無視する。
+- index があるのに pack がない状態は、公開手順では発生しない。存在した場合は index を無効として扱う。
+- 途中で失敗した temp / 孤立 pack は `gc --prune-temp` で削除できる。
+
+---
+
+## 6. 読み込み
+
+1. loose object を探す。
+2. なければ pack index を引く（複数 pack は ID でマージ）。
+3. pack から `stored_len` バイトを読み、`decode_object` で展開・ハッシュ検証する。
+4. 見つからなければ `ObjectNotFound`。
+
+- `object_type` は index のメタデータで返せる（I/O なし）。
+- `exists` は loose または index に存在すれば true。
+- `list_object_ids` は loose と pack の和集合（重複除去）。
+
+---
+
+## 7. 検証（fsck）
+
+- pack の magic / version / count / checksum。
+- index の magic / version / pack_checksum / count / checksum / 昇順 / offset 範囲 / ID 重複。
+- index の ID から pack を読み、object の型・version・payload_len・hash を検証する。
+- pack にあるが index にない object は warn（孤立）。
+- index にあるが pack にない object は error。
+- loose と pack の両方に同じ ID がある場合は許容（loose 優先）。
+
+---
+
+## 8. GC
+
+- `gc --pack` は **loose object を pack にまとめるだけ**で、loose は削除しない。
+- 不要 loose の削除は、pack 読み込みと fsck が安定した後の別フェーズ（`gc --prune-packed` 等）。
+- reader が参照中の pack を削除しない仕組み（lock / 参照カウント）は削除フェーズで設計する。
+
+---
+
+## 9. 性能への期待
+
+- fsck: 100,102 個の open → pack 数個 + index 数個。`read.io` の削減。
+- commit の `verify.objects`: pack index のメタデータ参照で existence + type を確認できる。
+- ストレージ: loose の 4 KiB ブロック割り当て（allocated 416 MiB）を pack + index の連続領域に置き換える。
+
+---
+
+## 10. 未決事項
+
+- delta compression（v0.3 後半で再評価）。
+- pack の最大サイズ / 分割単位。
+- 削除フェーズの安全規則（reader との競合）。
+- format v1 freeze 時の pack version の扱い。

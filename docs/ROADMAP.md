@@ -187,11 +187,12 @@
 |---|---|---|
 | P0 | commit の全 object 再検証を整理（D15） | **実装済み（存在 + header 型。hash は fsck）** |
 | P0 | directory fsync のバッチ化（D13 の一部） | **実装済み（file fsync は維持）** |
-| P0 | bounded parallel object processing | **実装済み（`METRO_WORKERS`、静的チャンク）。1/2/4/8/16 を測定中** |
-| P0 | Transactional Bulk Durability（D13） | 決議後に `durability.mode` を追加。ref が指す object の消失を防ぐ |
+| P0 | bounded parallel object processing | **実装済み（`METRO_WORKERS`、静的チャンク）。100k add 55.9 s（16w）、既定 `min(2 × CPU, 16)`** |
+| P0 | Transactional Bulk Durability（D13） | **不採用（2026-11-10）**。既定 `critical` を維持。別バックエンド / 耐久性モード導入時に再検討 |
 | P1 | tree object の再利用 | 変更のないサブツリーを再生成しない。部分変更 commit で検証 |
-| P1 | pack index / pack 読み込み | fsck / commit の open 回数を削減 |
-| P1 | `gc --pack` | loose を pack に統合。storage / fsck の改善を確認 |
+| P1 | pack format / writer / reader / index | `docs/PACK.md` v1。round-trip・破損検出・offset 検証 |
+| P1 | ObjectStore 統合（loose / pack 共存） | loose 優先、なければ pack。commit / fsck の open 回数を削減 |
+| P1 | `gc --pack` | loose を pack に統合（削除しない）。storage / fsck の改善を確認 |
 | P1 | Incremental Filesystem Scanning | directory mtime / file_id で status を短縮。OS 通知は再スキャン付き |
 | P2 | pack への直接 add | 初回 add を pack として永続化（形式と recovery の検証後） |
 | P2 | Stat Cache Extension / Commit Graph | file_id 実装 / 履歴大規模化時に再評価 |
@@ -209,6 +210,18 @@
 | log | < 10 ms | < 10 ms | |
 
 > 初回 add < 10 s は撤回し、< 120 s を暫定目標とする。durability を下げて目標を達成しない。
+
+#### D14 実装フェーズ
+
+| フェーズ | 内容 | 完了条件 |
+|---|---|---|
+| D14-A | pack format | 仕様確定（`docs/PACK.md` v1、2026-11-10 完了） |
+| D14-B | pack writer / reader | round-trip・破損検出 |
+| D14-C | pack index | ID 検索・offset 検証 |
+| D14-D | ObjectStore 統合 | loose / pack 共存、既存テストが通る |
+| D14-E | `gc --pack` | atomic publish・再実行安全性 |
+| D14-F | fsck 統合 | pack 内 object の完全検証 |
+| D14-G | 性能計測 | 10k / 100k の commit / fsck / storage を再計測 |
 
 ---
 
