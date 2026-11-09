@@ -598,3 +598,41 @@ fn gc_dry_run_and_delete() {
     let output = metro(&dir, &["gc"]);
     assert!(output.status.success(), "{}", stderr(&output));
 }
+
+#[test]
+fn gc_pack_publishes_a_pack_and_keeps_loose_objects() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    let output = metro(&dir, &["gc", "--pack", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("\"packed_objects\":"), "{body}");
+    assert!(body.contains("\"dry_run\":false"), "{body}");
+
+    let packs = dir.path().join(".metro/packs");
+    let pack_file = fs::read_dir(&packs)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with("pack-") && name.ends_with(".pack"))
+        .expect("a pack file is published");
+    assert!(packs
+        .join(pack_file.trim_end_matches(".pack"))
+        .with_extension("idx")
+        .is_file());
+
+    // Loose objects are still there after packing.
+    let loose = fs::read_dir(dir.path().join(".metro/objects"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .count();
+    assert!(loose > 0);
+
+    let output = metro(&dir, &["fsck"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}

@@ -13,5 +13,6 @@ fault = []
 [dependencies]
 metro-domain = { workspace = true }
 metro-format = { workspace = true }
+blake3 = { workspace = true }
 zstd = "0.13"
 fs4 = "0.12"

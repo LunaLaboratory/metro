@@ -56,6 +56,18 @@ pub struct GcReport {
     pub removed: usize,
 }
 
+/// Result of `gc --pack` (D14). Loose objects are kept; only a pack and its
+/// index are added.
+#[derive(Clone, Debug)]
+pub struct PackReport {
+    pub loose_objects: usize,
+    pub packed_objects: usize,
+    pub pack_id: String,
+    pub pack_bytes: u64,
+    pub index_bytes: u64,
+    pub dry_run: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct LogEntry {
     pub id: ObjectId,
@@ -1820,7 +1832,7 @@ impl Repository {
 
     pub fn fsck(&self) -> Result<crate::fsck::FsckReport, CoreError> {
         let start = profile::stamp();
-        let report = crate::fsck::run(
+        let mut report = crate::fsck::run(
             &self.store,
             &self.refs,
             &self.metro_dir,
@@ -1829,6 +1841,7 @@ impl Repository {
             self.line_id,
             self.config.max_path_bytes,
         )?;
+        crate::fsck::add_pack_problems(&mut report, &self.store)?;
         profile::since(profile::FSCK, start);
         Ok(report)
     }
@@ -1877,18 +1890,7 @@ impl Repository {
     /// `dry_run` only reports them. Refuses to run when `fsck` finds errors.
     pub fn gc(&self, dry_run: bool) -> Result<GcReport, CoreError> {
         let _repo = self.repo_lock()?;
-        let mut metas = self.list_lines()?;
-        metas.sort_by(|left, right| left.id.cmp(&right.id));
-        let mut _locks = Vec::new();
-        for meta in &metas {
-            let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
-            let path = self
-                .metro_dir
-                .join("locks")
-                .join("lines")
-                .join(format!("{}.lock", id.to_hex()));
-            _locks.push(WriterLock::acquire_file(&path, self.lock_timeout)?);
-        }
+        let _locks = self.lock_all_lines()?;
         let check = self.fsck_all_lines()?;
         if !check.ok() {
             return Err(CoreError::Config(
@@ -1922,6 +1924,71 @@ impl Repository {
             unreachable,
             removed,
         })
+    }
+
+    /// Pack every loose object into one pack (D14, `gc --pack`).
+    ///
+    /// Loose objects are kept: reads still prefer them, and deletion is a later
+    /// phase. The repository-wide lock excludes `gc` (which deletes objects)
+    /// while leaving normal `add` / `commit` (line lock) unaffected.
+    pub fn pack_all(&self, dry_run: bool) -> Result<PackReport, CoreError> {
+        let _repo = self.repo_lock()?;
+        let _locks = self.lock_all_lines()?;
+        let loose = self.store.list_loose_object_ids()?;
+        let loose_objects = loose.len();
+        // Objects already in a pack are not copied again: `gc --pack` is
+        // incremental and idempotent.
+        let mut ids = Vec::with_capacity(loose.len());
+        for id in loose {
+            if !self.store.contains_packed(id)? {
+                ids.push(id);
+            }
+        }
+        if dry_run || ids.is_empty() {
+            return Ok(PackReport {
+                loose_objects,
+                packed_objects: 0,
+                pack_id: String::new(),
+                pack_bytes: 0,
+                index_bytes: 0,
+                dry_run,
+            });
+        }
+        let store = &self.store;
+        let written = metro_storage::pack::write_pack(&self.store.packs_dir(), &ids, |id| {
+            let bytes = fs::read(store.object_path(id))?;
+            // Only verified content enters an immutable pack.
+            store.verify_stored(id, &bytes)?;
+            Ok(bytes)
+        })?;
+        self.store.reload_packs()?;
+        let _ = crate::audit::record(&self.metro_dir, "pack", ObjectId::ZERO);
+        Ok(PackReport {
+            loose_objects,
+            packed_objects: written.objects,
+            pack_id: written.id,
+            pack_bytes: written.pack_bytes,
+            index_bytes: written.index_bytes,
+            dry_run,
+        })
+    }
+
+    /// Take every line lock (in id order) after the repository-wide lock.
+    /// Holders are serialized against `gc` / `gc --pack` / `recover`.
+    fn lock_all_lines(&self) -> Result<Vec<WriterLock>, CoreError> {
+        let mut metas = self.list_lines()?;
+        metas.sort_by(|left, right| left.id.cmp(&right.id));
+        let mut locks = Vec::new();
+        for meta in &metas {
+            let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
+            let path = self
+                .metro_dir
+                .join("locks")
+                .join("lines")
+                .join(format!("{}.lock", id.to_hex()));
+            locks.push(WriterLock::acquire_file(&path, self.lock_timeout)?);
+        }
+        Ok(locks)
     }
 
     fn gc_roots(&self) -> Result<Vec<ObjectId>, CoreError> {
@@ -2859,6 +2926,127 @@ mod tests {
         let central = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
         assert_ne!(central.head().unwrap(), fork_head);
         assert!(!dir.0.join("sub/b.txt").exists());
+    }
+
+    #[test]
+    fn gc_pack_writes_a_pack_and_keeps_loose_objects() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "two\n");
+        let head = commit_files(&repo, "first");
+        let loose_before = repo.store().list_loose_object_ids().unwrap();
+
+        let report = repo.pack_all(false).unwrap();
+        assert_eq!(report.loose_objects, loose_before.len());
+        assert_eq!(report.packed_objects, loose_before.len());
+        assert_eq!(report.pack_id.len(), 32);
+        assert!(!report.pack_id.is_empty());
+
+        // Loose objects are kept.
+        assert_eq!(
+            repo.store().list_loose_object_ids().unwrap().len(),
+            loose_before.len()
+        );
+        let (packs, packed) = repo.store().pack_summary().unwrap();
+        assert_eq!(packs, 1);
+        assert_eq!(packed, loose_before.len());
+        assert!(repo.fsck().unwrap().ok());
+        assert_eq!(repo.ref_state().unwrap().head, head);
+    }
+
+    #[test]
+    fn packed_objects_remain_readable_after_loose_removal() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+
+        for id in repo.store().list_loose_object_ids().unwrap() {
+            std::fs::remove_file(repo.store().object_path(id)).unwrap();
+        }
+        repo.store().reload_packs().unwrap();
+        assert!(repo.store().list_loose_object_ids().unwrap().is_empty());
+
+        let report = repo.fsck().unwrap();
+        assert!(report.ok(), "errors: {:?}", report.errors);
+        assert!(report.unreachable.is_empty());
+
+        // A new commit still works while older objects live only in the pack.
+        write(&dir, "a.txt", "two\n");
+        repo.stage_file("a.txt").unwrap();
+        repo.commit("second").unwrap();
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn gc_pack_reports_a_corrupt_pack_to_fsck() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let pack = std::fs::read_dir(repo.store().packs_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pack"))
+            .unwrap();
+        let mut bytes = std::fs::read(&pack).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&pack, bytes).unwrap();
+        repo.store().reload_packs().unwrap();
+
+        let report = repo.fsck().unwrap();
+        assert!(!report.ok());
+        assert!(report.errors.iter().any(|issue| issue.code == "pack"));
+    }
+
+    #[test]
+    fn gc_pack_is_incremental_and_idempotent() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let first = repo.pack_all(false).unwrap();
+        assert!(first.packed_objects > 0);
+
+        // Nothing new to pack: no second pack, no error.
+        let second = repo.pack_all(false).unwrap();
+        assert_eq!(second.packed_objects, 0);
+        assert_eq!(second.pack_id, "");
+        assert_eq!(repo.store().pack_summary().unwrap().0, 1);
+
+        // A new commit leaves a loose object that the next run packs.
+        write(&dir, "b.txt", "two\n");
+        repo.stage_file("b.txt").unwrap();
+        repo.commit("second").unwrap();
+        let third = repo.pack_all(false).unwrap();
+        assert!(third.packed_objects > 0);
+        assert_eq!(repo.store().pack_summary().unwrap().0, 2);
+
+        // Loose objects are still present after every run.
+        assert!(!repo.store().list_loose_object_ids().unwrap().is_empty());
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn gc_pack_refuses_to_pack_a_corrupt_loose_object() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let id = repo.store().list_loose_object_ids().unwrap()[0];
+        let path = repo.store().object_path(id);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, bytes).unwrap();
+
+        assert!(repo.pack_all(false).is_err());
+        assert_eq!(repo.store().pack_summary().unwrap().0, 0);
     }
 
     #[test]

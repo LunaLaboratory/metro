@@ -2,7 +2,8 @@
 
 - 版: 0.1
 - 日付: 2026-11-10
-- 状態: 設計確定（D14-A）。実装は v0.3。
+- 状態: **実装済み（D14-B/C/D/E、2026-11-10）**。D14-F（fsck 統合）・D14-G（計測）も進行。
+- 実装: `crates/metro-storage/src/pack.rs`（`write_pack` / `PackFile` / `PackIndex` / `PackSet`）、`ObjectStore` の loose→pack フォールバック、`Repository::pack_all`、CLI `gc --pack`。
 - 関連: `DECISIONS.md`（D14）/ `STORAGE.md` / `FORMAT.md`
 
 ---
@@ -53,7 +54,7 @@ checksum:     [u8; 32]   # 直前までの BLAKE3
 ## 4. Index file `pack-<id>.idx`
 
 ```text
-magic:        "METROPIDX" (8)
+magic:        "METROPIDX" (9)
 version:      u32 = 1
 pack_checksum:[u8; 32]   # pack 末尾の checksum と同じ
 entry_count:  u32

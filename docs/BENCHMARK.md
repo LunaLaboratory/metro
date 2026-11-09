@@ -156,3 +156,30 @@ SIZES=10,100,1000,10000,100000 WORKERS=8,1,16,2,4 sh scripts/parallel-bench.sh
 - 小規模（10〜100 files）では worker 起動のオーバーヘッドが勝つ場合がある。64 files 未満は常に逐次実行する。
 - 累積時間（profile）と wall-clock の両方を記録する。
 
+## 12. pack ベンチマーク（D14）
+
+`scripts/pack-bench.sh` が loose と packed を同一リポジトリで比較する。
+
+```sh
+SIZES=10000,100000 sh scripts/pack-bench.sh
+```
+
+手順:
+
+1. 新規リポジトリを作り、init / add / commit。
+2. cold で `fsck` / `status` / `commit` を計測（loose）。
+3. `gc --pack` を計測。
+4. loose object を削除して、pack のみから読む状態を作る（将来の `gc --prune-packed` の模擬）。
+5. cold で `fsck` / `status` / `commit` を再計測（packed）。
+
+記録する値:
+
+- wall time（fsck / status / commit / gc --pack）
+- 位相別 profile（`verify.objects` / `read.io` / `read.decompress`）
+- `.metro` の logical / allocated size、pack / index のバイト数
+
+注意:
+
+- loose 削除は計測のための**模擬**であり、実装されている GC 削除フェーズではない（D14 は loose を残す）。
+- `gc --pack` は冪等・増分。2 回目以降は未 pack の object だけを格納する。
+

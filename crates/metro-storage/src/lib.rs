@@ -25,6 +25,8 @@ use metro_format::{
     HEADER_LEN,
 };
 
+pub mod pack;
+
 const COMPRESSION_LEVEL: i32 = 3;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -128,6 +130,8 @@ pub enum StorageError {
     ObjectNotFound(ObjectId),
     PayloadTooLarge { len: usize, max: usize },
     CorruptObject(ObjectId),
+    PackCorrupt(String),
+    EmptyPack,
     LockBusy,
     Injected(&'static str),
 }
@@ -154,6 +158,8 @@ impl std::fmt::Display for StorageError {
                 write!(f, "payload too large: {len} > {max}")
             }
             Self::CorruptObject(id) => write!(f, "corrupt object: {id}"),
+            Self::PackCorrupt(message) => write!(f, "corrupt pack: {message}"),
+            Self::EmptyPack => f.write_str("nothing to pack"),
             Self::LockBusy => f.write_str("repository is busy (writer lock held)"),
             Self::Injected(point) => write!(f, "injected failure at {point}"),
         }
@@ -175,6 +181,7 @@ pub struct ObjectStore {
     metro_dir: PathBuf,
     max_object_size: u32,
     pending_dirs: Mutex<BTreeSet<PathBuf>>,
+    packs: Mutex<Option<pack::PackSet>>,
 }
 
 impl ObjectStore {
@@ -183,6 +190,7 @@ impl ObjectStore {
             metro_dir: metro_dir.into(),
             max_object_size,
             pending_dirs: Mutex::new(BTreeSet::new()),
+            packs: Mutex::new(None),
         }
     }
 
@@ -194,10 +202,51 @@ impl ObjectStore {
         self.max_object_size
     }
 
+    pub fn packs_dir(&self) -> PathBuf {
+        self.metro_dir.join("packs")
+    }
+
     pub fn init_layout(&self) -> Result<(), StorageError> {
         fs::create_dir_all(self.metro_dir.join("objects").join("tmp"))?;
         fs::create_dir_all(self.metro_dir.join("locks"))?;
         Ok(())
+    }
+
+    /// Drop the cached pack set so the next read scans `packs/` again.
+    pub fn reload_packs(&self) -> Result<(), StorageError> {
+        let loaded = pack::PackSet::load(&self.packs_dir())?;
+        let mut cached = self
+            .packs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cached = Some(loaded);
+        Ok(())
+    }
+
+    fn with_packs<T>(&self, f: impl FnOnce(&pack::PackSet) -> T) -> Result<T, StorageError> {
+        let mut cached = self
+            .packs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cached.is_none() {
+            *cached = Some(pack::PackSet::load(&self.packs_dir())?);
+        }
+        Ok(f(cached.as_ref().expect("pack set was just loaded")))
+    }
+
+    /// Problems found while loading packs (unreadable / mismatched pairs).
+    pub fn pack_warnings(&self) -> Result<Vec<String>, StorageError> {
+        self.with_packs(|packs| packs.warnings().to_vec())
+    }
+
+    /// Full pack verification for `fsck`.
+    pub fn verify_packs(&self) -> Result<Vec<String>, StorageError> {
+        self.with_packs(|packs| packs.verify())
+    }
+
+    /// Number of loaded packs and packed objects.
+    pub fn pack_summary(&self) -> Result<(usize, usize), StorageError> {
+        self.with_packs(|packs| (packs.pack_count(), packs.object_count()))
     }
 
     pub fn object_path(&self, id: ObjectId) -> PathBuf {
@@ -209,16 +258,23 @@ impl ObjectStore {
     }
 
     pub fn exists(&self, id: ObjectId) -> bool {
-        self.object_path(id).is_file()
+        if self.object_path(id).is_file() {
+            return true;
+        }
+        self.with_packs(|packs| packs.contains(id)).unwrap_or(false)
     }
 
-    /// Read only the header and return the object type.
+    /// Read only the header and return the object type. Packed objects answer
+    /// from index metadata without touching the pack file.
     pub fn object_type(&self, id: ObjectId) -> Result<ObjectType, StorageError> {
         let path = self.object_path(id);
         let mut file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(StorageError::ObjectNotFound(id))
+                if let Some(object_type) = self.with_packs(|packs| packs.object_type(id))? {
+                    return Ok(object_type);
+                }
+                return Err(StorageError::ObjectNotFound(id));
             }
             Err(error) => return Err(error.into()),
         };
@@ -227,13 +283,33 @@ impl ObjectStore {
         Ok(decode_header(&header, self.max_object_size)?.object_type)
     }
 
-    /// List all object IDs with valid `objects/<2 hex>/<62 hex>` names.
+    /// True if the object is present in a pack (loose or not).
+    pub fn contains_packed(&self, id: ObjectId) -> Result<bool, StorageError> {
+        self.with_packs(|packs| packs.contains(id))
+    }
+
+    /// Verify raw stored bytes (header + compressed payload) against `id`.
+    /// Used before committing bytes to an immutable pack.
+    pub fn verify_stored(&self, id: ObjectId, bytes: &[u8]) -> Result<Object, StorageError> {
+        self.decode_stored(id, bytes)
+    }
+
+    /// List all object IDs from loose storage and packs (union).
     pub fn list_object_ids(&self) -> Result<Vec<ObjectId>, StorageError> {
+        let mut ids = self.list_loose_object_ids()?;
+        ids.extend(self.with_packs(|packs| packs.ids().collect::<Vec<_>>())?);
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// List object IDs present as loose objects only.
+    pub fn list_loose_object_ids(&self) -> Result<Vec<ObjectId>, StorageError> {
         let objects = self.metro_dir.join("objects");
-        if !objects.is_dir() {
-            return Ok(Vec::new());
-        }
         let mut ids = Vec::new();
+        if !objects.is_dir() {
+            return Ok(ids);
+        }
         for entry in fs::read_dir(&objects)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -257,7 +333,7 @@ impl ObjectStore {
                 }
             }
         }
-        ids.sort();
+        ids.sort_unstable();
         Ok(ids)
     }
 
@@ -395,7 +471,7 @@ impl ObjectStore {
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(StorageError::ObjectNotFound(id))
+                return self.read_packed(id);
             }
             Err(error) => return Err(error.into()),
         };
@@ -409,8 +485,26 @@ impl ObjectStore {
         let io_start = profile::stamp();
         let bytes = fs::read(&path)?;
         profile::since(profile::READ_IO, io_start);
+        self.decode_stored(id, &bytes)
+    }
 
-        let header = decode_header(&bytes, self.max_object_size)?;
+    /// Read an object from a pack, reloading the pack set once if the id is not
+    /// found in the cached one (another process may have just published a pack).
+    fn read_packed(&self, id: ObjectId) -> Result<Object, StorageError> {
+        if let Some(bytes) = self.with_packs(|packs| packs.read(id))?? {
+            return self.decode_stored(id, &bytes);
+        }
+        self.reload_packs()?;
+        match self.with_packs(|packs| packs.read(id))?? {
+            Some(bytes) => self.decode_stored(id, &bytes),
+            None => Err(StorageError::ObjectNotFound(id)),
+        }
+    }
+
+    /// Decode a stored loose-object file image (header + compressed payload)
+    /// and verify its content hash.
+    fn decode_stored(&self, id: ObjectId, bytes: &[u8]) -> Result<Object, StorageError> {
+        let header = decode_header(bytes, self.max_object_size)?;
         if bytes.len() < HEADER_LEN {
             return Err(StorageError::CorruptObject(id));
         }
@@ -603,7 +697,7 @@ fn is_lock_busy(error: &io::Error) -> bool {
 
 /// Windows virus scanners and indexers can hold a file briefly and make
 /// `rename` fail with a sharing violation. Retry a few times before giving up.
-fn rename_with_retry(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_with_retry(source: &Path, destination: &Path) -> io::Result<()> {
     let mut last = None;
     for attempt in 0..5 {
         match fs::rename(source, destination) {
@@ -624,12 +718,12 @@ fn is_hex(value: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn fsync_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn fsync_dir(_path: &Path) -> io::Result<()> {
+pub(crate) fn fsync_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -853,6 +947,62 @@ mod tests {
         fs::write(&temp, b"x").unwrap();
         let temps = store.list_temp_files().unwrap();
         assert_eq!(temps, vec![temp]);
+    }
+
+    #[test]
+    fn reads_packed_objects_when_loose_is_gone() {
+        let dir = TestDir::new();
+        let store = store(&dir, 1 << 20);
+        let id = store.write(&hello_blob()).unwrap();
+        let raw = fs::read(store.object_path(id)).unwrap();
+        let written = pack::write_pack(&store.packs_dir(), &[id], |_| Ok(raw.clone())).unwrap();
+        fs::remove_file(store.object_path(id)).unwrap();
+        store.reload_packs().unwrap();
+        assert!(store.exists(id));
+        assert_eq!(store.object_type(id).unwrap(), ObjectType::Blob);
+        assert_eq!(store.read(id).unwrap(), hello_blob());
+        assert_eq!(store.list_object_ids().unwrap(), vec![id]);
+        assert_eq!(store.pack_summary().unwrap(), (1, 1));
+        assert!(written.pack_path.is_file());
+        assert!(store.verify_packs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reloads_packs_when_they_appear_after_a_miss() {
+        let dir = TestDir::new();
+        let store = store(&dir, 1 << 20);
+        let id = store.write(&hello_blob()).unwrap();
+        let raw = fs::read(store.object_path(id)).unwrap();
+        fs::remove_file(store.object_path(id)).unwrap();
+        // The first miss caches an empty pack set.
+        assert!(matches!(
+            store.read(id),
+            Err(StorageError::ObjectNotFound(_))
+        ));
+        pack::write_pack(&store.packs_dir(), &[id], |_| Ok(raw.clone())).unwrap();
+        assert_eq!(store.read(id).unwrap(), hello_blob());
+    }
+
+    #[test]
+    fn loose_copy_wins_over_a_pack_copy() {
+        let dir = TestDir::new();
+        let store = store(&dir, 1 << 20);
+        let id = store.write(&hello_blob()).unwrap();
+        let raw = fs::read(store.object_path(id)).unwrap();
+        let written = pack::write_pack(&store.packs_dir(), &[id], |_| Ok(raw.clone())).unwrap();
+        store.reload_packs().unwrap();
+        // Corrupt the pack and drop the loose copy: reads must fail. Before
+        // dropping the loose copy the same read succeeds, which shows the loose
+        // object was preferred.
+        let mut bytes = fs::read(&written.pack_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&written.pack_path, bytes).unwrap();
+        store.reload_packs().unwrap();
+        assert_eq!(store.read(id).unwrap(), hello_blob());
+
+        fs::remove_file(store.object_path(id)).unwrap();
+        assert!(store.read(id).is_err());
     }
 
     #[test]

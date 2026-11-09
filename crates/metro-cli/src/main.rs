@@ -55,7 +55,7 @@ commands:
   close <name|id>
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
-  gc [--dry-run]
+  gc [--dry-run] [--pack]
   migrate";
 
 fn main() -> ExitCode {
@@ -862,15 +862,48 @@ fn print_line_json(meta: &LineMeta, head: ObjectId, current: bool) {
 
 fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut dry_run = false;
+    let mut pack = false;
     let mut json = global.json;
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
+            "--pack" => pack = true,
             "--json" => json = true,
             other => return Err(usage(format!("unknown gc option: {other}"))),
         }
     }
     let repo = global.open()?;
+    if pack {
+        let report = repo.pack_all(dry_run)?;
+        if json {
+            println!(
+                "{{\"pack\":{{\"loose_objects\":{},\"packed_objects\":{},\"pack_id\":{},\"pack_bytes\":{},\"index_bytes\":{},\"dry_run\":{}}}}}",
+                report.loose_objects,
+                report.packed_objects,
+                json_string(&report.pack_id),
+                report.pack_bytes,
+                report.index_bytes,
+                dry_run
+            );
+        } else if dry_run {
+            println!(
+                "would pack {} loose objects; no pack written",
+                report.loose_objects
+            );
+        } else if report.packed_objects == 0 {
+            println!("nothing to pack ({} loose objects)", report.loose_objects);
+        } else {
+            println!(
+                "packed {} of {} loose objects into pack-{}.pack ({} bytes, index {} bytes); loose objects kept",
+                report.packed_objects,
+                report.loose_objects,
+                report.pack_id,
+                report.pack_bytes,
+                report.index_bytes
+            );
+        }
+        return Ok(EXIT_OK);
+    }
     let report = repo.gc(dry_run)?;
     if json {
         let ids: Vec<String> = report

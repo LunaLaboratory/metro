@@ -18,6 +18,10 @@
 ├── objects/
 │   ├── <xx>/<62hex>           # object files
 │   └── tmp/                   # object 一時ファイル
+├── packs/                     # v0.3（D14）
+│   ├── pack-<id>.pack
+│   ├── pack-<id>.idx
+│   └── tmp/                   # pack/index 一時ファイル
 ├── lines/
 │   └── <line-id>/
 │       └── index              # index v1
@@ -161,20 +165,33 @@ v0.1 は **Single Writer / Multiple Reader**。
 
 `metro fsck` は読み取り専用で次を検査する。
 
-1. すべての object の magic / type / version / payload_len / hash
+1. すべての object の magic / type / version / payload_len / hash（loose と pack の両方）
 2. ref の magic / version / checksum / generation / head
 3. ref が指す commit の存在
 4. commit の tree / parents の存在
 5. tree の name / mode / kind / 重複 / 深さ / path 長 / symlink 親子衝突
 6. index の checksum / entry / blob_id の存在
-7. `objects/tmp` / `tmp` の不完全 temp file
+7. `objects/tmp` / `packs/tmp` / `tmp` の不完全 temp file
 8. 到達不能 object（report のみ。削除しない）
 9. `index.next` の残骸（ref と一致すれば rename、しなければ report）
+10. pack の magic / version / count / checksum / index の整合（D14）
 
 - `fsck` は破壊的修復を自動で行わない。
 - `--rebuild-index` は明示操作。staged 変更は失われる。
 - `--prune-temp` は明示操作。temp file を削除する。
-- v0.1 は GC を実装しない。到達不能 object の削除は v0.2。
+- pack の読み込み時に壊れた pack / index は読み飛ばし、`fsck` が error として報告する（1 つの pack の破損でリポジトリ全体が読めなくならない）。
+
+---
+
+## 7.1 pack（v0.3、D14）
+
+- 形式・公開順序・検証は `PACK.md`。`objects/` と `packs/` は共存する。
+- 読み込みは **loose 優先、なければ pack index**。`object_type` / `exists` は pack index のメタデータのみで答える（I/O なし）。
+- `metro gc --pack` は loose object を 1 つの pack にまとめ、**loose は削除しない**。
+  - 既に pack にある object は再格納しない（増分・冪等）。
+  - pack に入れる前に内容を検証する（壊れた loose object があれば中断）。
+  - repo-wide lock と全 line lock を取る（`gc` と排他）。
+- 削除フェーズ（`gc --prune-packed` 相当）は未実装。実装時に「pack を参照中の reader を壊さない」規則が必要。
 
 ---
 

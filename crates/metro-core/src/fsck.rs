@@ -37,6 +37,15 @@ impl FsckReport {
     }
 }
 
+/// Add pack/index problems to a report. Called once per `fsck`, since
+/// verifying a pack reads it end to end.
+pub fn add_pack_problems(report: &mut FsckReport, store: &ObjectStore) -> Result<(), CoreError> {
+    for problem in store.verify_packs()? {
+        report.error("pack", problem);
+    }
+    Ok(())
+}
+
 pub fn run(
     store: &ObjectStore,
     refs: &RefStore,
@@ -403,6 +412,7 @@ pub fn run_all(
     }
 
     merged.warnings = warnings.into_iter().collect();
+    add_pack_problems(&mut merged, store)?;
     Ok(merged)
 }
 
