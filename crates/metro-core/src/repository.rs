@@ -1234,13 +1234,18 @@ impl Repository {
     // ---------------------------------------------------------------- status
 
     pub fn status(&self) -> Result<Status, CoreError> {
+        let index_start = profile::stamp();
         let head = self.head()?;
         let index = self.read_index()?;
+        profile::since(profile::STATUS_INDEX, index_start);
         let walk_start = profile::stamp();
-        let all_files = worktree::list_files(&self.root)?;
+        let (all_files, walked_dirs) = worktree::list_files_and_dirs(&self.root)?;
         profile::since(profile::STATUS_WALK, walk_start);
+        let head_start = profile::stamp();
         let (head_entries, mounts) = self.tree_entries_and_mounts_at(head)?;
+        profile::since(profile::STATUS_HEAD, head_start);
 
+        let staged_start = profile::stamp();
         let head_map: BTreeMap<&str, &IndexEntry> = head_entries
             .iter()
             .map(|entry| (entry.path.as_str(), entry))
@@ -1274,11 +1279,12 @@ impl Repository {
                 _ => {}
             }
         }
+        profile::since(profile::STATUS_STAGED, staged_start);
 
         let stat_start = profile::stamp();
         let mut unstaged = Vec::new();
         for entry in index.entries() {
-            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
+            let full = status_path(&self.root, &entry.path, &walked_dirs)?;
             match fs::symlink_metadata(&full) {
                 Ok(metadata) if metadata.is_file() => {
                     if file_mode(&metadata) != entry.mode {
@@ -2628,6 +2634,35 @@ fn copy_dir_all(source: &Path, destination: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Path for a tracked index entry during `status`.
+///
+/// The status walk already visited every real directory, so a path whose parent
+/// is in `walked_dirs` was reached through real directories. Joining directly
+/// avoids `safe_worktree_path`, which costs one `symlink_metadata` per path
+/// component (2 extra stats per file for `d0/f1.txt`).
+///
+/// Anything else (missing parent, symlinked parent, reparse point) falls back to
+/// the full check, so a hostile worktree is still rejected.
+///
+/// A tracked file that was *replaced by a symlink* is now reported as modified
+/// (the caller's `symlink_metadata` sees a non-file) instead of failing the
+/// whole command; `add` / `checkout` still reject symlinks.
+fn status_path(
+    root: &Path,
+    relative: &str,
+    walked_dirs: &BTreeSet<String>,
+) -> Result<PathBuf, CoreError> {
+    let parent = relative
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
+    if parent.is_empty() || walked_dirs.contains(parent) {
+        Ok(root.join(relative))
+    } else {
+        worktree::safe_worktree_path(root, relative)
+    }
+}
+
 fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -3831,6 +3866,45 @@ mod tests {
         repo.prune_packed(false).unwrap();
         assert!(repo.store().list_loose_object_ids().unwrap().is_empty());
         assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_reports_a_symlinked_file_as_modified() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        fs::remove_file(dir.0.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir.0.join("a.txt")).unwrap();
+
+        let status = repo.status().unwrap();
+        assert!(status
+            .unstaged
+            .iter()
+            .any(|entry| entry.path == "a.txt" && entry.kind == ChangeKind::Modified));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_rejects_a_tracked_path_under_a_symlinked_directory() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+
+        let outside = std::env::temp_dir().join(format!(
+            "metro-status-outside-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&outside).unwrap();
+        fs::remove_dir_all(dir.0.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.0.join("sub")).unwrap();
+
+        let result = repo.status();
+        assert!(matches!(result, Err(CoreError::SymlinkUnsupported(_))));
+        let _ = fs::remove_dir_all(outside);
     }
 
     #[test]

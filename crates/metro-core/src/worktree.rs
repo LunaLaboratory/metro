@@ -19,21 +19,39 @@ pub fn is_ignored_name(name: &str) -> bool {
 
 /// Recursively list files below `root` as `/`-separated relative paths.
 pub fn list_files(root: &Path) -> Result<Vec<String>, CoreError> {
+    Ok(list_files_and_dirs(root)?.0)
+}
+
+/// Like `list_files`, but also returns every directory that was traversed.
+///
+/// `status` uses this to avoid re-validating each path component with a
+/// `symlink_metadata` per component: a path whose parent is in this set was
+/// reached through real directories during the walk.
+pub fn list_files_and_dirs(
+    root: &Path,
+) -> Result<(Vec<String>, std::collections::BTreeSet<String>), CoreError> {
     let mut out = Vec::new();
-    walk(root, "", &mut out)?;
+    let mut dirs = std::collections::BTreeSet::new();
+    walk(root, "", &mut out, &mut dirs)?;
     out.sort();
-    Ok(out)
+    Ok((out, dirs))
 }
 
 /// List files below `root/relative`.
 pub fn list_files_under(root: &Path, relative: &str) -> Result<Vec<String>, CoreError> {
     let mut out = Vec::new();
-    walk(root, relative, &mut out)?;
+    let mut dirs = std::collections::BTreeSet::new();
+    walk(root, relative, &mut out, &mut dirs)?;
     out.sort();
     Ok(out)
 }
 
-fn walk(root: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), CoreError> {
+fn walk(
+    root: &Path,
+    prefix: &str,
+    out: &mut Vec<String>,
+    dirs: &mut std::collections::BTreeSet<String>,
+) -> Result<(), CoreError> {
     let directory = if prefix.is_empty() {
         root.to_path_buf()
     } else {
@@ -59,7 +77,8 @@ fn walk(root: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), CoreErro
         }
         let file_type = metadata.file_type();
         if file_type.is_dir() {
-            walk(root, &relative, out)?;
+            dirs.insert(relative.clone());
+            walk(root, &relative, out, dirs)?;
         } else if file_type.is_file() || file_type.is_symlink() {
             out.push(relative);
         }
