@@ -55,7 +55,7 @@ commands:
   close <name|id>
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
-  gc [--dry-run] [--pack | --prune-packed]
+  gc [--dry-run] [--pack | --prune-packed | --compact]
   migrate";
 
 fn main() -> ExitCode {
@@ -864,22 +864,65 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut dry_run = false;
     let mut pack = false;
     let mut prune_packed = false;
+    let mut compact = false;
     let mut json = global.json;
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
             "--pack" => pack = true,
             "--prune-packed" => prune_packed = true,
+            "--compact" => compact = true,
             "--json" => json = true,
             other => return Err(usage(format!("unknown gc option: {other}"))),
         }
     }
-    if pack && prune_packed {
+    if usize::from(pack) + usize::from(prune_packed) + usize::from(compact) > 1 {
         return Err(usage(
-            "gc: --pack and --prune-packed cannot be combined in one run".to_owned(),
+            "gc: --pack, --prune-packed and --compact are separate runs".to_owned(),
         ));
     }
     let repo = global.open()?;
+    if compact {
+        let report = repo.compact_packs(dry_run)?;
+        if json {
+            println!(
+                "{{\"compact\":{{\"old_packs\":{},\"objects_before\":{},\"objects_after\":{},\"removed_duplicates\":{},\"retired\":{},\"pack_id\":{},\"pack_bytes\":{},\"index_bytes\":{},\"bytes_before\":{},\"dry_run\":{}}}}}",
+                report.old_packs,
+                report.objects_before,
+                report.objects_after,
+                report.removed_duplicates,
+                report.retired,
+                json_string(&report.pack_id),
+                report.pack_bytes,
+                report.index_bytes,
+                report.bytes_before,
+                dry_run
+            );
+        } else if report.old_packs < 2 {
+            println!(
+                "nothing to compact ({} pack{})",
+                report.old_packs,
+                if report.old_packs == 1 { "" } else { "s" }
+            );
+        } else if dry_run {
+            println!(
+                "would merge {} packs ({} objects, {} bytes) into one; no pack written",
+                report.old_packs, report.objects_before, report.bytes_before
+            );
+        } else {
+            println!(
+                "compacted {} packs into pack-{}.pack ({} objects, {} duplicates removed, {} old files retired, {} bytes, index {} bytes)",
+                report.old_packs,
+                report.pack_id,
+                report.objects_after,
+                report.removed_duplicates,
+                report.retired,
+                report.pack_bytes,
+                report.index_bytes
+            );
+        }
+        return Ok(EXIT_OK);
+    }
     if prune_packed {
         let report = repo.prune_packed(dry_run)?;
         if json {

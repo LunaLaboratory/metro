@@ -192,14 +192,72 @@ loose copy を削除するのは、次をすべて満たす場合だけ。
 
 ---
 
-## 10. 未決事項
+### 8.4 compaction（複数 pack の統合）
+
+`gc --compact` は複数 pack を 1 つにまとめる。
+
+```text
+existing packs
+   │  read + validate (すべての pack を end-to-end 検証)
+   ▼
+deduplicate by object id
+   │
+   ▼
+build new pack (並列読み込み → 単一 writer)
+   │
+   ▼
+validate + atomic publish
+   │
+   ▼
+retire old packs (exclusive lock 保持中に削除、packs/ を fsync)
+```
+
+- 破損 pack が 1 つでもあれば**中断**する（壊れたデータを黙って新 pack から落とさない）。
+- 新 pack の公開前に旧 pack を削除しない。
+- reader が旧 pack を使用中に削除しない（exclusive lock が保証する）。
+- 公開と削除の間で落ちると pack が重複するが、読み込みは id で dedupe するため無害。再実行で解消する。
+- 到達不能 object の削除は、この「新 pack を作り直して旧 pack を退役させる」経路に除外フィルタを足す形で行う（未実装）。
+
+---
+
+## 10. pack builder（D14-G1/G2/G3）
+
+`gc --pack` と `gc --compact` は同じ builder を使う。
+
+```text
+PackSource (ids / size_hint / load)   ← loose objects / existing packs
+      │
+      ▼
+batcher（件数 + 推定バイト数で区切る）
+      │
+      ▼
+parallel read + verify（worker = METRO_PACK_WORKERS、既定 min(2×CPU, 16)）
+      │
+      ▼
+single writer（offset は逐次、checksum はストリーム）
+      │
+      ▼
+index 生成 → atomic publish → 再検証
+```
+
+- **offset は単一 writer が決める**。並列化するのは「読み込み・検証」だけ。pack への同時書き込みは行わない。
+- メモリ上限はバッチで決まる: 同時に保持するのは 1 バッチ分の object バイト列のみ（既定 256 objects / 8 MiB 目安）。
+- `PackSource` を差し替えることで、loose → pack（`gc --pack`）と pack → pack（`gc --compact`）が同じ経路になる。
+- loose からの読み込みは `verify_stored_only`（展開しながら BLAKE3 を更新）で検証してから書き込む。
+- pack からの読み込みは、ロード時に pack checksum を検証済みなので再ハッシュしない。
+- publish 後の再検証は pack checksum（全バイト）とする。entry ヘッダは書き込み時に検証済み。`fsck` は全 entry を再検証する。
+- worker 数は `METRO_PACK_WORKERS` で `add` と独立に設定できる。
+
+---
+
+## 11. 未決事項
 
 - delta compression（v0.3 後半で再評価）。
 - pack の最大サイズ / 分割単位。
 - 削除フェーズの安全規則（reader との競合）。
 - format v1 freeze 時の pack version の扱い。
 
-## 11. 実装メモ（2026-11-10）
+## 12. 実装メモ（2026-11-10）
 
 - 実装: `crates/metro-storage/src/pack.rs`。
 - index magic は `METROPIDX` の 9 バイト（本仕様の初版は 8 と誤記していた）。

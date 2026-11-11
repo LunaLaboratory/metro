@@ -188,3 +188,16 @@ for run in 1 2 3; do SIZES=100000 sh scripts/pack-bench.sh; done
 - 100k のような大きい条件は **3 回測って中央値**を採る（WSL ext4 は run 間の分散が大きい）。
 - WSL の時刻同期で経過時間が負になることがある。スクリプトは負値を 0 に丸めるため、その run は捨てる。
 
+## 13. pack build / compaction ベンチマーク（D14-G）
+
+`scripts/pack-build-bench.sh` が `gc --pack` の worker スケーリングと `gc --compact` を測る。
+
+```sh
+SIZES=10000,100000 WORKERS=8,1,16,4,2 sh scripts/pack-build-bench.sh
+```
+
+- loose は pack 化で変化しないため、`.metro/packs` を消して同じリポジトリを worker 数ごとに再 pack する。
+- `METRO_PACK_WORKERS` で `add` の worker 設定と独立に指定する。
+- 続けて小さな commit で 2 つ目の pack を作り、`gc --compact` の wall time と pack 数を記録する。
+- 記録: worker 別 wall time、pack 数、`packs/` のバイト数、compaction の前後の pack 数。
+

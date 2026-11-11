@@ -85,6 +85,22 @@ pub struct PrunePackedReport {
     pub dry_run: bool,
 }
 
+/// Result of `gc --compact` (D14-G5): every pack merged into one.
+#[derive(Clone, Debug)]
+pub struct CompactReport {
+    pub old_packs: usize,
+    pub objects_before: usize,
+    pub objects_after: usize,
+    pub removed_duplicates: usize,
+    /// Old pack / index files deleted.
+    pub retired: usize,
+    pub pack_id: String,
+    pub pack_bytes: u64,
+    pub index_bytes: u64,
+    pub bytes_before: u64,
+    pub dry_run: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct LogEntry {
     pub id: ObjectId,
@@ -1972,12 +1988,15 @@ impl Repository {
             });
         }
         let store = &self.store;
-        let written = metro_storage::pack::write_pack(&self.store.packs_dir(), &ids, |id| {
-            let bytes = fs::read(store.object_path(id))?;
-            // Only verified content enters an immutable pack.
-            store.verify_stored(id, &bytes)?;
-            Ok(bytes)
-        })?;
+        let source = metro_storage::pack::LooseSource::new(store, ids);
+        let written = metro_storage::pack::write_pack_from(
+            &self.store.packs_dir(),
+            &source,
+            metro_storage::pack::PackWriteOptions {
+                workers: self.pack_workers(),
+                ..Default::default()
+            },
+        )?;
         self.store.reload_packs()?;
         let _ = crate::audit::record(&self.metro_dir, "pack", ObjectId::ZERO);
         Ok(PackReport {
@@ -1988,6 +2007,115 @@ impl Repository {
             index_bytes: written.index_bytes,
             dry_run,
         })
+    }
+
+    /// Workers for pack building. `METRO_PACK_WORKERS` overrides the add
+    /// setting, so `gc` can be tuned separately from `add`.
+    fn pack_workers(&self) -> usize {
+        if let Ok(value) = std::env::var("METRO_PACK_WORKERS") {
+            if let Ok(workers) = value.parse::<usize>() {
+                if (1..=64).contains(&workers) {
+                    return workers;
+                }
+            }
+        }
+        self.worker_count()
+    }
+
+    /// Merge every pack into a single pack, removing duplicates (D14-G5/G6).
+    ///
+    /// 1. take the exclusive pack lock (no reader may hold a pack open),
+    /// 2. verify every existing pack end to end — never compact corrupt data,
+    /// 3. write the union of object ids into a new pack and publish it,
+    /// 4. delete the old packs and indexes, then fsync `packs/`.
+    ///
+    /// A crash between (3) and (4) leaves duplicate packs, which reads dedupe;
+    /// running it again finishes the retirement. Idempotent.
+    pub fn compact_packs(&self, dry_run: bool) -> Result<CompactReport, CoreError> {
+        let _repo = self.repo_lock()?;
+        let _locks = self.lock_all_lines()?;
+        self.store.drop_packs();
+        let _maintenance = self.store.lock_packs_exclusive(self.lock_timeout)?;
+        let packs = self.store.load_packs_unlocked()?;
+
+        let old_packs = packs.pack_count();
+        let entries_before: usize = packs.entries().len();
+        let objects_before = packs.object_count();
+        let bytes_before = packs.total_bytes();
+        let mut report = CompactReport {
+            old_packs,
+            objects_before,
+            objects_after: 0,
+            removed_duplicates: 0,
+            retired: 0,
+            pack_id: String::new(),
+            pack_bytes: 0,
+            index_bytes: 0,
+            bytes_before,
+            dry_run,
+        };
+        // Refuse to compact anything that does not verify: a corrupt pack must
+        // be reported by fsck, not silently dropped from the new pack. This
+        // runs before the "nothing to do" check because an unloadable pack
+        // must not be mistaken for "no packs".
+        let problems = packs.verify();
+        if let Some(problem) = problems.first() {
+            return Err(CoreError::Config(format!(
+                "gc --compact refused: {problem}"
+            )));
+        }
+        if old_packs < 2 {
+            return Ok(report);
+        }
+        if dry_run {
+            report.objects_after = objects_before;
+            report.removed_duplicates = entries_before.saturating_sub(objects_before);
+            return Ok(report);
+        }
+
+        let old_files = packs.pack_files();
+        let source = metro_storage::pack::PackSetSource::new(&packs);
+        let written = metro_storage::pack::write_pack_from(
+            &self.store.packs_dir(),
+            &source,
+            metro_storage::pack::PackWriteOptions {
+                workers: self.pack_workers(),
+                ..Default::default()
+            },
+        )?;
+
+        // Retire the old packs, except the one we just (re)published.
+        let mut retired = 0;
+        let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
+        for (pack_path, index_path) in old_files {
+            if pack_path == written.pack_path {
+                continue;
+            }
+            for path in [pack_path, index_path] {
+                match remove_file_with_retry(&path)? {
+                    RemoveOutcome::Removed => {
+                        retired += 1;
+                        if let Some(parent) = path.parent() {
+                            dirs_to_sync.insert(parent.to_path_buf());
+                        }
+                    }
+                    RemoveOutcome::Missing | RemoveOutcome::Busy => {}
+                }
+            }
+        }
+        for dir in dirs_to_sync {
+            metro_storage::fsync_directory(&dir)?;
+        }
+        self.store.drop_packs();
+        let _ = crate::audit::record(&self.metro_dir, "compact", ObjectId::ZERO);
+
+        report.objects_after = written.objects;
+        report.removed_duplicates = entries_before.saturating_sub(written.objects);
+        report.retired = retired;
+        report.pack_id = written.id;
+        report.pack_bytes = written.pack_bytes;
+        report.index_bytes = written.index_bytes;
+        Ok(report)
     }
 
     /// Take every line lock (in id order) after the repository-wide lock.
@@ -2054,6 +2182,9 @@ impl Repository {
         }
 
         let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+        // Group candidates by fanout directory so deletion can run in parallel
+        // across directories (one unlink stream per directory, one fsync each).
+        let mut by_dir: BTreeMap<PathBuf, Vec<(ObjectId, PathBuf)>> = BTreeMap::new();
         for id in candidates {
             let bytes = match packs.read(id) {
                 Ok(Some(bytes)) => bytes,
@@ -2069,15 +2200,68 @@ impl Repository {
                 continue;
             }
             let path = self.store.object_path(id);
-            match remove_file_with_retry(&path)? {
-                RemoveOutcome::Removed => {
-                    report.removed += 1;
-                    if let Some(parent) = path.parent() {
-                        touched.insert(parent.to_path_buf());
+            if let Some(parent) = path.parent() {
+                by_dir
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push((id, path));
+            }
+        }
+
+        let groups: Vec<(PathBuf, Vec<(ObjectId, PathBuf)>)> = by_dir.into_iter().collect();
+        let workers = self.pack_workers().clamp(1, 64).min(groups.len().max(1));
+        let mut totals: Vec<(usize, Vec<ObjectId>, PathBuf)> = Vec::new();
+        if workers <= 1 {
+            for (dir, files) in &groups {
+                let (removed, busy) = remove_loose_group(files)?;
+                totals.push((removed, busy, dir.clone()));
+            }
+        } else {
+            let chunk = groups.len().div_ceil(workers).max(1);
+            let mut collected: Vec<(usize, Vec<ObjectId>, PathBuf)> = Vec::new();
+            let mut error: Option<CoreError> = None;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for slice in groups.chunks(chunk) {
+                    handles.push(scope.spawn(
+                        move || -> Result<Vec<(usize, Vec<ObjectId>, PathBuf)>, CoreError> {
+                            let mut out = Vec::with_capacity(slice.len());
+                            for (dir, files) in slice {
+                                let (removed, busy) = remove_loose_group(files)?;
+                                out.push((removed, busy, dir.clone()));
+                            }
+                            Ok(out)
+                        },
+                    ));
+                }
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(value)) => collected.extend(value),
+                        Ok(Err(found)) => {
+                            if error.is_none() {
+                                error = Some(found);
+                            }
+                        }
+                        Err(_) => {
+                            if error.is_none() {
+                                error = Some(CoreError::Config(
+                                    "prune worker thread panicked".to_owned(),
+                                ));
+                            }
+                        }
                     }
                 }
-                RemoveOutcome::Missing => {}
-                RemoveOutcome::Busy => report.busy.push(id),
+            });
+            if let Some(error) = error {
+                return Err(error);
+            }
+            totals = collected;
+        }
+        for (removed, busy, dir) in totals {
+            report.removed += removed;
+            report.busy.extend(busy);
+            if removed > 0 {
+                touched.insert(dir);
             }
         }
         for dir in touched {
@@ -2456,6 +2640,21 @@ enum RemoveOutcome {
     Removed,
     Missing,
     Busy,
+}
+
+/// Delete one fanout directory's loose copies. Returns the number removed and
+/// the ids that were busy (kept for a later run).
+fn remove_loose_group(files: &[(ObjectId, PathBuf)]) -> Result<(usize, Vec<ObjectId>), CoreError> {
+    let mut removed = 0;
+    let mut busy = Vec::new();
+    for (id, path) in files {
+        match remove_file_with_retry(path)? {
+            RemoveOutcome::Removed => removed += 1,
+            RemoveOutcome::Missing => {}
+            RemoveOutcome::Busy => busy.push(*id),
+        }
+    }
+    Ok((removed, busy))
 }
 
 /// Remove a loose object, retrying briefly. Windows reports a sharing
@@ -3486,6 +3685,150 @@ mod tests {
         // Once the handle is gone, a retry finishes the job.
         let again = repo.prune_packed(false).unwrap();
         assert_eq!(again.removed, 1);
+        assert!(repo.store().list_loose_object_ids().unwrap().is_empty());
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn compact_packs_merges_and_deduplicates() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "two\n");
+        commit_files(&repo, "first");
+        let ids = repo.store().list_loose_object_ids().unwrap();
+        assert!(ids.len() >= 4);
+
+        let store = repo.store();
+        for subset in [&ids[..3], &ids[2..]] {
+            metro_storage::pack::write_pack(&store.packs_dir(), subset, |id| {
+                Ok(fs::read(store.object_path(id))?)
+            })
+            .unwrap();
+        }
+        store.reload_packs().unwrap();
+        assert_eq!(store.pack_summary().unwrap(), (2, ids.len()));
+
+        let report = repo.compact_packs(false).unwrap();
+        assert_eq!(report.old_packs, 2);
+        assert_eq!(report.objects_before, ids.len());
+        assert_eq!(report.objects_after, ids.len());
+        assert_eq!(report.removed_duplicates, 1);
+        assert_eq!(report.retired, 4);
+        assert_eq!(repo.store().pack_summary().unwrap().0, 1);
+
+        // One pack + one index remain.
+        let files: Vec<String> = fs::read_dir(repo.store().packs_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+
+        // Loose copies are untouched, and everything still reads.
+        assert_eq!(repo.store().list_loose_object_ids().unwrap(), ids);
+        assert!(repo.fsck().unwrap().ok());
+        write(&dir, "a.txt", "three\n");
+        repo.stage_file("a.txt").unwrap();
+        repo.commit("second").unwrap();
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn compact_packs_is_idempotent_and_needs_two_packs() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+
+        let report = repo.compact_packs(false).unwrap();
+        assert_eq!(report.old_packs, 1);
+        assert_eq!(report.retired, 0);
+        assert_eq!(report.pack_id, "");
+
+        // A second, disjoint pack makes compaction meaningful.
+        write(&dir, "b.txt", "two\n");
+        repo.stage_file("b.txt").unwrap();
+        repo.commit("second").unwrap();
+        repo.pack_all(false).unwrap();
+        assert_eq!(repo.store().pack_summary().unwrap().0, 2);
+
+        let report = repo.compact_packs(false).unwrap();
+        assert_eq!(report.old_packs, 2);
+        assert_eq!(report.retired, 4);
+        assert_eq!(repo.store().pack_summary().unwrap().0, 1);
+
+        // Running it again is a no-op.
+        let again = repo.compact_packs(false).unwrap();
+        assert_eq!(again.old_packs, 1);
+        assert_eq!(again.retired, 0);
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn compact_packs_refuses_a_corrupt_pack() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let ids = repo.store().list_loose_object_ids().unwrap();
+        let store = repo.store();
+        for subset in [&ids[..2], &ids[2..]] {
+            metro_storage::pack::write_pack(&store.packs_dir(), subset, |id| {
+                Ok(fs::read(store.object_path(id))?)
+            })
+            .unwrap();
+        }
+        store.reload_packs().unwrap();
+
+        let pack = fs::read_dir(repo.store().packs_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pack"))
+            .unwrap();
+        let mut bytes = fs::read(&pack).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&pack, bytes).unwrap();
+
+        assert!(repo.compact_packs(false).is_err());
+        // Both packs are still there (plus the corrupt one).
+        assert_eq!(
+            fs::read_dir(repo.store().packs_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(
+                    |entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("pack")
+                )
+                .count(),
+            2
+        );
+        let report = repo.fsck().unwrap();
+        assert!(!report.ok());
+        assert!(report.errors.iter().any(|issue| issue.code == "pack"));
+    }
+
+    #[test]
+    fn pack_all_with_parallel_workers_packs_everything() {
+        let dir = TestDir::new();
+        let repo = init(&dir).with_workers(8);
+        for index in 0..200 {
+            write(
+                &dir,
+                &format!("d{}/f{index}.txt", index % 10),
+                &format!("{index}\n"),
+            );
+        }
+        commit_files(&repo, "many");
+        let ids = repo.store().list_loose_object_ids().unwrap();
+        let report = repo.pack_all(false).unwrap();
+        assert_eq!(report.packed_objects, ids.len());
+        assert_eq!(repo.store().pack_summary().unwrap().1, ids.len());
+        assert!(repo.fsck().unwrap().ok());
+        repo.prune_packed(false).unwrap();
         assert!(repo.store().list_loose_object_ids().unwrap().is_empty());
         assert!(repo.fsck().unwrap().ok());
     }

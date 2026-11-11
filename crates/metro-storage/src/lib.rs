@@ -327,6 +327,38 @@ impl ObjectStore {
         self.decode_stored(id, bytes)
     }
 
+    /// Verify raw stored bytes without materialising the payload: streams the
+    /// decompressed data into BLAKE3 and compares with `id`.
+    pub fn verify_stored_only(&self, id: ObjectId, bytes: &[u8]) -> Result<(), StorageError> {
+        let header = decode_header(bytes, self.max_object_size)?;
+        if bytes.len() < HEADER_LEN {
+            return Err(StorageError::CorruptObject(id));
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&bytes[..HEADER_LEN]);
+        let mut decoder = zstd::stream::read::Decoder::new(&bytes[HEADER_LEN..])
+            .map_err(|_| StorageError::CorruptObject(id))?;
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = decoder
+                .read(&mut buffer)
+                .map_err(|_| StorageError::CorruptObject(id))?;
+            if read == 0 {
+                break;
+            }
+            total += read as u64;
+            hasher.update(&buffer[..read]);
+        }
+        if total != u64::from(header.payload_len) {
+            return Err(StorageError::CorruptObject(id));
+        }
+        if ObjectId::from_bytes(*hasher.finalize().as_bytes()) != id {
+            return Err(StorageError::CorruptObject(id));
+        }
+        Ok(())
+    }
+
     /// List all object IDs from loose storage and packs (union).
     pub fn list_object_ids(&self) -> Result<Vec<ObjectId>, StorageError> {
         let mut ids = self.list_loose_object_ids()?;

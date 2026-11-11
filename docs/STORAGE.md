@@ -197,7 +197,9 @@ v0.1 は **Single Writer / Multiple Reader**。
   - 削除前に pack から読み直し、**object hash が id と一致**することを確認する。
   - 冪等・再実行可能。途中失敗では残りの loose を次回削除する。Windows の削除競合はその object を残す。
   - 削除した fanout directory を fsync する。
-- 到達不能 object の削除（`gc`）と pack 内 object の削除（compaction）は別フェーズ。
+- `metro gc --compact` が複数 pack を 1 つに統合する（重複除去、旧 pack 退役）。破損 pack があれば中断する。
+- `gc --pack` / `gc --compact` は共通の pack builder（並列 read + 単一 writer）を使う。worker は `METRO_PACK_WORKERS`。
+- 到達不能 object の削除（`gc`）と pack 内 object の削除（compaction へのフィルタ統合）は別フェーズ。
 
 ---
 

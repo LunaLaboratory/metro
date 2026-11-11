@@ -23,6 +23,7 @@ use metro_domain::{ObjectId, ObjectType};
 use metro_format::{decode_header, HEADER_LEN};
 
 use crate::profile;
+use crate::ObjectStore;
 use crate::StorageError;
 
 use fs4::fs_std::FileExt;
@@ -519,6 +520,33 @@ impl PackSet {
             .map(|&(slot, entry)| self.packs[slot].index.entries[entry].object_type)
     }
 
+    /// Stored (compressed) length from the index, without touching the pack.
+    pub fn stored_len(&self, id: ObjectId) -> Option<u32> {
+        self.by_id
+            .get(&id)
+            .map(|&(slot, entry)| self.packs[slot].index.entries[entry].stored_len)
+    }
+
+    /// `(pack_path, index_path)` for every loaded pack.
+    pub fn pack_files(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.packs
+            .iter()
+            .map(|pack| (pack.file.path().to_path_buf(), pack.index_path.clone()))
+            .collect()
+    }
+
+    /// Every index entry across all packs (duplicates included).
+    pub fn entries(&self) -> Vec<PackEntry> {
+        self.packs
+            .iter()
+            .flat_map(|pack| pack.index.entries.iter().copied())
+            .collect()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.packs.iter().map(|pack| pack.file.len()).sum()
+    }
+
     /// Read the raw loose-object bytes for `id` from a pack.
     pub fn read(&self, id: ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
         let Some(&(slot, entry)) = self.by_id.get(&id) else {
@@ -591,7 +619,112 @@ pub struct WrittenPack {
     pub index_bytes: u64,
 }
 
-/// Write `ids` into a new pack and publish it.
+/// Where pack bytes come from: loose objects, existing packs, or a mix.
+pub trait PackSource {
+    /// Candidate object ids. The builder sorts and dedups them.
+    fn ids(&self) -> Vec<ObjectId>;
+    /// Approximate on-disk size, used to bound batch memory.
+    fn size_hint(&self, id: ObjectId) -> u64;
+    /// Raw loose-object bytes (`magic || type || version || len || zstd`).
+    fn load(&self, id: ObjectId) -> Result<Vec<u8>, StorageError>;
+}
+
+/// Tuning for the pack builder.
+#[derive(Clone, Copy, Debug)]
+pub struct PackWriteOptions {
+    /// Parallel readers / verifiers. 1 keeps everything single-threaded.
+    pub workers: usize,
+    /// Maximum objects per batch (bounds the reorder buffer).
+    pub batch_objects: usize,
+    /// Maximum estimated bytes per batch.
+    pub batch_bytes: u64,
+    /// Re-read every entry after publishing. Off by default: entries are
+    /// checked while writing; `fsck` re-reads them all anyway.
+    pub verify_entries: bool,
+}
+
+impl Default for PackWriteOptions {
+    fn default() -> Self {
+        Self {
+            workers: 1,
+            batch_objects: 256,
+            batch_bytes: 8 * 1024 * 1024,
+            verify_entries: false,
+        }
+    }
+}
+
+impl PackWriteOptions {
+    /// `min(2 × CPUs, 16)`, matching the default add worker count.
+    pub fn default_workers() -> usize {
+        std::thread::available_parallelism()
+            .map(|parallelism| (parallelism.get() * 2).min(16))
+            .unwrap_or(1)
+            .max(1)
+    }
+}
+
+/// A `PackSource` over loose objects in an `ObjectStore`.
+pub struct LooseSource<'a> {
+    store: &'a ObjectStore,
+    ids: Vec<ObjectId>,
+}
+
+impl<'a> LooseSource<'a> {
+    pub fn new(store: &'a ObjectStore, ids: Vec<ObjectId>) -> Self {
+        Self { store, ids }
+    }
+}
+
+impl PackSource for LooseSource<'_> {
+    fn ids(&self) -> Vec<ObjectId> {
+        self.ids.clone()
+    }
+
+    fn size_hint(&self, id: ObjectId) -> u64 {
+        fs::metadata(self.store.object_path(id))
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+    }
+
+    fn load(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
+        let bytes = fs::read(self.store.object_path(id))?;
+        // Only verified content enters an immutable pack.
+        self.store.verify_stored_only(id, &bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// A `PackSource` over the objects already stored in a `PackSet`.
+pub struct PackSetSource<'a> {
+    packs: &'a PackSet,
+    ids: Vec<ObjectId>,
+}
+
+impl<'a> PackSetSource<'a> {
+    pub fn new(packs: &'a PackSet) -> Self {
+        Self {
+            packs,
+            ids: packs.ids().collect(),
+        }
+    }
+}
+
+impl PackSource for PackSetSource<'_> {
+    fn ids(&self) -> Vec<ObjectId> {
+        self.ids.clone()
+    }
+
+    fn size_hint(&self, id: ObjectId) -> u64 {
+        self.packs.stored_len(id).map(u64::from).unwrap_or(0)
+    }
+
+    fn load(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
+        self.packs.read(id)?.ok_or(StorageError::ObjectNotFound(id))
+    }
+}
+
+/// Write `ids` into a new pack and publish it (single-threaded).
 ///
 /// The pack is written to `packs/tmp`, fsynced, renamed to `packs/`, and only
 /// then is the index published the same way. `load` returns the *loose object
@@ -600,9 +733,44 @@ pub struct WrittenPack {
 pub fn write_pack(
     packs_dir: &Path,
     ids: &[ObjectId],
-    mut load: impl FnMut(ObjectId) -> Result<Vec<u8>, StorageError>,
+    load: impl Fn(ObjectId) -> Result<Vec<u8>, StorageError> + Sync,
 ) -> Result<WrittenPack, StorageError> {
-    let mut ids = ids.to_vec();
+    struct FnSource<'a, F> {
+        ids: &'a [ObjectId],
+        load: F,
+    }
+
+    impl<F> PackSource for FnSource<'_, F>
+    where
+        F: Fn(ObjectId) -> Result<Vec<u8>, StorageError> + Sync,
+    {
+        fn ids(&self) -> Vec<ObjectId> {
+            self.ids.to_vec()
+        }
+
+        fn size_hint(&self, _id: ObjectId) -> u64 {
+            0
+        }
+
+        fn load(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
+            (self.load)(id)
+        }
+    }
+
+    let source = FnSource { ids, load };
+    write_pack_from(packs_dir, &source, PackWriteOptions::default())
+}
+
+/// Build and publish a pack from any source.
+///
+/// Objects are read and validated in parallel batches, then appended to the
+/// pack by a single writer so offsets stay sequential. See `docs/PACK.md` §6.
+pub fn write_pack_from(
+    packs_dir: &Path,
+    source: &(dyn PackSource + Sync),
+    options: PackWriteOptions,
+) -> Result<WrittenPack, StorageError> {
+    let mut ids = source.ids();
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
@@ -615,7 +783,7 @@ pub fn write_pack(
     fs::create_dir_all(&tmp_dir)?;
     let nonce = PACK_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = tmp_dir.join(format!("{}-{nonce}.pack.tmp", std::process::id()));
-    let built = build_pack_file(&temp, &ids, &mut load);
+    let built = build_pack_file(&temp, &ids, source, options);
     let (entries, checksum, pack_bytes) = match built {
         Ok(value) => value,
         Err(error) => {
@@ -670,10 +838,15 @@ pub fn write_pack(
     }
 
     // Re-read what we just published so a broken pack can never be reported as
-    // written (D14 publish step 10).
+    // written (D14 publish step 10). The checksum covers every byte; entry
+    // headers were validated while writing.
     let pack = PackFile::open(&pack_path)?;
     let stored = PackIndex::decode(&fs::read(&index_path)?, pack.len())?;
-    pack.verify_index(&stored)?;
+    if options.verify_entries {
+        pack.verify_index(&stored)?;
+    } else {
+        pack.verify_checksum()?;
+    }
 
     Ok(WrittenPack {
         id: pack_id,
@@ -688,7 +861,8 @@ pub fn write_pack(
 fn build_pack_file(
     path: &Path,
     ids: &[ObjectId],
-    load: &mut impl FnMut(ObjectId) -> Result<Vec<u8>, StorageError>,
+    source: &(dyn PackSource + Sync),
+    options: PackWriteOptions,
 ) -> Result<(Vec<PackEntry>, [u8; CHECKSUM_LEN], u64), StorageError> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut hasher = blake3::Hasher::new();
@@ -697,27 +871,118 @@ fn build_pack_file(
     put(&mut file, &mut hasher, &(ids.len() as u32).to_le_bytes())?;
     let mut offset = PACK_HEADER_LEN;
     let mut entries = Vec::with_capacity(ids.len());
-    for id in ids {
-        let bytes = load(*id)?;
-        if bytes.len() < HEADER_LEN || bytes.len() > u32::MAX as usize {
-            return Err(corrupt(format!("object {id} has an invalid stored length")));
+    let mut start = 0;
+    while start < ids.len() {
+        let end = batch_end(ids, start, source, options);
+        let batch = &ids[start..end];
+        let loaded = read_batch(source, batch, options.workers)?;
+        for (id, bytes) in batch.iter().zip(loaded) {
+            validate_stored(*id, &bytes)?;
+            let header = decode_header(&bytes, u32::MAX)?;
+            put(&mut file, &mut hasher, &bytes)?;
+            entries.push(PackEntry {
+                id: *id,
+                offset,
+                stored_len: bytes.len() as u32,
+                object_type: header.object_type,
+                object_version: header.version,
+                payload_len: header.payload_len,
+            });
+            offset += bytes.len() as u64;
         }
-        let header = decode_header(&bytes, u32::MAX)?;
-        put(&mut file, &mut hasher, &bytes)?;
-        entries.push(PackEntry {
-            id: *id,
-            offset,
-            stored_len: bytes.len() as u32,
-            object_type: header.object_type,
-            object_version: header.version,
-            payload_len: header.payload_len,
-        });
-        offset += bytes.len() as u64;
+        start = end;
     }
     let checksum: [u8; CHECKSUM_LEN] = *hasher.finalize().as_bytes();
     file.write_all(&checksum)?;
     file.sync_all()?;
     Ok((entries, checksum, offset + CHECKSUM_LEN as u64))
+}
+
+/// End index of the next batch: bounded by object count and estimated bytes.
+fn batch_end(
+    ids: &[ObjectId],
+    start: usize,
+    source: &(dyn PackSource + Sync),
+    options: PackWriteOptions,
+) -> usize {
+    let max_objects = options.batch_objects.max(1);
+    let max_bytes = options.batch_bytes.max(1);
+    let mut end = start;
+    let mut bytes = 0u64;
+    while end < ids.len() && end - start < max_objects {
+        bytes = bytes.saturating_add(source.size_hint(ids[end]));
+        end += 1;
+        if bytes >= max_bytes {
+            break;
+        }
+    }
+    end.max(start + 1).min(ids.len())
+}
+
+/// Read and validate one batch, in parallel when configured.
+fn read_batch(
+    source: &(dyn PackSource + Sync),
+    ids: &[ObjectId],
+    workers: usize,
+) -> Result<Vec<Vec<u8>>, StorageError> {
+    let workers = workers.clamp(1, 64).min(ids.len().max(1));
+    if workers <= 1 || ids.len() < 16 {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(source.load(*id)?);
+        }
+        return Ok(out);
+    }
+    let chunk = ids.len().div_ceil(workers);
+    let mut collected: Vec<(usize, Vec<Vec<u8>>)> = Vec::new();
+    let mut error: Option<StorageError> = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (index, slice) in ids.chunks(chunk).enumerate() {
+            handles.push(
+                scope.spawn(move || -> Result<(usize, Vec<Vec<u8>>), StorageError> {
+                    let mut out = Vec::with_capacity(slice.len());
+                    for id in slice {
+                        out.push(source.load(*id)?);
+                    }
+                    Ok((index * chunk, out))
+                }),
+            );
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(value)) => collected.push(value),
+                Ok(Err(found)) => {
+                    if error.is_none() {
+                        error = Some(found);
+                    }
+                }
+                Err(_) => {
+                    if error.is_none() {
+                        error = Some(StorageError::Io(io::Error::other(
+                            "pack worker thread panicked",
+                        )));
+                    }
+                }
+            }
+        }
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    collected.sort_by_key(|(start, _)| *start);
+    let mut out = Vec::with_capacity(ids.len());
+    for (_, chunk) in collected {
+        out.extend(chunk);
+    }
+    Ok(out)
+}
+
+fn validate_stored(id: ObjectId, bytes: &[u8]) -> Result<(), StorageError> {
+    if bytes.len() < HEADER_LEN || bytes.len() > u32::MAX as usize {
+        return Err(corrupt(format!("object {id} has an invalid stored length")));
+    }
+    Ok(())
 }
 
 fn put(file: &mut File, hasher: &mut blake3::Hasher, bytes: &[u8]) -> io::Result<()> {
@@ -1023,6 +1288,99 @@ mod tests {
         ));
         drop(exclusive);
         PackLock::try_acquire_shared(store.metro_dir()).unwrap();
+    }
+
+    #[test]
+    fn parallel_build_is_deterministic_and_matches_sequential() {
+        let dir = TestDir::new();
+        let store = store(&dir);
+        let ids = blobs(&store, 64);
+        let sequential = {
+            let source = LooseSource::new(&store, ids.clone());
+            write_pack_from(
+                &store.packs_dir(),
+                &source,
+                PackWriteOptions {
+                    workers: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        // A different size of the same content must produce the same pack id.
+        let parallel = {
+            let source = LooseSource::new(&store, ids.clone());
+            write_pack_from(
+                &store.packs_dir(),
+                &source,
+                PackWriteOptions {
+                    workers: 8,
+                    batch_objects: 7,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(sequential.id, parallel.id);
+        assert_eq!(sequential.pack_bytes, parallel.pack_bytes);
+        assert_eq!(
+            fs::read(&sequential.pack_path).unwrap(),
+            fs::read(&parallel.pack_path).unwrap()
+        );
+
+        let set = PackSet::load(store.metro_dir(), LockMode::Shared).unwrap();
+        for id in &ids {
+            assert_eq!(set.read(*id).unwrap().unwrap(), loose_bytes(&store, *id));
+        }
+    }
+
+    #[test]
+    fn builds_a_pack_from_another_pack() {
+        let dir = TestDir::new();
+        let store = store(&dir);
+        let ids = blobs(&store, 16);
+        let original = write(&store, &ids);
+
+        let source_set = PackSet::load(store.metro_dir(), LockMode::Shared).unwrap();
+        let source = PackSetSource::new(&source_set);
+        let rebuilt = write_pack_from(
+            &store.packs_dir(),
+            &source,
+            PackWriteOptions {
+                workers: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Same objects in the same order -> same deterministic pack id.
+        assert_eq!(rebuilt.id, original.id);
+        assert_eq!(rebuilt.objects, ids.len());
+        assert!(rebuilt.pack_path.is_file());
+    }
+
+    #[test]
+    fn batch_bounds_are_respected() {
+        let dir = TestDir::new();
+        let store = store(&dir);
+        let ids = blobs(&store, 100);
+        let source = LooseSource::new(&store, ids.clone());
+        let options = PackWriteOptions {
+            workers: 4,
+            batch_objects: 13,
+            batch_bytes: u64::MAX,
+            verify_entries: true,
+        };
+        let mut start = 0;
+        let mut batches = 0;
+        while start < ids.len() {
+            let end = batch_end(&ids, start, &source, options);
+            assert!(end > start);
+            assert!(end - start <= 13);
+            start = end;
+            batches += 1;
+        }
+        assert_eq!(batches, 100usize.div_ceil(13));
     }
 
     #[test]

@@ -49,6 +49,7 @@ v0.1 の規範:
 - `docs/PACK.md`: packfile v1 の形式・公開・検証・prune（D14）
 - `docs/bench/2026-11-10-pack.md`: loose vs packed の fsck / commit / storage
 - `docs/bench/2026-11-11-prune-packed.md`: `gc --prune-packed` 後の実運用状態の計測
+- `docs/bench/2026-11-11-pack-build.md`: 並列 pack 構築と compaction
 - `docs/VM-POWERLOSS.md`: QEMU + Ubuntu 24.04 電源断近似試験
 - `DEPENDENCIES.md`: 依存と MSRV
 
@@ -94,12 +95,14 @@ metro checkout [--force] <rev>
 metro reset --soft|--mixed <rev>
 metro fsck [--rebuild-index] [--prune-temp]
 metro recover
-metro gc [--dry-run] [--pack | --prune-packed]
+metro gc [--dry-run] [--pack | --prune-packed | --compact]
 metro gc --pack            # loose object を 1 つの pack にまとめる（loose は残す）
 metro gc --prune-packed    # pack に検証済みコピーがある loose の重複を削除
+metro gc --compact         # 複数 pack を 1 つに統合（重複除去・旧 pack 退役）
 ```
 
 - pack 化の典型的な流れ: `metro gc --pack` → `metro gc --prune-packed`（以後の読み込みは pack から）。
+- pack は増分で溜まるため、必要に応じて `metro gc --compact` で 1 つにまとめる。
 
 - `<rev>` は `HEAD` / `@` / `b3:<hex>` / 8 文字以上の一意な hex 省略形。
 - `--repo <path>` でリポジトリを明示できる。

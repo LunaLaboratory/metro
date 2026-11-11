@@ -653,9 +653,62 @@ fn gc_rejects_pack_and_prune_packed_together() {
     let output = metro(&dir, &["gc", "--pack", "--prune-packed"]);
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("cannot be combined"),
+        stderr(&output).contains("separate runs"),
         "{}",
         stderr(&output)
+    );
+    let output = metro(&dir, &["gc", "--compact", "--pack"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("separate runs"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn gc_compact_merges_packs_into_one() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+    metro(&dir, &["gc", "--pack"]);
+
+    fs::write(dir.path().join("b.txt"), b"two\n").unwrap();
+    metro(&dir, &["add", "b.txt"]);
+    metro(&dir, &["commit", "-m", "second"]);
+    metro(&dir, &["gc", "--pack"]);
+
+    let packs = dir.path().join(".metro/packs");
+    let count_packs = || {
+        fs::read_dir(&packs)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("pack"))
+            .count()
+    };
+    assert_eq!(count_packs(), 2);
+
+    let output = metro(&dir, &["gc", "--compact", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("\"old_packs\":2"), "{body}");
+    assert_eq!(count_packs(), 1);
+
+    let output = metro(&dir, &["fsck"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = metro(&dir, &["log", "--oneline"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("second"), "{}", stdout(&output));
+
+    // No-op with a single pack.
+    let output = metro(&dir, &["gc", "--compact"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("nothing to compact"),
+        "{}",
+        stdout(&output)
     );
 }
 

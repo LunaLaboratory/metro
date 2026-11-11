@@ -231,8 +231,18 @@
 | D14-F5 | directory durability | 削除後の dir sync | **実装済み** |
 | D14-F6 | fsck 統合（重複検出） | loose / pack の重複・欠落検出 | **実装済み（重複 warning、pack error）** |
 | D14-F7 | 性能計測 | prune 後の 10k / 100k | **完了（`docs/bench/2026-11-11-prune-packed.md`）** |
+| D14-G1 | Pack Builder 共通化 | `gc --pack` が新基盤で動作 | **実装済み（`PackSource` / `write_pack_from`）** |
+| D14-G2 | Parallel object read/verify | worker 別性能計測 | **実装済み（`METRO_PACK_WORKERS`、batch 読み込み）** |
+| D14-G3 | Pack writer / index 最適化 | checksum・index 整合性 | **実装済み（単一 writer + streaming checksum、publish 検証を 1 回読みに）** |
+| D14-G4 | Compaction 設計 | 複数 pack 統合仕様 | **完了（`PACK.md` §8.4）** |
+| D14-G5 | `gc --compact` | 重複除去・atomic publish | **実装済み** |
+| D14-G6 | 旧 pack retirement | reader 保護・クラッシュ復旧 | **実装済み（exclusive lock 保持中に削除、再実行で解消）** |
+| D14-G7 | 到達可能性判定 | root 集合の完全性 | 未着手 |
+| D14-G8 | Prune 統合 | 到達不能 object の安全な削除 | 未着手（compaction に除外フィルタを足す） |
 
-残: 並列 pack 構築、複数 pack の compaction、到達不能 object の pack 内削除。
+並列削除: `gc --prune-packed` は fanout directory 単位で並列に unlink する（同じ排他ロックの内側）。
+
+残: 到達不能 object の除外（G7/G8）、pack 内 delta。
 
 ---
 
