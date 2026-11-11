@@ -201,3 +201,18 @@ SIZES=10000,100000 WORKERS=8,1,16,4,2 sh scripts/pack-build-bench.sh
 - 続けて小さな commit で 2 つ目の pack を作り、`gc --compact` の wall time と pack 数を記録する。
 - 記録: worker 別 wall time、pack 数、`packs/` のバイト数、compaction の前後の pack 数。
 
+
+## 14. status ベンチマーク（S1）
+
+`scripts/status-bench.sh` が status の段階別時間・cold/warm・変更量・syscall を測る。
+
+```sh
+RESET=1 SIZES=100000 bash scripts/status-bench.sh
+```
+
+- `RESET=1` はリポジトリを作り直す（cold/warm を同じ内容・mtime で比較するため）。`checkout --force` は使わない（1 ファイルごとに fsync して 100k で 8 分超）。
+- 計測: cold（`drop_caches`）/ warm / sparse（10 files 変更）/ dense（5,000 files 変更）。
+- 対照: `find . -path ./.metro -prune -o -type f -print` の cold/warm（readdir と d_type の下限）。
+- `strace -c` で syscall 数を記録（`statx` が 1 ファイル 1 回か）。
+- profile: `status.index` / `status.walk` / `status.head` / `status.staged` / `status.stat`。
+- 結果: `docs/bench/2026-11-12-status.md`。

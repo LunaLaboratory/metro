@@ -1239,54 +1239,76 @@ impl Repository {
         let index = self.read_index()?;
         profile::since(profile::STATUS_INDEX, index_start);
         let walk_start = profile::stamp();
-        let (all_files, walked_dirs) = worktree::list_files_and_dirs(&self.root)?;
+        let scan = worktree::scan_worktree(&self.root)?;
         profile::since(profile::STATUS_WALK, walk_start);
         let head_start = profile::stamp();
         let (head_entries, mounts) = self.tree_entries_and_mounts_at(head)?;
         profile::since(profile::STATUS_HEAD, head_start);
 
         let staged_start = profile::stamp();
-        let head_map: BTreeMap<&str, &IndexEntry> = head_entries
-            .iter()
-            .map(|entry| (entry.path.as_str(), entry))
-            .collect();
-        let index_map: BTreeMap<&str, &IndexEntry> = index
-            .entries()
-            .iter()
-            .map(|entry| (entry.path.as_str(), entry))
-            .collect();
-
         let mut staged = Vec::new();
-        let mut paths = BTreeSet::new();
-        paths.extend(head_map.keys().copied());
-        paths.extend(index_map.keys().copied());
-        for path in paths {
-            match (head_map.get(path), index_map.get(path)) {
-                (None, Some(_)) => staged.push(StatusEntry {
-                    path: path.to_owned(),
+        let mut head_iter = head_entries.iter().peekable();
+        // Merge the sorted head entries with the sorted index (no maps).
+        for entry in index.entries() {
+            while let Some(head) = head_iter.peek() {
+                if head.path.as_str() >= entry.path.as_str() {
+                    break;
+                }
+                let head = head_iter.next().expect("peeked");
+                staged.push(StatusEntry {
+                    path: head.path.clone(),
+                    kind: ChangeKind::Deleted,
+                });
+            }
+            match head_iter.peek() {
+                Some(head) if head.path == entry.path => {
+                    let head = head_iter.next().expect("peeked");
+                    if head.blob_id != entry.blob_id || head.mode != entry.mode {
+                        staged.push(StatusEntry {
+                            path: entry.path.clone(),
+                            kind: ChangeKind::Modified,
+                        });
+                    }
+                }
+                _ => staged.push(StatusEntry {
+                    path: entry.path.clone(),
                     kind: ChangeKind::Added,
                 }),
-                (Some(_), None) => staged.push(StatusEntry {
-                    path: path.to_owned(),
-                    kind: ChangeKind::Deleted,
-                }),
-                (Some(old), Some(new)) if old.blob_id != new.blob_id || old.mode != new.mode => {
-                    staged.push(StatusEntry {
-                        path: path.to_owned(),
-                        kind: ChangeKind::Modified,
-                    })
-                }
-                _ => {}
             }
+        }
+        for head in head_iter {
+            staged.push(StatusEntry {
+                path: head.path.clone(),
+                kind: ChangeKind::Deleted,
+            });
         }
         profile::since(profile::STATUS_STAGED, staged_start);
 
+        // One merge over the sorted index entries and the sorted walk: index
+        // entries get the metadata the walk already collected (no second stat),
+        // and walked paths missing from the index become untracked candidates.
         let stat_start = profile::stamp();
         let mut unstaged = Vec::new();
+        let mut untracked = Vec::new();
+        let mut files = scan.files.into_iter().peekable();
         for entry in index.entries() {
-            let full = status_path(&self.root, &entry.path, &walked_dirs)?;
-            match fs::symlink_metadata(&full) {
-                Ok(metadata) if metadata.is_file() => {
+            while let Some((path, _)) = files.peek() {
+                if path.as_str() >= entry.path.as_str() {
+                    break;
+                }
+                let (path, _) = files.next().expect("peeked");
+                if !path_under_mount(&path, &mounts) {
+                    untracked.push(path);
+                }
+            }
+            let metadata = match files.peek() {
+                Some((path, _)) if path == &entry.path => {
+                    files.next().map(|(_, metadata)| metadata)
+                }
+                _ => None,
+            };
+            match metadata {
+                Some(metadata) if metadata.is_file() => {
                     if file_mode(&metadata) != entry.mode {
                         unstaged.push(StatusEntry {
                             path: entry.path.clone(),
@@ -1299,6 +1321,7 @@ impl Repository {
                     if metadata_matches_entry(entry, &metadata, index.written_at_ns) {
                         continue;
                     }
+                    let full = status_path(&self.root, &entry.path, &scan.dirs)?;
                     if self.hash_worktree_entry(&full, entry.is_chunked())? != entry.blob_id {
                         unstaged.push(StatusEntry {
                             path: entry.path.clone(),
@@ -1306,28 +1329,22 @@ impl Repository {
                         });
                     }
                 }
-                Ok(_) => unstaged.push(StatusEntry {
+                Some(_) => unstaged.push(StatusEntry {
                     path: entry.path.clone(),
                     kind: ChangeKind::Modified,
                 }),
-                Err(error) if worktree::is_missing(&error) => {
-                    unstaged.push(StatusEntry {
-                        path: entry.path.clone(),
-                        kind: ChangeKind::Deleted,
-                    });
-                }
-                Err(error) => return Err(error.into()),
+                None => unstaged.push(StatusEntry {
+                    path: entry.path.clone(),
+                    kind: ChangeKind::Deleted,
+                }),
+            }
+        }
+        for (path, _) in files {
+            if !path_under_mount(&path, &mounts) {
+                untracked.push(path);
             }
         }
         profile::since(profile::STATUS_STAT, stat_start);
-
-        let untracked_start = profile::stamp();
-        let untracked = all_files
-            .into_iter()
-            .filter(|path| !index_map.contains_key(path.as_str()))
-            .filter(|path| !path_under_mount(path, &mounts))
-            .collect();
-        profile::since(profile::STATUS_UNTRACKED, untracked_start);
 
         Ok(Status {
             head,
@@ -3887,7 +3904,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn status_rejects_a_tracked_path_under_a_symlinked_directory() {
+    fn status_reports_a_tracked_file_under_a_symlinked_directory_as_deleted() {
         let dir = TestDir::new();
         let repo = init(&dir);
         write(&dir, "sub/a.txt", "one\n");
@@ -3902,8 +3919,16 @@ mod tests {
         fs::remove_dir_all(dir.0.join("sub")).unwrap();
         std::os::unix::fs::symlink(&outside, dir.0.join("sub")).unwrap();
 
-        let result = repo.status();
-        assert!(matches!(result, Err(CoreError::SymlinkUnsupported(_))));
+        // The walk never descends into a symlinked directory, so the tracked
+        // file is reported deleted and the link itself as untracked. `add` and
+        // `checkout` still reject symlinks.
+        let status = repo.status().unwrap();
+        assert!(status
+            .unstaged
+            .iter()
+            .any(|entry| entry.path == "sub/a.txt" && entry.kind == ChangeKind::Deleted));
+        assert!(status.untracked.iter().any(|path| path == "sub"));
+        assert!(!outside.join("a.txt").exists());
         let _ = fs::remove_dir_all(outside);
     }
 

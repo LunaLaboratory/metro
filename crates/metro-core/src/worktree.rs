@@ -17,41 +17,51 @@ pub fn is_ignored_name(name: &str) -> bool {
     name.starts_with(".metro")
 }
 
-/// Recursively list files below `root` as `/`-separated relative paths.
-pub fn list_files(root: &Path) -> Result<Vec<String>, CoreError> {
-    Ok(list_files_and_dirs(root)?.0)
+/// Result of walking the worktree once.
+pub struct WorktreeScan {
+    /// `/`-separated relative paths with their (symlink-following-free) metadata,
+    /// sorted by path.
+    pub files: Vec<(String, fs::Metadata)>,
+    /// Every directory that was traversed (never a symlink or reparse point).
+    pub dirs: std::collections::BTreeSet<String>,
 }
 
-/// Like `list_files`, but also returns every directory that was traversed.
-///
-/// `status` uses this to avoid re-validating each path component with a
-/// `symlink_metadata` per component: a path whose parent is in this set was
-/// reached through real directories during the walk.
-pub fn list_files_and_dirs(
-    root: &Path,
-) -> Result<(Vec<String>, std::collections::BTreeSet<String>), CoreError> {
-    let mut out = Vec::new();
-    let mut dirs = std::collections::BTreeSet::new();
-    walk(root, "", &mut out, &mut dirs)?;
-    out.sort();
-    Ok((out, dirs))
+/// Recursively list files below `root` as `/`-separated relative paths.
+pub fn list_files(root: &Path) -> Result<Vec<String>, CoreError> {
+    Ok(scan_worktree(root)?
+        .files
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
+}
+
+/// Walk the worktree once, returning file metadata and the traversed
+/// directories. `status` uses the metadata instead of statting every index
+/// entry a second time.
+pub fn scan_worktree(root: &Path) -> Result<WorktreeScan, CoreError> {
+    scan_under(root, "")
+}
+
+fn scan_under(root: &Path, prefix: &str) -> Result<WorktreeScan, CoreError> {
+    let mut scan = WorktreeScan {
+        files: Vec::new(),
+        dirs: std::collections::BTreeSet::new(),
+    };
+    walk(root, prefix, &mut scan)?;
+    scan.files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(scan)
 }
 
 /// List files below `root/relative`.
 pub fn list_files_under(root: &Path, relative: &str) -> Result<Vec<String>, CoreError> {
-    let mut out = Vec::new();
-    let mut dirs = std::collections::BTreeSet::new();
-    walk(root, relative, &mut out, &mut dirs)?;
-    out.sort();
-    Ok(out)
+    Ok(scan_under(root, relative)?
+        .files
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
 }
 
-fn walk(
-    root: &Path,
-    prefix: &str,
-    out: &mut Vec<String>,
-    dirs: &mut std::collections::BTreeSet<String>,
-) -> Result<(), CoreError> {
+fn walk(root: &Path, prefix: &str, scan: &mut WorktreeScan) -> Result<(), CoreError> {
     let directory = if prefix.is_empty() {
         root.to_path_buf()
     } else {
@@ -72,15 +82,15 @@ fn walk(
         };
         let metadata = fs::symlink_metadata(entry.path())?;
         if is_reparse_point(&metadata) {
-            out.push(relative);
+            scan.files.push((relative, metadata));
             continue;
         }
         let file_type = metadata.file_type();
         if file_type.is_dir() {
-            dirs.insert(relative.clone());
-            walk(root, &relative, out, dirs)?;
+            scan.dirs.insert(relative.clone());
+            walk(root, &relative, scan)?;
         } else if file_type.is_file() || file_type.is_symlink() {
-            out.push(relative);
+            scan.files.push((relative, metadata));
         }
     }
     Ok(())

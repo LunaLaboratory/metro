@@ -36,34 +36,45 @@
 
 ## 3. 計測結果（100k、WSL ext4）
 
-| 条件 | 時間 |
-|---|---:|
-| status cold | 1.92 s |
-| status warm | 1.14 s |
-| `find`（readdir + stat の下限）cold | 0.25 s |
-| `find` warm | 0.052 s |
+| 条件 | 改善前 | 改善後（S1） | 備考 |
+|---|---:|---:|---|
+| status cold | 1.92 s | **1.18 s** | walk が支配（cold の readdir + 100k stat） |
+| status warm | 1.14 s | **0.42 s** | 2.7× |
+| `find`（d_type、stat なし）cold | 0.25 s | 0.25 s | 参考値 |
+| `find` warm | 0.05 s | 0.06 s | 参考値 |
 
-warm の内訳:
+warm の内訳（改善後）:
 
-| 段階 | 時間 |
-|---|---:|
-| stat | 0.56 s |
-| walk | 0.27 s |
-| head | 0.13 s |
-| index | 0.10 s |
-| staged | 0.05 s |
-| untracked | 0.01 s |
+| 段階 | 改善前 | 改善後 |
+|---|---:|---:|
+| walk | 0.27 s | 0.30 s |
+| stat 判定 | 0.56 s | **0.01 s** |
+| head | 0.13 s | 0.05 s |
+| staged | 0.05 s | **0.00 s** |
+| index | 0.10 s | 0.04 s |
 
-**FS は律速ではない。** `find` が 0.05 s で終わる作業に 1.1 s かかっている以上、改善対象は metro のコード。
+**FS は律速ではない。** 改善前の `statx` は 200,219 回（1 ファイル 2 回）。改善後は 100,219 回（1 ファイル 1 回）で、理論下限に一致する。詳細は `docs/bench/2026-11-12-status.md`。
 
 ---
 
 ## 4. 実施済みの改善（2026-11-12）
 
+### 4.1 パス成分ごとの stat をやめる
+
 - `safe_worktree_path` は symlink 検査のため **パス成分ごとに `symlink_metadata`** する。`status` は直前に worktree 全体を走査しており、実ディレクトリの集合を知っている。
-- 走査で通ったディレクトリ集合（`walked_dirs`）を返し、`status` は親がそこに含まれる場合 `root.join(path)` で直接アクセスする。含まれない場合（親が symlink / 欠落）だけ従来の完全検査に落とす。
-- これで index entry あたり 2 回の余分な stat と PathBuf 生成が消える。
-- 挙動の変更: 追跡ファイルが symlink に置き換わった場合、`status` はエラーではなく **modified** として報告する（親ディレクトリが symlink の場合は従来どおり `SymlinkUnsupported`）。`add` / `checkout` の symlink 拒否は不変。
+- 走査で通ったディレクトリ集合（`dirs`）を返し、`status` は親がそこに含まれる場合 `root.join(path)` で直接アクセスする。含まれない場合（親が symlink / 欠落）だけ従来の完全検査に落とす。
+
+### 4.2 1 ファイル 1 stat（walk の metadata を再利用）
+
+- 改善前は `walk` で 1 回 + stat ループで 1 回 = **1 ファイル 2 回の `statx`**（100k で 200,219 回）。`find` 相当は 1 回。
+- `worktree::scan_worktree` が `(path, metadata)` を返し、`status` は index と walk を**マージ**して判定する。index にあって walk にない path は deleted、walk にあって index にない path は untracked。
+- これで `statx` は 1 ファイル 1 回になり、stat ループ（0.21 s）と untracked 用の追加走査が消えた。
+
+### 4.3 挙動
+
+- 追跡ファイルが symlink に置き換わった場合は **modified**。
+- 親ディレクトリが symlink に置き換わった場合、走査はその中に入らないため **deleted**（リンク自体は untracked として出る）。`add` / `checkout` は従来どおり symlink を拒否する。
+- `status` は読み取り専用で、symlink を辿って内容を読むことはない（hash は walk で見つかった実ファイルのみ）。
 
 ---
 
@@ -110,7 +121,9 @@ StatusScanner
 
 ## 7. 未実施
 
-- walk の割り当て削減（`file_type()` の利用、パス文字列の再利用）
-- head tree のストリーム比較（平坦化をやめる）
-- staged / untracked のマップ生成をマージに置き換え
+- walk の割り当て削減（`entry.path()` の回避、パス文字列の再利用、`file_type()` の利用）
+- head tree のストリーム比較（100k entry の平坦化をやめる）
+- staged 判定のマップ生成をマージに置き換え
+- index の読み込み（5 MB）の高速化
 - 変更通知（inotify / ReadDirectoryChangesW）は v1.0 まで保留
+- `checkout` の 1 ファイルごとの fsync（100k で 8 分超。別タスク）
