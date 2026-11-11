@@ -162,6 +162,9 @@ SIZES=10,100,1000,10000,100000 WORKERS=8,1,16,2,4 sh scripts/parallel-bench.sh
 
 ```sh
 SIZES=10000,100000 sh scripts/pack-bench.sh
+
+# 100k は 3 回反復して中央値を採る
+for run in 1 2 3; do SIZES=100000 sh scripts/pack-bench.sh; done
 ```
 
 手順:

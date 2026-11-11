@@ -207,6 +207,6 @@ loose copy を削除するのは、次をすべて満たす場合だけ。
 - pack に格納する前に各 loose object の**内容を検証**する（壊れた object があれば中断し、pack を作らない）。
 - `gc --pack` は repo-wide lock と全 line lock を取る（`gc` と排他、`--prune-temp` との競合回避）。
 - `gc --prune-packed` は `locks/packs.lock` の exclusive ロックを取り、pack から読み直したうえで **object hash の一致を確認してから** loose を削除する（D14-F、§8）。
-- 実測（100k cold、`docs/bench/2026-11-10-pack.md` / `2026-11-11-prune-packed.md`）: fsck 18.53 → 1.85 s、commit 3.06 → 0.72 s、allocated 416 MiB → 26 MiB、`gc --pack` 13.1 s。
+- 実測（100k cold、3 回中央値、`docs/bench/2026-11-11-prune-packed.md`）: fsck 17.80 → 2.00 s、commit 2.86 → 0.76 s、allocated 416 MiB → 37 MiB、`gc --pack` 15.8 s、`gc --prune-packed` 2.7 s。packed 側は run 間の分散も小さい。
 - `packs/tmp/` の残骸は既存の `fsck` / `--prune-temp` が `.tmp` として検出・削除する。
 - 壊れた pack / index は読み込み時に warning として飛ばし、`fsck` が error にする（1 つの破損で全体が読めなくならない）。

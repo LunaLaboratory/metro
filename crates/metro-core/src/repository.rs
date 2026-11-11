@@ -3458,6 +3458,38 @@ mod tests {
         assert!(repo.fsck().unwrap().ok());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn prune_packed_keeps_objects_whose_loose_file_is_busy() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let ids = repo.store().list_loose_object_ids().unwrap();
+        let path = repo.store().object_path(ids[0]);
+
+        // A reader holding the file without FILE_SHARE_DELETE blocks deletion.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let report = repo.prune_packed(false).unwrap();
+        assert_eq!(report.busy, vec![ids[0]]);
+        assert_eq!(report.removed, ids.len() - 1);
+        assert!(path.is_file());
+        drop(held);
+
+        // Once the handle is gone, a retry finishes the job.
+        let again = repo.prune_packed(false).unwrap();
+        assert_eq!(again.removed, 1);
+        assert!(repo.store().list_loose_object_ids().unwrap().is_empty());
+        assert!(repo.fsck().unwrap().ok());
+    }
+
     #[test]
     fn gc_removes_unreachable_and_keeps_reachable_objects() {
         let dir = TestDir::new();
