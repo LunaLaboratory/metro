@@ -2033,6 +2033,9 @@ impl Repository {
         // The caller already holds the exclusive lock, so load without a shared
         // one (taking both would deadlock on flock).
         let packs = self.store.load_packs_unlocked()?;
+        // The loose copies are about to become the only duplicate, so the pack
+        // and index must be durable, not just readable.
+        packs.sync()?;
 
         let loose = self.store.list_loose_object_ids()?;
         let loose_objects = loose.len();

@@ -253,6 +253,11 @@ impl PackFile {
         Ok(bytes)
     }
 
+    /// Fsync the pack file.
+    pub fn sync_all(&self) -> Result<(), StorageError> {
+        sync_file(&self.path)
+    }
+
     /// Stream the whole pack and compare the trailing checksum.
     pub fn verify_checksum(&self) -> Result<(), StorageError> {
         let mut hasher = blake3::Hasher::new();
@@ -382,6 +387,7 @@ pub struct PackSet {
     warnings: Vec<String>,
     orphan_packs: Vec<PathBuf>,
     orphan_indexes: Vec<PathBuf>,
+    packs_dir: PathBuf,
     _lock: Option<PackLock>,
 }
 
@@ -390,6 +396,7 @@ struct LoadedPack {
     id: String,
     index: PackIndex,
     file: PackFile,
+    index_path: PathBuf,
 }
 
 impl PackSet {
@@ -400,6 +407,7 @@ impl PackSet {
             warnings: Vec::new(),
             orphan_packs: Vec::new(),
             orphan_indexes: Vec::new(),
+            packs_dir: PathBuf::new(),
             _lock: None,
         }
     }
@@ -421,6 +429,7 @@ impl PackSet {
             LockMode::None => None,
         };
         let packs_dir = metro_dir.join("packs");
+        set.packs_dir = packs_dir.clone();
         if !packs_dir.is_dir() {
             return Ok(set);
         }
@@ -538,6 +547,22 @@ impl PackSet {
         }
         problems
     }
+
+    /// Fsync every loaded pack and index, then the packs directory.
+    ///
+    /// `gc --prune-packed` calls this before deleting loose copies: those
+    /// copies are the only remaining duplicate, so the pack must be durable
+    /// (not merely readable) before they go away.
+    pub fn sync(&self) -> Result<(), StorageError> {
+        for pack in &self.packs {
+            sync_file(pack.file.path())?;
+            sync_file(&pack.index_path)?;
+        }
+        if !self.packs.is_empty() {
+            crate::fsync_dir(&self.packs_dir)?;
+        }
+        Ok(())
+    }
 }
 
 fn load_pair(id: &str, pack_path: &Path, index_path: &Path) -> Result<LoadedPack, StorageError> {
@@ -551,6 +576,7 @@ fn load_pair(id: &str, pack_path: &Path, index_path: &Path) -> Result<LoadedPack
         id: id.to_owned(),
         index,
         file,
+        index_path: index_path.to_path_buf(),
     })
 }
 
@@ -711,6 +737,13 @@ fn parse_pack_name<'a>(name: &'a str, extension: &str) -> Option<&'a str> {
 
 fn corrupt(message: impl Into<String>) -> StorageError {
     StorageError::PackCorrupt(message.into())
+}
+
+/// Fsync a file through a writable handle. `File::open` is read-only, and
+/// `FlushFileBuffers` on Windows needs write access.
+fn sync_file(path: &Path) -> Result<(), StorageError> {
+    OpenOptions::new().write(true).open(path)?.sync_all()?;
+    Ok(())
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Result<[u8; 4], StorageError> {

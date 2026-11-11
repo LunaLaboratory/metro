@@ -32,11 +32,17 @@ timed() {
     local dir=$1 out=$2
     shift 2
     cold
-    local t0 t1
+    local t0 t1 elapsed
     t0=$(now_ns)
     ( cd "$dir" && METRO_PROFILE=1 "$@" >/dev/null 2>"$out" )
     t1=$(now_ns)
-    echo $(( (t1 - t0) / 1000000 ))
+    elapsed=$(( (t1 - t0) / 1000000 ))
+    # WSL time sync can step the guest clock backwards; treat that as 0 and
+    # re-measure rather than reporting a negative duration.
+    if [ "$elapsed" -lt 0 ]; then
+        elapsed=0
+    fi
+    echo "$elapsed"
 }
 
 profile_line() {

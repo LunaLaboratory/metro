@@ -182,4 +182,6 @@ SIZES=10000,100000 sh scripts/pack-bench.sh
 - `gc --prune-packed` は削除前に pack から読み直し、object hash の一致を確認する（破損 pack の object は消さない）。
 - `gc --pack` は冪等・増分。2 回目以降は未 pack の object だけを格納する。
 - prune 中は reader が `locks/packs.lock` の shared ロックで待つ（計測は単一プロセスなので影響しない）。
+- 100k のような大きい条件は **3 回測って中央値**を採る（WSL ext4 は run 間の分散が大きい）。
+- WSL の時刻同期で経過時間が負になることがある。スクリプトは負値を 0 に丸めるため、その run は捨てる。
 

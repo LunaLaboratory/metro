@@ -147,6 +147,7 @@ Pruner (gc --prune-packed):
     acquire repo-wide lock + all line locks
     acquire exclusive packs.lock        # 既存 reader の終了を待つ
     validate pack + index
+    fsync pack + index + packs/         # 以後 loose が唯一の重複でなくなる
     for each candidate: verify packed bytes hash to the id
     unlink loose object
     fsync affected object directories
