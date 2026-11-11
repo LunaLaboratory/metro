@@ -214,7 +214,7 @@ impl ObjectStore {
 
     /// Drop the cached pack set so the next read scans `packs/` again.
     pub fn reload_packs(&self) -> Result<(), StorageError> {
-        let loaded = pack::PackSet::load(&self.packs_dir())?;
+        let loaded = pack::PackSet::load(&self.metro_dir, pack::LockMode::Shared)?;
         let mut cached = self
             .packs
             .lock()
@@ -223,25 +223,58 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Release the cached pack set (and its shared pack lock) without loading a
+    /// replacement. Required before taking the exclusive maintenance lock from
+    /// the same process.
+    pub fn drop_packs(&self) {
+        let mut cached = self
+            .packs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cached = None;
+    }
+
     fn with_packs<T>(&self, f: impl FnOnce(&pack::PackSet) -> T) -> Result<T, StorageError> {
         let mut cached = self
             .packs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if cached.is_none() {
-            *cached = Some(pack::PackSet::load(&self.packs_dir())?);
+            *cached = Some(pack::PackSet::load(
+                &self.metro_dir,
+                pack::LockMode::Shared,
+            )?);
         }
         Ok(f(cached.as_ref().expect("pack set was just loaded")))
     }
 
-    /// Problems found while loading packs (unreadable / mismatched pairs).
+    /// Problems found while loading packs (corrupt pairs, orphans).
     pub fn pack_warnings(&self) -> Result<Vec<String>, StorageError> {
-        self.with_packs(|packs| packs.warnings().to_vec())
+        self.with_packs(|packs| packs.warnings())
     }
 
     /// Full pack verification for `fsck`.
     pub fn verify_packs(&self) -> Result<Vec<String>, StorageError> {
         self.with_packs(|packs| packs.verify())
+    }
+
+    /// Every object id currently stored in a (successfully loaded) pack.
+    pub fn packed_ids(&self) -> Result<BTreeSet<ObjectId>, StorageError> {
+        self.with_packs(|packs| packs.ids().collect())
+    }
+
+    /// Acquire the exclusive maintenance lock over `packs/`.
+    pub fn lock_packs_exclusive(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<pack::PackLock, StorageError> {
+        pack::PackLock::acquire_exclusive(&self.metro_dir, timeout)
+    }
+
+    /// Load the pack set without taking the shared lock (the caller already
+    /// holds the exclusive maintenance lock).
+    pub fn load_packs_unlocked(&self) -> Result<pack::PackSet, StorageError> {
+        pack::PackSet::load(&self.metro_dir, pack::LockMode::None)
     }
 
     /// Number of loaded packs and packed objects.
@@ -691,7 +724,7 @@ impl Drop for WriterLock {
     }
 }
 
-fn is_lock_busy(error: &io::Error) -> bool {
+pub(crate) fn is_lock_busy(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
 }
 
@@ -724,6 +757,13 @@ pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 pub(crate) fn fsync_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Fsync a directory whose entries changed (for example after deleting loose
+/// objects). No-op where directory fsync is unavailable.
+pub fn fsync_directory(path: &Path) -> Result<(), StorageError> {
+    fsync_dir(path)?;
     Ok(())
 }
 

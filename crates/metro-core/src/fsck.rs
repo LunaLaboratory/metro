@@ -43,6 +43,22 @@ pub fn add_pack_problems(report: &mut FsckReport, store: &ObjectStore) -> Result
     for problem in store.verify_packs()? {
         report.error("pack", problem);
     }
+    for warning in store.pack_warnings()? {
+        report.warn(warning);
+    }
+    let packed = store.packed_ids()?;
+    if !packed.is_empty() {
+        let duplicates = store
+            .list_loose_object_ids()?
+            .iter()
+            .filter(|id| packed.contains(id))
+            .count();
+        if duplicates > 0 {
+            report.warn(format!(
+                "{duplicates} object(s) exist as both loose and packed copies; run `metro gc --prune-packed`"
+            ));
+        }
+    }
     Ok(())
 }
 

@@ -7,8 +7,7 @@
 # For each size:
 #   1. build a fresh repo (init / add / commit)
 #   2. cold measure: fsck, status, commit
-#   3. `gc --pack`, then remove the loose objects (simulating the future
-#      `gc --prune-packed`; D14 keeps loose objects for now)
+#   3. `gc --pack`, then `gc --prune-packed` (real prune; pack becomes primary)
 #   4. cold measure: fsck, status, commit again
 #
 # Results are appended to $BENCH_ROOT/results.jsonl.
@@ -85,9 +84,9 @@ for n in $SIZES; do
     read logical allocated < <(storage "$repo")
 
     pack_ms=$(timed "$repo" "$out/pack.txt" "$BIN" gc --pack)
-    # Simulate the later prune phase so reads must come from the pack.
-    find "$repo/.metro/objects" -mindepth 1 -maxdepth 1 -type d ! -name tmp -exec rm -rf {} +
-    rm -rf "$repo/.metro/objects/tmp"
+    # Delete the loose duplicates with the real prune phase (pack is primary now).
+    prune_ms=$(timed "$repo" "$out/prune.txt" "$BIN" gc --prune-packed)
+    loose_left=$(find "$repo/.metro/objects" -mindepth 2 -maxdepth 2 -type f | wc -l)
 
     packed_fsck=$(timed "$repo" "$out/packed-fsck.txt" "$BIN" fsck)
     packed_status=$(timed "$repo" "$out/packed-status.txt" "$BIN" status)
@@ -99,6 +98,6 @@ for n in $SIZES; do
     packs=$(find "$repo/.metro/packs" -maxdepth 1 -name '*.pack' | wc -l)
     pack_size=$(du -sb "$repo/.metro/packs" | cut -f1)
 
-    echo "RESULT n=$n objects=$n loose_fsck=${loose_fsck}ms packed_fsck=${packed_fsck}ms loose_commit=${loose_commit}ms packed_commit=${packed_commit}ms pack_ms=${pack_ms}ms loose_allocated=$allocated packed_allocated=$packed_allocated packs=$packs pack_bytes=$pack_size"
-    echo "{\"n\":$n,\"loose_fsck_ms\":$loose_fsck,\"packed_fsck_ms\":$packed_fsck,\"loose_status_ms\":$loose_status,\"packed_status_ms\":$packed_status,\"loose_commit_ms\":$loose_commit,\"packed_commit_ms\":$packed_commit,\"pack_ms\":$pack_ms,\"loose_logical\":$logical,\"loose_allocated\":\"$allocated\",\"packed_logical\":$packed_logical,\"packed_allocated\":\"$packed_allocated\",\"packs\":$packs,\"pack_bytes\":$pack_size,\"loose_commit_verify\":\"$(profile_line "$out/loose-commit.txt" 'verify.objects')\",\"packed_commit_verify\":\"$(profile_line "$out/packed-commit.txt" 'verify.objects')\",\"loose_fsck_read\":\"$(profile_line "$out/loose-fsck.txt" 'read.io')\",\"packed_fsck_read\":\"$(profile_line "$out/packed-fsck.txt" 'read.io')\"}" >> "$ROOT/results.jsonl"
+    echo "RESULT n=$n objects=$n loose_fsck=${loose_fsck}ms packed_fsck=${packed_fsck}ms loose_commit=${loose_commit}ms packed_commit=${packed_commit}ms pack_ms=${pack_ms}ms prune_ms=${prune_ms}ms loose_left=$loose_left loose_allocated=$allocated packed_allocated=$packed_allocated packs=$packs pack_bytes=$pack_size"
+    echo "{\"n\":$n,\"loose_fsck_ms\":$loose_fsck,\"packed_fsck_ms\":$packed_fsck,\"loose_status_ms\":$loose_status,\"packed_status_ms\":$packed_status,\"loose_commit_ms\":$loose_commit,\"packed_commit_ms\":$packed_commit,\"pack_ms\":$pack_ms,\"prune_ms\":$prune_ms,\"loose_left\":$loose_left,\"loose_logical\":$logical,\"loose_allocated\":\"$allocated\",\"packed_logical\":$packed_logical,\"packed_allocated\":\"$packed_allocated\",\"packs\":$packs,\"pack_bytes\":$pack_size,\"loose_commit_verify\":\"$(profile_line "$out/loose-commit.txt" 'verify.objects')\",\"packed_commit_verify\":\"$(profile_line "$out/packed-commit.txt" 'verify.objects')\",\"loose_fsck_read\":\"$(profile_line "$out/loose-fsck.txt" 'read.io')\",\"packed_fsck_read\":\"$(profile_line "$out/packed-fsck.txt" 'read.io')\"}" >> "$ROOT/results.jsonl"
 done

@@ -28,7 +28,8 @@
 ├── audit/
 │   └── log.jsonl              # plain append
 ├── locks/
-│   └── write.lock             # persistent writer lock
+│   ├── write.lock             # persistent writer lock
+│   └── packs.lock             # pack-set shared / exclusive lock（v0.3）
 └── tmp/                       # index/ref/config の一時ファイル
 ```
 
@@ -191,7 +192,12 @@ v0.1 は **Single Writer / Multiple Reader**。
   - 既に pack にある object は再格納しない（増分・冪等）。
   - pack に入れる前に内容を検証する（壊れた loose object があれば中断）。
   - repo-wide lock と全 line lock を取る（`gc` と排他）。
-- 削除フェーズ（`gc --prune-packed` 相当）は未実装。実装時に「pack を参照中の reader を壊さない」規則が必要。
+- `metro gc --prune-packed` が **pack に検証済みコピーがある loose object** を削除する。
+  - `locks/packs.lock` の shared（reader）/ exclusive（pruner）ロックで排他する。shared ロックは `PackSet` が保持する。
+  - 削除前に pack から読み直し、**object hash が id と一致**することを確認する。
+  - 冪等・再実行可能。途中失敗では残りの loose を次回削除する。Windows の削除競合はその object を残す。
+  - 削除した fanout directory を fsync する。
+- 到達不能 object の削除（`gc`）と pack 内 object の削除（compaction）は別フェーズ。
 
 ---
 

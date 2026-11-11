@@ -168,18 +168,18 @@ SIZES=10000,100000 sh scripts/pack-bench.sh
 
 1. 新規リポジトリを作り、init / add / commit。
 2. cold で `fsck` / `status` / `commit` を計測（loose）。
-3. `gc --pack` を計測。
-4. loose object を削除して、pack のみから読む状態を作る（将来の `gc --prune-packed` の模擬）。
-5. cold で `fsck` / `status` / `commit` を再計測（packed）。
+3. `gc --pack` と `gc --prune-packed` を計測（実 prune。以降は pack が読み込み経路）。
+4. cold で `fsck` / `status` / `commit` を再計測（packed）。
 
 記録する値:
 
-- wall time（fsck / status / commit / gc --pack）
+- wall time（fsck / status / commit / gc --pack / gc --prune-packed）
 - 位相別 profile（`verify.objects` / `read.io` / `read.decompress`）
-- `.metro` の logical / allocated size、pack / index のバイト数
+- `.metro` の logical / allocated size、pack / index のバイト数、残った loose 数
 
 注意:
 
-- loose 削除は計測のための**模擬**であり、実装されている GC 削除フェーズではない（D14 は loose を残す）。
+- `gc --prune-packed` は削除前に pack から読み直し、object hash の一致を確認する（破損 pack の object は消さない）。
 - `gc --pack` は冪等・増分。2 回目以降は未 pack の object だけを格納する。
+- prune 中は reader が `locks/packs.lock` の shared ロックで待つ（計測は単一プロセスなので影響しない）。
 

@@ -600,6 +600,66 @@ fn gc_dry_run_and_delete() {
 }
 
 #[test]
+fn gc_prune_packed_removes_loose_duplicates() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+    metro(&dir, &["gc", "--pack"]);
+
+    let output = metro(&dir, &["gc", "--prune-packed", "--dry-run", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\"dry_run\":true"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(
+        stdout(&output).contains("\"removed\":0"),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = metro(&dir, &["gc", "--prune-packed", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("\"removed\":"), "{body}");
+    assert!(!body.contains("\"removed\":0"), "{body}");
+
+    let objects = fs::read_dir(dir.path().join(".metro/objects"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| fs::read_dir(entry.path()).unwrap().count())
+        .sum::<usize>();
+    assert_eq!(objects, 0, "loose copies should be gone");
+
+    let output = metro(&dir, &["fsck"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = metro(&dir, &["log"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // Safe to repeat.
+    let output = metro(&dir, &["gc", "--prune-packed"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("removed 0"), "{}", stdout(&output));
+}
+
+#[test]
+fn gc_rejects_pack_and_prune_packed_together() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let output = metro(&dir, &["gc", "--pack", "--prune-packed"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("cannot be combined"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn gc_pack_publishes_a_pack_and_keeps_loose_objects() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

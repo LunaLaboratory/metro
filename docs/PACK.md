@@ -126,8 +126,60 @@ payload_len:   u32        # 展開後の payload 長
 ## 8. GC
 
 - `gc --pack` は **loose object を pack にまとめるだけ**で、loose は削除しない。
-- 不要 loose の削除は、pack 読み込みと fsck が安定した後の別フェーズ（`gc --prune-packed` 等）。
-- reader が参照中の pack を削除しない仕組み（lock / 参照カウント）は削除フェーズで設計する。
+- `gc --prune-packed` が、**pack に正常に格納済みの loose object** を削除する。到達可能性は判定しない（到達不能 object でも packed なら loose 重複は消せる）。
+- 到達不能 object 自体の削除は別操作（`gc`）。
+- 将来 `gc` は pack → prune-packed → prune（到達不能）を統合する。
+
+### 8.1 pack-set lock（reader 保護）
+
+`locks/packs.lock`（永続ファイル、削除しない）に対する shared / exclusive ロックで reader と pruner を排他する。
+
+```text
+Reader:
+    acquire shared packs.lock
+    load pack index
+    open pack fd
+    read objects
+    close fd
+    release shared
+
+Pruner (gc --prune-packed):
+    acquire repo-wide lock + all line locks
+    acquire exclusive packs.lock        # 既存 reader の終了を待つ
+    validate pack + index
+    for each candidate: verify packed bytes hash to the id
+    unlink loose object
+    fsync affected object directories
+    release exclusive
+```
+
+- shared ロックは `PackSet` が保持し、その pack fd を使い終わる（＝`PackSet` が drop される）まで解放しない。
+- shared 同士は共存できる。exclusive は shared が 0 になるまで待つ。
+- Windows でも「open 中のファイルを消さない」ために必要（Unix の unlink 意味論に依存しない）。
+- 最初の実装では prune 中 reader が停止することを許容する。将来は pack generation 単位の pinning に移行できる。
+
+### 8.2 削除の安全条件
+
+loose copy を削除するのは、次をすべて満たす場合だけ。
+
+1. pack と index がロード時に検証されている（破損 pair はロードされない）。
+2. index にその object id がある。
+3. pack から読んだバイト列の **object hash が id と一致する**。
+4. その loose object ファイルが現在も存在する。
+5. exclusive lock を保持している（reader 競合なし）。
+
+- pack checksum が正しいことと、個々の object id が正しいことは別。3 を必ず行う。
+- 破損 pack は読み込み時にスキップされるため、その中のように見える object の loose copy は削除されない。
+- 複数 pack がある場合、「**少なくとも 1 つの有効な pack** に検証済みコピーがある」ことを条件とする。重複は許容。
+
+### 8.3 中断・再実行
+
+削除は pack + index の公開（fsync + 再検証）が完了した後に始まる。途中で落ちても pack に全 object があるため、データは失われない。削除済みの loose は戻らないが、次回実行が残りを削除する。
+
+- 冪等: 削除済み object は `NotFound` として無視する。
+- 再実行可能: 残った loose を続けて削除する。
+- 1 つの削除に失敗しても（Windows の共有違反など）、その object を残して継続する（`busy` として報告）。
+- 検証に失敗した object は削除せず残す（`unverified` として報告）。
 
 ---
 
@@ -153,7 +205,7 @@ payload_len:   u32        # 展開後の payload 長
 - `gc --pack` は**増分**。既に pack にある object は再格納しない（`pack id` は内容から決まるので冪等）。
 - pack に格納する前に各 loose object の**内容を検証**する（壊れた object があれば中断し、pack を作らない）。
 - `gc --pack` は repo-wide lock と全 line lock を取る（`gc` と排他、`--prune-temp` との競合回避）。
-- 読み込みは loose 優先のまま。**削除フェーズが未実装なので、loose を残す限り fsck / commit は loose を読む**。
-- 実測（100k cold、`docs/bench/2026-11-10-pack.md`）: fsck 18.53 → 1.85 s、commit 3.06 → 0.72 s、allocated 416 MiB → 26 MiB、`gc --pack` 13.1 s。
+- `gc --prune-packed` は `locks/packs.lock` の exclusive ロックを取り、pack から読み直したうえで **object hash の一致を確認してから** loose を削除する（D14-F、§8）。
+- 実測（100k cold、`docs/bench/2026-11-10-pack.md` / `2026-11-11-prune-packed.md`）: fsck 18.53 → 1.85 s、commit 3.06 → 0.72 s、allocated 416 MiB → 26 MiB、`gc --pack` 13.1 s。
 - `packs/tmp/` の残骸は既存の `fsck` / `--prune-temp` が `.tmp` として検出・削除する。
 - 壊れた pack / index は読み込み時に warning として飛ばし、`fsck` が error にする（1 つの破損で全体が読めなくならない）。

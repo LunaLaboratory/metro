@@ -55,7 +55,7 @@ commands:
   close <name|id>
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
-  gc [--dry-run] [--pack]
+  gc [--dry-run] [--pack | --prune-packed]
   migrate";
 
 fn main() -> ExitCode {
@@ -863,16 +863,68 @@ fn print_line_json(meta: &LineMeta, head: ObjectId, current: bool) {
 fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut dry_run = false;
     let mut pack = false;
+    let mut prune_packed = false;
     let mut json = global.json;
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
             "--pack" => pack = true,
+            "--prune-packed" => prune_packed = true,
             "--json" => json = true,
             other => return Err(usage(format!("unknown gc option: {other}"))),
         }
     }
+    if pack && prune_packed {
+        return Err(usage(
+            "gc: --pack and --prune-packed cannot be combined in one run".to_owned(),
+        ));
+    }
     let repo = global.open()?;
+    if prune_packed {
+        let report = repo.prune_packed(dry_run)?;
+        if json {
+            let unverified: Vec<String> = report
+                .unverified
+                .iter()
+                .map(|id| json_string(&id.to_string()))
+                .collect();
+            let busy: Vec<String> = report
+                .busy
+                .iter()
+                .map(|id| json_string(&id.to_string()))
+                .collect();
+            println!(
+                "{{\"prune_packed\":{{\"loose_objects\":{},\"candidates\":{},\"removed\":{},\"unverified\":[{}],\"busy\":[{}],\"dry_run\":{}}}}}",
+                report.loose_objects,
+                report.candidates,
+                report.removed,
+                unverified.join(","),
+                busy.join(","),
+                dry_run
+            );
+        } else if dry_run {
+            println!(
+                "would remove {} loose duplicates of packed objects ({} loose, {} candidates); no file deleted",
+                report.candidates, report.loose_objects, report.candidates
+            );
+        } else {
+            println!(
+                "removed {} loose duplicates ({} loose, {} candidates, {} unverified, {} busy)",
+                report.removed,
+                report.loose_objects,
+                report.candidates,
+                report.unverified.len(),
+                report.busy.len()
+            );
+            for id in &report.unverified {
+                println!("  kept (packed copy failed verification): {id}");
+            }
+            for id in &report.busy {
+                println!("  kept (file busy): {id}");
+            }
+        }
+        return Ok(EXIT_OK);
+    }
     if pack {
         let report = repo.pack_all(dry_run)?;
         if json {

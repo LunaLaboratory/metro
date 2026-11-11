@@ -77,8 +77,11 @@
 | pack の atomic publish（pack → fsync → rename → dir fsync → index → …） | OK | `metro_storage::pack::write_pack` | 再検証まで含む。孤立 pack は無視 |
 | pack の読み込み（loose 優先 → pack index → `pread`） | OK | `PackSet` / `ObjectStore::read` | 壊れた pack は warning で飛ばす |
 | pack index による存在 / 型の確認 | OK | `ObjectStore::exists` / `object_type` | I/O なし |
-| `gc --pack`（loose は残す、増分・冪等） | OK | `Repository::pack_all` | 削除フェーズは未実装 |
-| fsck の pack 検証（checksum / index / offset） | OK | `fsck::add_pack_problems` | 1 回だけ実行 |
+| `gc --pack`（loose は残す、増分・冪等） | OK | `Repository::pack_all` | 削除は `--prune-packed` |
+| `gc --prune-packed`（検証済みの loose 重複のみ削除） | OK | `Repository::prune_packed` | hash 一致を確認、冪等・再実行可 |
+| pack-set shared / exclusive lock | OK | `pack::PackLock` | reader は `PackSet` が shared を保持 |
+| fsck の pack 検証（checksum / index / offset） | OK | `fsck::add_pack_problems` | 破損 pack は error、孤立は warning |
+| fsck の loose / pack 重複 warning | OK | `fsck::add_pack_problems` | `gc --prune-packed` を促す |
 | persistent lock / stale lock を消さない | OK | `locks/write.lock` | |
 | lock timeout 既定 5 秒 | OK | CLI `--lock-timeout` 既定 5 | core 単体の既定は即時 |
 | `unlock` を提供しない | OK | なし | |

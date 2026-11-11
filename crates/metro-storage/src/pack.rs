@@ -22,7 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use metro_domain::{ObjectId, ObjectType};
 use metro_format::{decode_header, HEADER_LEN};
 
-use crate::{profile, StorageError};
+use crate::profile;
+use crate::StorageError;
+
+use fs4::fs_std::FileExt;
 
 pub const PACK_MAGIC: &[u8; 9] = b"METROPACK";
 pub const INDEX_MAGIC: &[u8; 9] = b"METROPIDX";
@@ -284,6 +287,93 @@ impl PackFile {
     }
 }
 
+/// How `PackSet::load` should lock the pack set against maintenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockMode {
+    /// Readers hold a shared lock for as long as the loaded set is alive.
+    Shared,
+    /// The caller already holds the exclusive maintenance lock.
+    None,
+}
+
+/// Shared / exclusive lock over `.metro/packs`.
+///
+/// Readers hold the shared variant while a `PackSet` (and its open pack file
+/// descriptors) is alive. `gc --prune-packed` takes the exclusive variant, so
+/// it cannot delete loose objects while another process is still reading packs.
+/// The lock file is persistent and never unlinked.
+#[derive(Debug)]
+pub struct PackLock {
+    file: File,
+}
+
+impl PackLock {
+    pub fn acquire_shared(metro_dir: &Path) -> Result<PackLock, StorageError> {
+        let file = open_lock_file(metro_dir)?;
+        file.lock_shared()?;
+        Ok(PackLock { file })
+    }
+
+    /// Try to take the shared lock once, without blocking.
+    pub fn try_acquire_shared(metro_dir: &Path) -> Result<PackLock, StorageError> {
+        let file = open_lock_file(metro_dir)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(PackLock { file }),
+            Err(error) if crate::is_lock_busy(&error) => Err(StorageError::LockBusy),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Try once. Returns `LockBusy` when another process holds any lock.
+    pub fn try_acquire_exclusive(metro_dir: &Path) -> Result<PackLock, StorageError> {
+        let file = open_lock_file(metro_dir)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(PackLock { file }),
+            Err(error) if crate::is_lock_busy(&error) => Err(StorageError::LockBusy),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Retry until `timeout` elapses.
+    pub fn acquire_exclusive(
+        metro_dir: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<PackLock, StorageError> {
+        let start = std::time::Instant::now();
+        loop {
+            match Self::try_acquire_exclusive(metro_dir) {
+                Ok(lock) => return Ok(lock),
+                Err(StorageError::LockBusy) => {
+                    if start.elapsed() >= timeout {
+                        return Err(StorageError::LockBusy);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for PackLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn open_lock_file(metro_dir: &Path) -> Result<File, StorageError> {
+    let path = metro_dir.join("locks").join("packs.lock");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
+}
+
 /// A set of loaded packs, indexed by object id.
 #[derive(Debug)]
 pub struct PackSet {
@@ -292,6 +382,7 @@ pub struct PackSet {
     warnings: Vec<String>,
     orphan_packs: Vec<PathBuf>,
     orphan_indexes: Vec<PathBuf>,
+    _lock: Option<PackLock>,
 }
 
 #[derive(Debug)]
@@ -309,6 +400,7 @@ impl PackSet {
             warnings: Vec::new(),
             orphan_packs: Vec::new(),
             orphan_indexes: Vec::new(),
+            _lock: None,
         }
     }
 
@@ -317,14 +409,24 @@ impl PackSet {
     /// Corrupt or mismatched pairs are skipped and reported as warnings, so a
     /// single bad pack never makes the repository unreadable. `fsck` surfaces
     /// the same problems as errors.
-    pub fn load(packs_dir: &Path) -> Result<PackSet, StorageError> {
+    ///
+    /// With `LockMode::Shared` the returned set owns a shared lock on
+    /// `locks/packs.lock`; it must stay alive until the pack fds are no longer
+    /// used, which is what stops `gc --prune-packed` from deleting objects a
+    /// reader is about to fetch.
+    pub fn load(metro_dir: &Path, lock: LockMode) -> Result<PackSet, StorageError> {
         let mut set = Self::empty();
+        set._lock = match lock {
+            LockMode::Shared => Some(PackLock::acquire_shared(metro_dir)?),
+            LockMode::None => None,
+        };
+        let packs_dir = metro_dir.join("packs");
         if !packs_dir.is_dir() {
             return Ok(set);
         }
         let mut indexes: Vec<(String, PathBuf)> = Vec::new();
         let mut packs: BTreeMap<String, PathBuf> = BTreeMap::new();
-        for entry in fs::read_dir(packs_dir)? {
+        for entry in fs::read_dir(&packs_dir)? {
             let entry = entry?;
             if !entry.file_type()?.is_file() {
                 continue;
@@ -377,8 +479,17 @@ impl PackSet {
         self.by_id.len()
     }
 
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
+    /// Harmless anomalies: orphan packs / indexes (safe to ignore, removable by
+    /// a later cleanup). Corrupt pairs are *not* warnings — see `verify`.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for path in &self.orphan_packs {
+            out.push(format!("pack without an index: {}", path.display()));
+        }
+        for path in &self.orphan_indexes {
+            out.push(format!("index without a pack: {}", path.display()));
+        }
+        out
     }
 
     pub fn orphan_packs(&self) -> &[PathBuf] {
@@ -415,7 +526,9 @@ impl PackSet {
         self.by_id.keys().copied()
     }
 
-    /// Full validation for `fsck`: every pack checksum and every entry range.
+    /// Full validation for `fsck`: packs that failed to load plus every loaded
+    /// pack's checksum and entry ranges. A pack that cannot be loaded is an
+    /// error here even though reads skip it.
     pub fn verify(&self) -> Vec<String> {
         let mut problems = self.warnings.clone();
         for pack in &self.packs {
@@ -726,7 +839,7 @@ mod tests {
         assert!(written.pack_path.is_file());
         assert!(written.index_path.is_file());
 
-        let set = PackSet::load(&store.packs_dir()).unwrap();
+        let set = PackSet::load(store.metro_dir(), LockMode::Shared).unwrap();
         assert_eq!(set.pack_count(), 1);
         assert_eq!(set.object_count(), 8);
         assert!(set.warnings().is_empty());
@@ -796,7 +909,7 @@ mod tests {
         let ids = blobs(&store, 2);
         let written = write(&store, &ids);
         fs::remove_file(&written.pack_path).unwrap();
-        let set = PackSet::load(&store.packs_dir()).unwrap();
+        let set = PackSet::load(store.metro_dir(), LockMode::Shared).unwrap();
         assert!(set.is_empty());
         assert_eq!(set.orphan_indexes().len(), 1);
         assert!(!set.contains(ids[0]));
@@ -809,7 +922,7 @@ mod tests {
         let ids = blobs(&store, 2);
         let written = write(&store, &ids);
         fs::remove_file(&written.index_path).unwrap();
-        let set = PackSet::load(&store.packs_dir()).unwrap();
+        let set = PackSet::load(store.metro_dir(), LockMode::Shared).unwrap();
         assert!(set.is_empty());
         assert_eq!(set.orphan_packs().len(), 1);
     }
@@ -832,9 +945,10 @@ mod tests {
         bytes[body_len..].copy_from_slice(checksum.as_bytes());
         fs::write(&b.index_path, bytes).unwrap();
 
-        let set = PackSet::load(&store.packs_dir()).unwrap();
+        let set = PackSet::load(store.metro_dir(), LockMode::Shared).unwrap();
         assert_eq!(set.pack_count(), 1);
-        assert_eq!(set.warnings().len(), 1);
+        assert_eq!(set.verify().len(), 1);
+        assert!(set.warnings().is_empty());
         assert!(set.contains(first[0]));
         assert!(!set.contains(second[0]));
     }
@@ -854,6 +968,28 @@ mod tests {
             PackIndex::decode(&encoded, pack.len()),
             Err(StorageError::PackCorrupt(_))
         ));
+    }
+
+    #[test]
+    fn pack_lock_allows_many_readers_but_one_pruner() {
+        let dir = TestDir::new();
+        let store = store(&dir);
+        let first = PackLock::acquire_shared(store.metro_dir()).unwrap();
+        let second = PackLock::try_acquire_shared(store.metro_dir()).unwrap();
+        assert!(matches!(
+            PackLock::try_acquire_exclusive(store.metro_dir()),
+            Err(StorageError::LockBusy)
+        ));
+        drop(first);
+        drop(second);
+
+        let exclusive = PackLock::try_acquire_exclusive(store.metro_dir()).unwrap();
+        assert!(matches!(
+            PackLock::try_acquire_shared(store.metro_dir()),
+            Err(StorageError::LockBusy)
+        ));
+        drop(exclusive);
+        PackLock::try_acquire_shared(store.metro_dir()).unwrap();
     }
 
     #[test]

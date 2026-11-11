@@ -68,6 +68,23 @@ pub struct PackReport {
     pub dry_run: bool,
 }
 
+/// Result of `gc --prune-packed` (D14-F). Loose copies whose content is
+/// verified to exist in a pack are removed; everything else is kept.
+#[derive(Clone, Debug)]
+pub struct PrunePackedReport {
+    /// Loose objects at the start of the run.
+    pub loose_objects: usize,
+    /// Loose objects that also appear in a pack index.
+    pub candidates: usize,
+    /// Loose copies actually deleted.
+    pub removed: usize,
+    /// Candidates whose packed copy failed verification (kept).
+    pub unverified: Vec<ObjectId>,
+    /// Candidates that could not be deleted because the file was busy (kept).
+    pub busy: Vec<ObjectId>,
+    pub dry_run: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct LogEntry {
     pub id: ObjectId,
@@ -1991,6 +2008,84 @@ impl Repository {
         Ok(locks)
     }
 
+    /// Delete loose copies of objects that are verified to exist in a pack
+    /// (D14-F, `gc --prune-packed`).
+    ///
+    /// This is deliberately *not* reachability-aware: an unreachable object
+    /// that is packed can lose its loose duplicate. Removing unreachable objects
+    /// is a different operation (`gc`).
+    ///
+    /// Safety rules (all must hold per object):
+    /// 1. the pack and its index were validated at load,
+    /// 2. the pack index lists the object,
+    /// 3. the packed bytes hash to the object id,
+    /// 4. no reader holds the shared pack lock (we hold it exclusively).
+    ///
+    /// Idempotent and restartable: a crash halfway through leaves the remaining
+    /// loose duplicates in place (the pack already has every object).
+    pub fn prune_packed(&self, dry_run: bool) -> Result<PrunePackedReport, CoreError> {
+        let _repo = self.repo_lock()?;
+        let _locks = self.lock_all_lines()?;
+        // Our cached read-only pack set holds a shared lock that would block
+        // the exclusive maintenance lock in this process.
+        self.store.drop_packs();
+        let _maintenance = self.store.lock_packs_exclusive(self.lock_timeout)?;
+        // The caller already holds the exclusive lock, so load without a shared
+        // one (taking both would deadlock on flock).
+        let packs = self.store.load_packs_unlocked()?;
+
+        let loose = self.store.list_loose_object_ids()?;
+        let loose_objects = loose.len();
+        let candidates: Vec<ObjectId> =
+            loose.into_iter().filter(|id| packs.contains(*id)).collect();
+        let mut report = PrunePackedReport {
+            loose_objects,
+            candidates: candidates.len(),
+            removed: 0,
+            unverified: Vec::new(),
+            busy: Vec::new(),
+            dry_run,
+        };
+        if dry_run {
+            return Ok(report);
+        }
+
+        let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+        for id in candidates {
+            let bytes = match packs.read(id) {
+                Ok(Some(bytes)) => bytes,
+                // Unreadable packs prove nothing: keep the loose copy and let
+                // fsck report the pack.
+                Ok(None) | Err(_) => {
+                    report.unverified.push(id);
+                    continue;
+                }
+            };
+            if self.store.verify_stored(id, &bytes).is_err() {
+                report.unverified.push(id);
+                continue;
+            }
+            let path = self.store.object_path(id);
+            match remove_file_with_retry(&path)? {
+                RemoveOutcome::Removed => {
+                    report.removed += 1;
+                    if let Some(parent) = path.parent() {
+                        touched.insert(parent.to_path_buf());
+                    }
+                }
+                RemoveOutcome::Missing => {}
+                RemoveOutcome::Busy => report.busy.push(id),
+            }
+        }
+        for dir in touched {
+            metro_storage::fsync_directory(&dir)?;
+        }
+        if report.removed > 0 {
+            let _ = crate::audit::record(&self.metro_dir, "prune-packed", ObjectId::ZERO);
+        }
+        Ok(report)
+    }
+
     fn gc_roots(&self) -> Result<Vec<ObjectId>, CoreError> {
         let mut roots = Vec::new();
         for meta in self.list_lines()? {
@@ -2354,6 +2449,33 @@ fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
     }
 }
 
+enum RemoveOutcome {
+    Removed,
+    Missing,
+    Busy,
+}
+
+/// Remove a loose object, retrying briefly. Windows reports a sharing
+/// violation while a reader still has the file open; pruning keeps such an
+/// object instead of failing the whole run (it is retried next time).
+fn remove_file_with_retry(path: &Path) -> Result<RemoveOutcome, CoreError> {
+    for attempt in 0..5 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(RemoveOutcome::Removed),
+            Err(error) if worktree::is_missing(&error) => return Ok(RemoveOutcome::Missing),
+            Err(error) => {
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(20));
+                } else {
+                    let _ = error;
+                    return Ok(RemoveOutcome::Busy);
+                }
+            }
+        }
+    }
+    Ok(RemoveOutcome::Busy)
+}
+
 fn prune_empty_dirs(root: &Path, start: &Path) -> Result<(), CoreError> {
     let mut current = start;
     while current != root && current.starts_with(root) {
@@ -2437,6 +2559,7 @@ mod tests {
     use super::*;
     use crate::tree::write_tree_from_index;
     use metro_domain::TreeEntryKind;
+    use metro_storage::StorageError;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3047,6 +3170,289 @@ mod tests {
 
         assert!(repo.pack_all(false).is_err());
         assert_eq!(repo.store().pack_summary().unwrap().0, 0);
+    }
+
+    #[test]
+    fn prune_packed_removes_loose_duplicates_and_keeps_reads_working() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "two\n");
+        commit_files(&repo, "first");
+        let ids = repo.store().list_loose_object_ids().unwrap();
+        repo.pack_all(false).unwrap();
+
+        // fsck points at the duplicates until they are pruned.
+        let before = repo.fsck().unwrap();
+        assert!(before.ok(), "errors: {:?}", before.errors);
+        assert!(before
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("both loose and packed")));
+
+        let report = repo.prune_packed(false).unwrap();
+        assert_eq!(report.loose_objects, ids.len());
+        assert_eq!(report.candidates, ids.len());
+        assert_eq!(report.removed, ids.len());
+        assert!(report.unverified.is_empty());
+        assert!(report.busy.is_empty());
+        assert!(repo.store().list_loose_object_ids().unwrap().is_empty());
+
+        // Everything still resolves through the pack.
+        for id in &ids {
+            assert!(repo.store().exists(*id));
+            repo.store().read(*id).unwrap();
+        }
+        let report = repo.fsck().unwrap();
+        assert!(report.ok(), "errors: {:?}", report.errors);
+        assert!(report.unreachable.is_empty());
+        assert!(!report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("both loose and packed")));
+
+        // A following commit (reading trees/blobs from the pack) still works.
+        write(&dir, "a.txt", "three\n");
+        repo.stage_file("a.txt").unwrap();
+        repo.commit("second").unwrap();
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn prune_packed_keeps_loose_objects_that_are_not_packed() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let packed = repo.store().packed_ids().unwrap();
+
+        // A new commit only exists as loose objects.
+        write(&dir, "b.txt", "two\n");
+        repo.stage_file("b.txt").unwrap();
+        repo.commit("second").unwrap();
+        let loose_after_commit = repo.store().list_loose_object_ids().unwrap();
+        let expected: Vec<ObjectId> = loose_after_commit
+            .iter()
+            .filter(|id| !packed.contains(id))
+            .copied()
+            .collect();
+        assert!(!expected.is_empty());
+
+        let report = repo.prune_packed(false).unwrap();
+        assert_eq!(report.removed, packed.len());
+        assert_eq!(repo.store().list_loose_object_ids().unwrap(), expected);
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn prune_packed_uses_any_valid_pack_copy() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "two\n");
+        write(&dir, "c.txt", "three\n");
+        commit_files(&repo, "first");
+        let ids = repo.store().list_loose_object_ids().unwrap();
+
+        // Two overlapping packs built directly, so the same id can live in both.
+        let store = repo.store();
+        let mut first = vec![ids[0], ids[1], ids[2]];
+        let mut second = vec![ids[0], ids[3], ids[4]];
+        first.sort();
+        second.sort();
+        for ids in [&first, &second] {
+            metro_storage::pack::write_pack(&store.packs_dir(), ids, |id| {
+                Ok(fs::read(store.object_path(id))?)
+            })
+            .unwrap();
+        }
+        store.reload_packs().unwrap();
+        assert_eq!(store.pack_summary().unwrap().0, 2);
+        assert_eq!(store.pack_summary().unwrap().1, 5);
+        assert!(repo.fsck().unwrap().ok());
+
+        let report = repo.prune_packed(false).unwrap();
+        assert_eq!(report.removed, 5);
+        assert!(repo.store().list_loose_object_ids().unwrap().is_empty());
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn prune_packed_keeps_loose_copies_when_the_pack_is_corrupt() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let ids = repo.store().list_loose_object_ids().unwrap();
+        repo.pack_all(false).unwrap();
+        let pack = fs::read_dir(repo.store().packs_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pack"))
+            .unwrap();
+        let mut bytes = fs::read(&pack).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&pack, bytes).unwrap();
+
+        let report = repo.prune_packed(false).unwrap();
+        assert_eq!(report.candidates, 0);
+        assert_eq!(report.removed, 0);
+        assert_eq!(repo.store().list_loose_object_ids().unwrap(), ids);
+
+        // fsck still reports the broken pack.
+        let report = repo.fsck().unwrap();
+        assert!(!report.ok());
+        assert!(report.errors.iter().any(|issue| issue.code == "pack"));
+    }
+
+    #[test]
+    fn prune_packed_is_idempotent_and_resumable() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "two\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let ids = repo.store().list_loose_object_ids().unwrap();
+
+        // Simulate a crash after deleting only the first object.
+        fs::remove_file(repo.store().object_path(ids[0])).unwrap();
+        let report = repo.prune_packed(false).unwrap();
+        assert_eq!(report.removed, ids.len() - 1);
+        assert!(repo.store().list_loose_object_ids().unwrap().is_empty());
+
+        let again = repo.prune_packed(false).unwrap();
+        assert_eq!(again.loose_objects, 0);
+        assert_eq!(again.removed, 0);
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn prune_packed_does_not_delete_when_dry_run() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let ids = repo.store().list_loose_object_ids().unwrap();
+
+        let report = repo.prune_packed(true).unwrap();
+        assert_eq!(report.candidates, ids.len());
+        assert_eq!(report.removed, 0);
+        assert_eq!(repo.store().list_loose_object_ids().unwrap(), ids);
+    }
+
+    #[test]
+    fn prune_packed_waits_for_a_reader_then_succeeds() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+
+        let metro_dir = repo.store().metro_dir().to_path_buf();
+        let reader = std::thread::spawn(move || {
+            let lock = metro_storage::pack::PackLock::acquire_shared(&metro_dir).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(lock);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let report = repo
+            .with_lock_timeout(std::time::Duration::from_secs(5))
+            .prune_packed(false)
+            .unwrap();
+        reader.join().unwrap();
+        assert!(report.removed > 0);
+    }
+
+    #[test]
+    fn prune_packed_fails_fast_when_a_reader_never_releases() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let ids = repo.store().list_loose_object_ids().unwrap();
+
+        let reader =
+            metro_storage::pack::PackLock::acquire_shared(repo.store().metro_dir()).unwrap();
+        let impatient = Repository::open(dir.0.as_path())
+            .unwrap()
+            .with_lock_timeout(std::time::Duration::from_millis(50));
+        let error = impatient.prune_packed(false).unwrap_err();
+        assert!(matches!(error, CoreError::Storage(StorageError::LockBusy)));
+        // Nothing was deleted.
+        assert_eq!(repo.store().list_loose_object_ids().unwrap(), ids);
+        drop(reader);
+        assert!(repo.prune_packed(false).unwrap().removed > 0);
+    }
+
+    #[test]
+    fn reads_wait_for_prune_to_release_the_exclusive_lock() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let blob = repo.read_index().unwrap().entries()[0].blob_id;
+        // Make the read go through the pack so it needs the shared lock.
+        fs::remove_file(repo.store().object_path(blob)).unwrap();
+
+        let store = repo.store();
+        store.drop_packs();
+        let exclusive =
+            metro_storage::pack::PackLock::try_acquire_exclusive(store.metro_dir()).unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let metro_dir = store.metro_dir().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let store = ObjectStore::new(metro_dir, 1 << 20);
+            let result = store.read(blob).is_ok();
+            sender.send(result).unwrap();
+        });
+        // The reader must block while the maintenance lock is held.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(receiver.try_recv().is_err());
+        drop(exclusive);
+        assert!(receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn checkout_and_log_read_from_the_pack_after_prune() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "nested/b.txt", "two\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        repo.prune_packed(false).unwrap();
+        assert!(repo.store().list_loose_object_ids().unwrap().is_empty());
+
+        // Dirty the worktree, then restore it from packed trees/blobs.
+        write(&dir, "a.txt", "changed\n");
+        repo.checkout_force("HEAD").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("nested/b.txt")).unwrap(),
+            "two\n"
+        );
+
+        let log = repo.log(10).unwrap();
+        assert_eq!(log.len(), 1);
+        match repo.read_object(log[0].id).unwrap() {
+            Object::Commit(commit) => assert!(commit.message().contains("first")),
+            other => panic!("expected a commit, got {:?}", other.object_type()),
+        }
+        assert!(repo.fsck().unwrap().ok());
     }
 
     #[test]

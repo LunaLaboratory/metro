@@ -221,10 +221,17 @@
 | D14-C | pack index | ID 検索・offset 検証 |
 | D14-D | ObjectStore 統合 | loose / pack 共存、既存テストが通る |
 | D14-E | `gc --pack` | atomic publish・再実行安全性 | **実装済み（増分・冪等、loose は残す）** |
-| D14-F | fsck 統合 | pack 内 object の完全検証 | **実装済み（`add_pack_problems`）** |
+| D14-F | fsck 統合 | pack 内 object の完全検証 | **実装済み（`add_pack_problems`、重複 warning）** |
 | D14-G | 性能計測 | 10k / 100k の commit / fsck / storage を再計測 | **完了（`docs/bench/2026-11-10-pack.md`）** |
+| D14-F1 | pack maintenance lock | reader / pruner 競合テスト | **実装済み（shared / exclusive、`tests` 8 件）** |
+| D14-F2 | prune candidate discovery | pack index との照合 | **実装済み** |
+| D14-F3 | 削除前検証 | object hash 一致 | **実装済み（`verify_stored`）** |
+| D14-F4 | loose object 削除 | 冪等・再実行可能 | **実装済み（`gc --prune-packed`）** |
+| D14-F5 | directory durability | 削除後の dir sync | **実装済み** |
+| D14-F6 | fsck 統合（重複検出） | loose / pack の重複・欠落検出 | **実装済み（重複 warning、pack error）** |
+| D14-F7 | 性能計測 | prune 後の 10k / 100k | **完了（`docs/bench/2026-11-11-prune-packed.md`）** |
 
-残: 削除フェーズ（`gc --prune-packed`）、並列 pack 構築、複数 pack の compaction。
+残: 並列 pack 構築、複数 pack の compaction、到達不能 object の pack 内削除。
 
 ---
 
