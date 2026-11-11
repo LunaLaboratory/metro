@@ -12,7 +12,9 @@ METRO=$(cd "$HERE/.." && pwd)
 REPO=$(cd "$METRO/../../.." && pwd)
 OUT=${1:-$REPO/.local/temp}
 
-COMMIT=$(git -c safe.directory='*' -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)
+# The worktree may be checked out with Windows-style `.git` paths that WSL
+# cannot resolve, so allow the caller to pass the commit explicitly.
+COMMIT=${COMMIT:-$(git -c safe.directory='*' -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)}
 NAME="metro-external-check-$COMMIT"
 STAGE=$(mktemp -d)
 PKG="$STAGE/$NAME"
