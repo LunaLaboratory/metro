@@ -54,7 +54,11 @@ pub mod profile {
     pub const STATUS_HEAD: usize = 16;
     pub const STATUS_STAGED: usize = 17;
     pub const STATUS_INDEX: usize = 18;
-    pub const TOTAL: usize = 19;
+    pub const CHECKOUT_PREFLIGHT: usize = 19;
+    pub const CHECKOUT_READ: usize = 20;
+    pub const CHECKOUT_INDEX: usize = 21;
+    pub const WRITE_DATA: usize = 22;
+    pub const TOTAL: usize = 23;
 
     const NAMES: [&str; TOTAL] = [
         "write.encode",
@@ -76,6 +80,10 @@ pub mod profile {
         "status.head",
         "status.staged",
         "status.index",
+        "checkout.preflight",
+        "checkout.read",
+        "checkout.index",
+        "write.data",
     ];
 
     static ENABLED: AtomicU8 = AtomicU8::new(0);
@@ -686,7 +694,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         };
+        let data_start = profile::stamp();
         file.write_all(bytes)?;
+        profile::since(profile::WRITE_DATA, data_start);
         let sync_start = profile::stamp();
         file.sync_all()?;
         profile::since(profile::FILE_SYNC, sync_start);
@@ -697,6 +707,62 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
                 #[cfg(feature = "fault")]
                 crate::fault::hit(crate::fault::FaultPoint::AtomicWriteAfterRename)?;
                 fsync_dir(parent)?;
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                return Err(error.into());
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temp file",
+    )
+    .into())
+}
+
+/// Write a worktree file via temp + rename, **without any fsync**.
+///
+/// `checkout` uses this: the worktree is a derived view, so per-file durability
+/// is not required. The caller collects `touched` directories, fsyncs each once
+/// (`fsync_directory`) and only then writes the index. A crash before that
+/// leaves a partially updated worktree with the old index; `status` reports it
+/// and `checkout` repairs it. Repository objects keep their own durability.
+pub fn write_worktree_file(
+    path: &Path,
+    bytes: &[u8],
+    touched: &mut BTreeSet<PathBuf>,
+) -> Result<(), StorageError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    for _ in 0..100 {
+        let temp = parent.join(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let data_start = profile::stamp();
+        file.write_all(bytes)?;
+        profile::since(profile::WRITE_DATA, data_start);
+        drop(file);
+        #[cfg(feature = "fault")]
+        if let Err(error) = crate::fault::hit(crate::fault::FaultPoint::AtomicWriteBeforeRename) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        match rename_with_retry(&temp, path) {
+            Ok(()) => {
+                #[cfg(feature = "fault")]
+                crate::fault::hit(crate::fault::FaultPoint::AtomicWriteAfterRename)?;
+                touched.insert(parent.to_path_buf());
                 return Ok(());
             }
             Err(error) => {

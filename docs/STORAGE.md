@@ -147,10 +147,18 @@ v0.1 は **Single Writer / Multiple Reader**。
 - 書き込み対象は tree の entry のみ。
 - 削除してよいのは、**更新前の index に tracked として存在し、更新後の tree に存在しない path** だけ。
 - 更新対象の tracked file が working tree で変更されている場合（index と hash が違う）は拒否する。
-- `--force` は v0.1 では提供しない。
+- `--force` は明示操作。staged / dirty を上書きする（untracked は上書き・削除しない）。
 - 未追跡の同名 file がある場合、上書きせず拒否する。
 - symlink の親子衝突（`a` が symlink で `a/b` が entry）を拒否する。
 - Windows の reparse point / junction は v0.1 では拒否する。symlink は `FORMAT.md` の mode 120000 と `config.toml` の `symlinks` 設定に従う。v0.1 は Windows でテキスト代替を既定にする。
+
+#### 6.2.1 checkout の durability（D16）
+
+- worktree は**派生ビュー**であり、リポジトリの正本は object / index / ref。checkout のファイル書き込みに per-file の fsync は行わない。
+- 順序: 全ファイルを temp → rename → **触れたディレクトリを 1 回ずつ fsync** → **index を atomic write**。
+- 途中でクラッシュした場合、worktree は部分的に更新され、index は更新前のまま。`status` が差分として報告し、再実行した `checkout` が修復する。**リポジトリの object / ref は壊れない。**
+- untracked file は書き込み対象にも削除対象にもならない。
+- 個々のファイル置換は atomic（temp + rename）。checkout 全体の atomicity は保証しない（journal は未実装）。
 
 ### 6.3 path
 

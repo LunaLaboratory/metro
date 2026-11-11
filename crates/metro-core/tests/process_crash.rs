@@ -23,6 +23,7 @@ const CHILD_ENV: &str = "METRO_CRASH_CHILD";
 const REPO_ENV: &str = "METRO_CRASH_REPO";
 const POINT_ENV: &str = "METRO_CRASH_POINT";
 const OP_ENV: &str = "METRO_CRASH_OP";
+const REV_ENV: &str = "METRO_CRASH_REV";
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -42,6 +43,9 @@ fn points() -> [FaultPoint; 8] {
 fn parse_point(value: &str) -> FaultPoint {
     if value == FaultPoint::AtomicWriteBeforeRename.as_str() {
         return FaultPoint::AtomicWriteBeforeRename;
+    }
+    if value == FaultPoint::AtomicWriteAfterRename.as_str() {
+        return FaultPoint::AtomicWriteAfterRename;
     }
     *points()
         .iter()
@@ -81,6 +85,22 @@ fn spawn_child(operation: &str, point: FaultPoint, dir: &Path) {
     );
 }
 
+fn spawn_checkout_child(point: FaultPoint, dir: &Path, revision: &str) {
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_entry", "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .env(OP_ENV, "checkout")
+        .env(REPO_ENV, dir)
+        .env(POINT_ENV, point.as_str())
+        .env(REV_ENV, revision)
+        .status()
+        .unwrap();
+    assert!(
+        !status.success(),
+        "child was expected to crash at {point:?} during checkout"
+    );
+}
+
 #[test]
 fn child_entry() {
     if std::env::var(CHILD_ENV).is_err() {
@@ -98,6 +118,10 @@ fn child_entry() {
         "add" => {
             fs::write(dir.join("second.txt"), b"second\n").unwrap();
             let _ = repo.add_paths(&["second.txt".to_owned()]);
+        }
+        "checkout" => {
+            let revision = std::env::var(REV_ENV).unwrap();
+            let _ = repo.checkout_force(&revision);
         }
         other => panic!("unknown operation: {other}"),
     }
@@ -169,5 +193,51 @@ fn crash_during_add_leaves_a_recoverable_repository() {
     assert_recoverable(&dir);
     let repo = Repository::open(&dir).unwrap();
     assert!(repo.head().unwrap().is_zero());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crash_during_checkout_keeps_the_old_index_and_can_be_retried() {
+    let dir = temp_dir();
+    let repo = prepare(&dir);
+    let first = repo.commit("first").unwrap();
+    fs::write(dir.join("hello.txt"), b"changed\n").unwrap();
+    repo.stage_file("hello.txt").unwrap();
+    repo.commit("second").unwrap();
+    // An untracked file must survive the crash and the retry.
+    fs::write(dir.join("keep.txt"), b"keep\n").unwrap();
+    drop(repo);
+
+    spawn_checkout_child(FaultPoint::AtomicWriteAfterRename, &dir, &first.to_hex());
+
+    let repo = Repository::open(&dir).unwrap();
+    // The index is written after every file, so it still describes "second".
+    assert_eq!(
+        repo.read_index().unwrap().head,
+        repo.ref_state().unwrap().head
+    );
+    assert!(repo.fsck().unwrap().ok());
+    // The checkout was interrupted after at least one rename.
+    let status = repo.status().unwrap();
+    assert!(
+        status.unstaged.iter().any(
+            |entry| entry.path == "hello.txt" && entry.kind == metro_core::ChangeKind::Modified
+        ),
+        "expected hello.txt to be partially updated: {:?}",
+        status.unstaged
+    );
+    assert_eq!(
+        repo.status().unwrap().untracked,
+        vec!["keep.txt".to_owned()]
+    );
+
+    // Retrying completes the checkout.
+    repo.checkout_force(&first.to_hex()).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("hello.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(dir.join("keep.txt").is_file(), "untracked file was removed");
+    assert!(repo.fsck().unwrap().ok());
     let _ = fs::remove_dir_all(&dir);
 }

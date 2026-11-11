@@ -214,7 +214,18 @@
 
 > 初回 add < 10 s は撤回し、< 120 s を暫定目標とする。durability を下げて目標を達成しない。
 
-#### D14 実装フェーズ
+#### D16 checkout 性能と durability
+
+| フェーズ | 内容 | 完了条件 |
+|---|---|---|
+| C1 | 計測 | file write / file fsync / rename / dir fsync / object read / preflight を cold・warm で分離 |
+| C2 | ディレクトリ単位の fsync バッチ化 | checkout が「全ファイル → dir fsync → index」の順で書く。**実装済み** |
+| C3 | bounded parallel write | 並列書き込み（`METRO_WORKERS`）。未着手 |
+| C4 | 障害注入 | checkout 中断後に index が旧版のまま、再実行で復旧。**実装済み（process_crash）** |
+
+決定: `DECISIONS.md` D16（worktree は派生ビュー、per-file fsync なし、dir fsync は index より前）。
+
+#### D14-G 実装フェーズ
 
 | フェーズ | 内容 | 完了条件 |
 |---|---|---|

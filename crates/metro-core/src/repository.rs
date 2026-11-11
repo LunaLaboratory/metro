@@ -1596,6 +1596,7 @@ impl Repository {
     fn checkout_inner(&self, revision: &str, force: bool) -> Result<(), CoreError> {
         let _lock = self.lock()?;
         self.recover_locked()?;
+        let index_start = profile::stamp();
         let target = self.resolve_revision(revision)?;
         let (target_entries, target_mounts) = match self.store.read(target)? {
             Object::Commit(commit) => flatten_tree_with_mounts(&self.store, commit.tree())?,
@@ -1607,15 +1608,18 @@ impl Repository {
                 )))
             }
         };
+        profile::since(profile::CHECKOUT_INDEX, index_start);
         let ref_state = self.ref_state()?;
-        self.checkout_entries(
+        let next_index = self.checkout_entries(
             &target_entries,
             self.line_id,
             ref_state.head,
             ref_state.generation,
             force,
-        )?
-        .write(&self.index_path())?;
+        )?;
+        let index_start = profile::stamp();
+        next_index.write(&self.index_path())?;
+        profile::since(profile::CHECKOUT_INDEX, index_start);
         self.checkout_mounts(&target_mounts, force)?;
         Ok(())
     }
@@ -1681,6 +1685,7 @@ impl Repository {
             .collect();
 
         // ---------------------------------------------------------- preflight
+        let preflight_start = profile::stamp();
         for entry in target_entries {
             if entry.path.len() > self.config.max_path_bytes {
                 return Err(CoreError::InvalidPath(entry.path.clone()));
@@ -1812,8 +1817,14 @@ impl Repository {
                 return Err(CoreError::StagedChanges);
             }
         }
+        profile::since(profile::CHECKOUT_PREFLIGHT, preflight_start);
 
         // ----------------------------------------------------------- mutation
+        // Worktree writes are batched: temp + rename per file, then one fsync
+        // per touched directory, then the index (written by the caller). A
+        // crash leaves the old index and a partially updated worktree, which
+        // `status` reports and a re-run repairs.
+        let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
         for entry in index.entries() {
             if target_map.contains_key(entry.path.as_str()) {
                 continue;
@@ -1822,6 +1833,7 @@ impl Repository {
             match fs::remove_file(&full) {
                 Ok(()) => {
                     if let Some(parent) = full.parent() {
+                        touched.insert(parent.to_path_buf());
                         prune_empty_dirs(&self.root, parent)?;
                     }
                 }
@@ -1832,13 +1844,19 @@ impl Repository {
 
         for entry in target_entries {
             let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            let read_start = profile::stamp();
             let bytes = self.blob_bytes(entry.blob_id)?;
-            atomic_write(&full, &bytes)?;
+            profile::since(profile::CHECKOUT_READ, read_start);
+            metro_storage::write_worktree_file(&full, &bytes, &mut touched)?;
             apply_mode(&full, entry.mode)?;
         }
+        let sync_start = profile::stamp();
+        for dir in touched {
+            if dir.is_dir() {
+                metro_storage::fsync_directory(&dir)?;
+            }
+        }
+        profile::since(profile::DIR_SYNC, sync_start);
 
         Ok(next_index)
     }

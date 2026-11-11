@@ -191,6 +191,20 @@
 - 失う保証: commit 時点での bitrot 検出。破損 object は commit を通り得るが、`fsck` が全件検査する。
 - 追加条件: add と commit が別プロセスの場合も、参照先の存在確認は commit で行う。
 
+### D16. checkout の性能と durability（決定済み 2026-11-12）
+
+> 番号注: 当初 D15 と呼ばれていたが、D15 は commit 時の object 検証範囲（2026-11-08）で使用済みのため D16 とする。
+
+- 背景: 100k files の `checkout --force` が 8 分超。10k の計測で per-file の `file fsync` 18.4 s + ディレクトリ fsync（毎ファイル）が支配的と判明（`docs/bench/2026-11-12-checkout.md`）。
+- **決定**:
+  - worktree は**派生ビュー**と位置づけ、checkout のファイル書き込みに per-file fsync を行わない。
+  - 順序は「全ファイルを temp → rename」→「触れたディレクトリを 1 回ずつ fsync」→「index を atomic write」。ディレクトリ fsync は index より前。
+  - 途中クラッシュでは worktree が部分的に更新され index は旧版のまま。`status` が検出し、再 `checkout` で修復する。**object / ref の耐久性は従来どおり critical**。
+  - 個々のファイル置換は atomic（temp + rename）。checkout 全体の atomicity は保証しない（journal は未実装）。
+- 維持する保証: untracked を書き込み・削除しない、dirty を `--force` なしで上書きしない、symlink / reparse point を拒否する。
+- 失う保証: checkout 中断時に worktree が「全ファイル旧」または「全ファイル新」になること。部分更新を許容する。
+- 再検討: checkout 全体の atomicity が必要になったら journal / transaction marker を導入する（`docs/STATUS.md` ではなく本決議の下で設計）。
+
 ---
 
 ## 5. 決議の期限

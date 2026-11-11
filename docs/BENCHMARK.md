@@ -216,3 +216,17 @@ RESET=1 SIZES=100000 bash scripts/status-bench.sh
 - `strace -c` で syscall 数を記録（`statx` が 1 ファイル 1 回か）。
 - profile: `status.index` / `status.walk` / `status.head` / `status.staged` / `status.stat`。
 - 結果: `docs/bench/2026-11-12-status.md`。
+
+## 15. checkout ベンチマーク（D16）
+
+`scripts/checkout-bench.sh` が 100k files の checkout（全ファイル書き換え）を測る。
+
+```sh
+SIZES=100000 bash scripts/checkout-bench.sh
+```
+
+- v1 / v2 の 2 commit を用意し、全ファイルが異なる状態で交互相に `checkout --force` する（4 ラウンド）。
+- 奇数ラウンドは `drop_caches`（cold）、偶数はそのまま（warm）。
+- 記録: wall、`write.data` / `write.file_sync` / `write.dir_sync` / `checkout.read` / `checkout.preflight`。
+- 結果: `docs/bench/2026-11-12-checkout.md`。
+- `checkout`（非 force）は HEAD と index がずれていると `StagedChanges` で止まるため、ベンチは `--force` を使う。

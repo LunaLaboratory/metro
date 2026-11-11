@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# checkout benchmark: 100k-file checkout cost, cold/warm, phase profile.
+#
+# Run as root in WSL (drop_caches).
+#   SIZES=10000 bash scripts/checkout-bench.sh
+#
+# The repository is prepared with two commits (v1 / v2) that differ in every
+# file, so a checkout rewrites the whole worktree.
+set -euo pipefail
+
+SIZES=${SIZES:-${1:-"10000 100000"}}
+SIZES=${SIZES//,/ }
+BIN=${METRO_BIN:-/home/nekomakura/metro-target/release/metro}
+ROOT=${BENCH_ROOT:-/home/nekomakura/checkout-bench}
+
+export METRO_USER_NAME=perf
+export METRO_USER_EMAIL=perf@example.com
+
+cold() {
+    sync
+    echo 3 > /proc/sys/vm/drop_caches
+}
+
+now_ns() {
+    perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f\n", clock_gettime(CLOCK_MONOTONIC) * 1e9'
+}
+
+timed() {
+    local dir=$1 out=$2
+    shift 2
+    local t0 t1
+    t0=$(now_ns)
+    ( cd "$dir" && METRO_PROFILE=1 "$@" >/dev/null 2>"$out" )
+    t1=$(now_ns)
+    echo $(( (t1 - t0) / 1000000 ))
+}
+
+profile_line() {
+    local file=$1 name=$2
+    [ -f "$file" ] || { echo 0; return; }
+    awk -v name="$name:" '$2 == name { printf "%.3f", $3 }' "$file" | tail -n1 | grep . || echo 0
+}
+
+wipe() {
+    for _ in 1 2 3 4 5; do
+        rm -rf "$1" && return 0
+        sleep 1
+    done
+    rm -rf "$1"
+}
+
+mkdir -p "$ROOT"
+
+for n in $SIZES; do
+    repo="$ROOT/$n/repo"
+    out="$ROOT/$n"
+    mkdir -p "$out"
+    if [ ! -d "$repo/.metro" ]; then
+        wipe "$repo"
+        mkdir -p "$repo"
+        dirs=100
+        per=$(( (n + dirs - 1) / dirs ))
+        i=0
+        while [ "$i" -lt "$n" ]; do
+            d=$(( i / per ))
+            mkdir -p "$repo/d$d"
+            printf 'v1 file %s\n' "$i" > "$repo/d$d/f$i.txt"
+            i=$(( i + 1 ))
+        done
+        ( cd "$repo" && "$BIN" init >/dev/null && "$BIN" add . >/dev/null && "$BIN" commit -m v1 >/dev/null )
+        i=0
+        while [ "$i" -lt "$n" ]; do
+            d=$(( i / per ))
+            printf 'v2 file %s\n' "$i" > "$repo/d$d/f$i.txt"
+            i=$(( i + 1 ))
+        done
+        ( cd "$repo" && "$BIN" add . >/dev/null && "$BIN" commit -m v2 >/dev/null )
+        ( cd "$repo" && "$BIN" gc --pack >/dev/null && "$BIN" gc --prune-packed >/dev/null )
+    fi
+
+    # Four rounds: alternating target commits so every round rewrites the tree.
+    # Rounds 1 and 3 drop caches (cold); 2 and 4 keep them (warm).
+    v1=$(cd "$repo" && "$BIN" log --oneline | awk '$2 == "v1" { print $1 }' | tail -1)
+    v2=$(cd "$repo" && "$BIN" log --oneline | awk '$2 == "v2" { print $1 }' | tail -1)
+    if [ -z "$v1" ] || [ -z "$v2" ]; then
+        echo "cannot resolve v1/v2 in $repo" >&2
+        exit 1
+    fi
+    round=0
+    for target in "$v1" "$v2" "$v1" "$v2"; do
+        round=$((round + 1))
+        if [ $((round % 2)) -eq 1 ]; then
+            tag="cold$round"
+            cold
+        else
+            tag="warm$round"
+        fi
+        ms=$(timed "$repo" "$out/$tag.txt" "$BIN" checkout --force "$target")
+        fsync=$(profile_line "$out/$tag.txt" write.file_sync)
+        dirsync=$(profile_line "$out/$tag.txt" write.dir_sync)
+        write=$(profile_line "$out/$tag.txt" write.data)
+        read=$(profile_line "$out/$tag.txt" checkout.read)
+        pre=$(profile_line "$out/$tag.txt" checkout.preflight)
+        echo "CHECKOUT n=$n round=$round wall_ms=$ms write=$write file_sync=$fsync dir_sync=$dirsync read=$read preflight=$pre"
+        echo "{\"n\":$n,\"round\":$round,\"wall_ms\":$ms,\"write_s\":\"$write\",\"file_sync_s\":\"$fsync\",\"dir_sync_s\":\"$dirsync\",\"read_s\":\"$read\",\"preflight_s\":\"$pre\"}" >> "$ROOT/results.jsonl"
+    done
+done
