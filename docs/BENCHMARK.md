@@ -124,7 +124,14 @@ METRO_PROFILE=1 target/release/metro add . 2> profile.txt
 
 - `fsck` が 0
 - 初回 add / commit / status / fsck が閾値内（2k 用の緩い閾値）
+- **checkout**（v1 ↔ v2 の全ファイル書き換え）
+  - wall time（2k で < 5 s）
+  - **構造**: `worktree_files_written` = ファイル数、`worktree_dir_fsync` = ディレクトリ数、`file_fsync` = 1（index のみ）
+  - untracked file が残る
+  - checkout 後の `fsck` が 0
 - 3,000 件以上は計測のみ（v0.3 目標の追跡用）
+
+構造カウンタは `METRO_PROFILE=1` の `[count]` 行に出る（`profile::counters`）。wall time だけでなく「per-file fsync が復活していないこと」「dir fsync がディレクトリ単位に集約されていること」を CI で固定する。
 
 実行:
 

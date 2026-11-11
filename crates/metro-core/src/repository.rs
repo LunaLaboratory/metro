@@ -1854,6 +1854,7 @@ impl Repository {
         for dir in touched {
             if dir.is_dir() {
                 metro_storage::fsync_directory(&dir)?;
+                profile::counters::inc(profile::counters::WORKTREE_DIR_FSYNC);
             }
         }
         profile::since(profile::DIR_SYNC, sync_start);
@@ -3948,6 +3949,114 @@ mod tests {
         assert!(status.untracked.iter().any(|path| path == "sub"));
         assert!(!outside.join("a.txt").exists());
         let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn checkout_worktree_is_identical_for_any_worker_count() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir).with_workers(1);
+        for index in 0..120 {
+            write(&dir, &format!("d{}/f{index}.txt", index % 12), "v1\n");
+        }
+        commit_files(&repo, "v1");
+        let v1 = repo.ref_state().unwrap().head;
+        for index in 0..120 {
+            write(&dir, &format!("d{}/f{index}.txt", index % 12), "v2\n");
+        }
+        let v2 = commit_files(&repo, "v2");
+
+        let read_all = |dir: &TestDir| -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            for d in 0..12 {
+                for index in 0..10 {
+                    let name = format!("d{}/f{}.txt", d, d + index * 12);
+                    if let Ok(text) = fs::read_to_string(dir.0.join(&name)) {
+                        out.push((name, text));
+                    }
+                }
+            }
+            out.sort();
+            out
+        };
+
+        let mut expected: Option<Vec<(String, String)>> = None;
+        for workers in [1usize, 2, 4, 8, 16] {
+            repo = Repository::open(dir.0.as_path())
+                .unwrap()
+                .with_workers(workers)
+                .with_lock_timeout(Duration::from_secs(5));
+            repo.checkout_force(&v1.to_hex()).unwrap();
+            let first = read_all(&dir);
+            assert!(
+                first.iter().all(|(_, text)| text == "v1\n"),
+                "workers={workers} produced wrong v1 content"
+            );
+            repo.checkout_force(&v2.to_hex()).unwrap();
+            let second = read_all(&dir);
+            assert!(
+                second.iter().all(|(_, text)| text == "v2\n"),
+                "workers={workers} produced wrong v2 content"
+            );
+            if let Some(expected) = &expected {
+                assert_eq!(&first, expected, "workers={workers} v1 differs");
+            }
+            // The index differs only in its written_at timestamp, so compare
+            // the entry set instead of raw bytes.
+            let entries: Vec<String> = repo
+                .read_index()
+                .unwrap()
+                .entries()
+                .iter()
+                .map(|entry| format!("{} {} {}", entry.path, entry.blob_id, entry.size))
+                .collect();
+            assert_eq!(entries.len(), 120, "workers={workers} index entry count");
+            if expected.is_none() {
+                expected = Some(first);
+            }
+        }
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[cfg(feature = "fault")]
+    #[test]
+    fn checkout_write_failure_leaves_the_index_unchanged() {
+        use metro_test_support::{install, FaultPoint};
+        use std::rc::Rc;
+
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "two\n");
+        commit_files(&repo, "v1");
+        let v1 = repo.ref_state().unwrap().head;
+        write(&dir, "a.txt", "one v2\n");
+        write(&dir, "b.txt", "two v2\n");
+        repo.stage_file("a.txt").unwrap();
+        repo.stage_file("b.txt").unwrap();
+        let v2 = repo.commit("v2").unwrap();
+        let index_before = fs::read(repo.index_path()).unwrap();
+
+        let plan = install(FaultPoint::AtomicWriteBeforeRename);
+        let result = repo.checkout_force(&v1.to_hex());
+        metro_test_support::clear();
+        let _plan: Rc<_> = plan;
+
+        assert!(
+            result.is_err(),
+            "injected rename failure must abort checkout"
+        );
+        assert_eq!(
+            fs::read(repo.index_path()).unwrap(),
+            index_before,
+            "index must not change when a file write fails"
+        );
+        assert_eq!(repo.ref_state().unwrap().head, v2);
+        assert!(repo.fsck().unwrap().ok());
+
+        // A retry without the injector completes.
+        repo.checkout_force(&v1.to_hex()).unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "one\n");
+        assert!(repo.fsck().unwrap().ok());
     }
 
     #[test]

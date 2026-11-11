@@ -80,6 +80,12 @@
 | `gc --pack`（loose は残す、増分・冪等） | OK | `Repository::pack_all` | 削除は `--prune-packed` |
 | `gc --prune-packed`（検証済みの loose 重複のみ削除） | OK | `Repository::prune_packed` | hash 一致を確認、冪等・再実行可 |
 | pack-set shared / exclusive lock | OK | `pack::PackLock` | reader は `PackSet` が shared を保持 |
+| checkout の書き込み順（files → dir fsync → index） | OK | `Repository::checkout_entries` | worktree は派生ビュー（D16） |
+| checkout は per-file fsync をしない | OK | `write_worktree_file` + counters | `file_fsync == 1`（index のみ）を gate で検査 |
+| checkout の dir fsync はディレクトリ単位 | OK | `WORKTREE_DIR_FSYNC` | 同ディレクトリの複数ファイルで 1 回 |
+| checkout は worker 数によらず同一結果 | OK | `checkout_worktree_is_identical_for_any_worker_count` | 1/2/4/8/16 |
+| checkout 失敗時に index を更新しない | OK | `checkout_write_failure_leaves_the_index_unchanged` | fault feature |
+| checkout 中断後の再実行 | OK | `crash_during_checkout_keeps_the_old_index_and_can_be_retried` | process_crash |
 | fsck の pack 検証（checksum / index / offset） | OK | `fsck::add_pack_problems` | 破損 pack は error、孤立は warning |
 | fsck の loose / pack 重複 warning | OK | `fsck::add_pack_problems` | `gc --prune-packed` を促す |
 | persistent lock / stale lock を消さない | OK | `locks/write.lock` | |

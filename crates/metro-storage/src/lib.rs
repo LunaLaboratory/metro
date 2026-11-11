@@ -134,6 +134,55 @@ pub mod profile {
                 eprintln!("[profile]   {name}: {:.3} s", ns as f64 / 1e9);
             }
         }
+        counters::dump();
+    }
+
+    /// Structural counters (call counts, not time). Used by tests and the
+    /// performance gate to assert *how* work is done, e.g. that checkout
+    /// fsyncs once per directory instead of once per file.
+    pub mod counters {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        pub const FILE_FSYNC: usize = 0;
+        pub const DIR_FSYNC: usize = 1;
+        pub const WORKTREE_FILES: usize = 2;
+        pub const WORKTREE_DIR_FSYNC: usize = 3;
+
+        const NAMES: [&str; TOTAL] = [
+            "file_fsync",
+            "dir_fsync",
+            "worktree_files_written",
+            "worktree_dir_fsync",
+        ];
+        const TOTAL: usize = 4;
+
+        static COUNTERS: [AtomicU64; TOTAL] = [const { AtomicU64::new(0) }; TOTAL];
+
+        pub fn inc(slot: usize) {
+            if slot < TOTAL {
+                COUNTERS[slot].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        pub fn get(slot: usize) -> u64 {
+            if slot < TOTAL {
+                COUNTERS[slot].load(Ordering::Relaxed)
+            } else {
+                0
+            }
+        }
+
+        pub fn reset() {
+            for counter in COUNTERS.iter() {
+                counter.store(0, Ordering::Relaxed);
+            }
+        }
+
+        pub(super) fn dump() {
+            for (slot, name) in NAMES.iter().enumerate() {
+                eprintln!("[count] {name}: {}", get(slot));
+            }
+        }
     }
 }
 
@@ -663,6 +712,7 @@ impl ObjectStore {
             file.write_all(compressed)?;
             let sync_start = profile::stamp();
             file.sync_all()?;
+            profile::counters::inc(profile::counters::FILE_FSYNC);
             profile::since(profile::FILE_SYNC, sync_start);
             return Ok(path);
         }
@@ -699,6 +749,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         profile::since(profile::WRITE_DATA, data_start);
         let sync_start = profile::stamp();
         file.sync_all()?;
+        profile::counters::inc(profile::counters::FILE_FSYNC);
         profile::since(profile::FILE_SYNC, sync_start);
         #[cfg(feature = "fault")]
         crate::fault::hit(crate::fault::FaultPoint::AtomicWriteBeforeRename)?;
@@ -751,6 +802,7 @@ pub fn write_worktree_file(
         };
         let data_start = profile::stamp();
         file.write_all(bytes)?;
+        profile::counters::inc(profile::counters::WORKTREE_FILES);
         profile::since(profile::WRITE_DATA, data_start);
         drop(file);
         #[cfg(feature = "fault")]
@@ -884,6 +936,7 @@ fn is_hex(value: &str) -> bool {
 
 #[cfg(unix)]
 pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
+    profile::counters::inc(profile::counters::DIR_FSYNC);
     File::open(path)?.sync_all()
 }
 

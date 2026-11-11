@@ -218,10 +218,14 @@
 
 | フェーズ | 内容 | 完了条件 |
 |---|---|---|
-| C1 | 計測 | file write / file fsync / rename / dir fsync / object read / preflight を cold・warm で分離 |
+| C1 | 計測 | file write / file fsync / rename / dir fsync / object read / preflight を cold・warm で分離。**完了** |
 | C2 | ディレクトリ単位の fsync バッチ化 | checkout が「全ファイル → dir fsync → index」の順で書く。**実装済み** |
-| C3 | bounded parallel write | 並列書き込み（`METRO_WORKERS`）。未着手 |
-| C4 | 障害注入 | checkout 中断後に index が旧版のまま、再実行で復旧。**実装済み（process_crash）** |
+| C2-F | perf gate 追加 | 2k checkout の wall・fsync 構造・untracked・fsck を CI で固定。**実装済み** |
+| C3-A | 並列化前のテスト整備 | worker 数不変・write 失敗で index 不変・dir 集約・untracked 保護。**実装済み** |
+| C3-B | bounded parallel write | object read + temp write + rename の並列化。未着手 |
+| C3-C | worker scaling | 1/2/4/8/16 の 10k / 100k 比較。未着手 |
+| C3-D | 障害注入・耐久性再検証 | 並列化後も C2 の保証を維持。未着手 |
+| C4 | 障害注入 | checkout 中断後に index が旧版、再実行で復旧。**実装済み（process_crash）** |
 
 決定: `DECISIONS.md` D16（worktree は派生ビュー、per-file fsync なし、dir fsync は index より前）。
 
