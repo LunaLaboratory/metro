@@ -265,6 +265,6 @@ index 生成 → atomic publish → 再検証
 - pack に格納する前に各 loose object の**内容を検証**する（壊れた object があれば中断し、pack を作らない）。
 - `gc --pack` は repo-wide lock と全 line lock を取る（`gc` と排他、`--prune-temp` との競合回避）。
 - `gc --prune-packed` は `locks/packs.lock` の exclusive ロックを取り、pack から読み直したうえで **object hash の一致を確認してから** loose を削除する（D14-F、§8）。
-- 実測（100k cold、3 回中央値、`docs/bench/2026-11-11-prune-packed.md`）: fsck 17.80 → 2.00 s、commit 2.86 → 0.76 s、allocated 416 MiB → 37 MiB、`gc --pack` 15.8 s、`gc --prune-packed` 2.7 s。packed 側は run 間の分散も小さい。
+- 実測（100k cold、3 回中央値、`docs/bench/2026-11-11-pack-build.md`）: fsck 1.56 s、commit 0.73 s、allocated 37 MiB、`gc --pack` 3.30 s（16w）、`gc --prune-packed` 1.12 s、`gc --compact` 0.60 s。packed 側は run 間の分散も小さい。
 - `packs/tmp/` の残骸は既存の `fsck` / `--prune-temp` が `.tmp` として検出・削除する。
 - 壊れた pack / index は読み込み時に warning として飛ばし、`fsck` が error にする（1 つの破損で全体が読めなくならない）。

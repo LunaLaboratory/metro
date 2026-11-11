@@ -205,10 +205,11 @@
 | 初回 add | 55.9 s（16w）/ 107.7 s（4w） | **達成（< 120 s、12 vCPU）** | pack 直接取り込み後に再評価 |
 | 再 add | 12.1 s（v2） | < 3 s | |
 | status | 1.66 s（cold）/ 1.03 s（warm） | < 500 ms | < 200 ms |
-| commit | **0.76 s（pack 後）** / 2.9 s（loose） | **達成（< 2 s）** | < 500 ms |
-| fsck | **2.00 s（pack 後）** / 17.8 s（loose） | **達成（< 5 s）** | |
-| `gc --pack` | 15.8 s（100k、1 回） | 並列構築で短縮 | |
-| `gc --prune-packed` | 2.7 s（100k、1 回） | | |
+| commit | **0.73 s（pack 後）** / 2.9 s（loose） | **達成（< 2 s）** | < 500 ms |
+| fsck | **1.56 s（pack 後）** / 15.5 s（loose） | **達成（< 5 s、< 2 s も達成）** | |
+| `gc --pack` | **3.30 s（100k、16w）** | **達成（< 5 s）** | |
+| `gc --prune-packed` | **1.12 s（100k）** | **達成（< 2 s）** | |
+| `gc --compact` | 0.60 s（100k、2 pack） | | |
 | log | < 10 ms | < 10 ms | |
 
 > 初回 add < 10 s は撤回し、< 120 s を暫定目標とする。durability を下げて目標を達成しない。

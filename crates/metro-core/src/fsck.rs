@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-use metro_domain::{LineId, Object, ObjectId, TreeEntryKind, MAX_TREE_DEPTH};
+use metro_domain::{LineId, Object, ObjectId, ObjectType, TreeEntryKind, MAX_TREE_DEPTH};
 use metro_storage::ObjectStore;
 
 use crate::error::CoreError;
@@ -130,20 +130,38 @@ pub fn run(
         );
     }
     for entry in index.entries() {
-        match store.read(entry.blob_id) {
-            Ok(Object::Blob(_)) => {
+        // The type check only needs the header; only chunk lists are decoded
+        // here (their chunk ids feed the reachability set).
+        match store.object_type(entry.blob_id) {
+            Ok(ObjectType::Blob) => {
                 reachable.insert(entry.blob_id);
             }
-            Ok(Object::ChunkList(list)) => {
-                reachable.insert(entry.blob_id);
-                collect_chunklist(store, &list, &entry.path, &mut report, &mut reachable);
-            }
+            Ok(ObjectType::ChunkList) => match store.read(entry.blob_id) {
+                Ok(Object::ChunkList(list)) => {
+                    reachable.insert(entry.blob_id);
+                    collect_chunklist(store, &list, &entry.path, &mut report, &mut reachable);
+                }
+                Ok(other) => report.error(
+                    "index_entry_type",
+                    format!(
+                        "index entry {} points to {:?}, expected chunk list",
+                        entry.path,
+                        other.object_type()
+                    ),
+                ),
+                Err(error) => report.error(
+                    "index_missing_blob",
+                    format!(
+                        "index entry {} points to missing {}: {error}",
+                        entry.path, entry.blob_id
+                    ),
+                ),
+            },
             Ok(other) => report.error(
                 "index_entry_type",
                 format!(
                     "index entry {} points to {:?}, expected blob or chunk list",
-                    entry.path,
-                    other.object_type()
+                    entry.path, other
                 ),
             ),
             Err(error) => report.error(
@@ -290,13 +308,15 @@ fn walk_tree(
                         reachable,
                         visited,
                     ),
-                    TreeEntryKind::Blob => match store.read(entry.id) {
-                        Ok(Object::Blob(_)) => {
+                    TreeEntryKind::Blob => match store.object_type(entry.id) {
+                        // The header is enough; every object's content hash is
+                        // verified separately in the `list_object_ids` pass.
+                        Ok(ObjectType::Blob) => {
                             reachable.insert(entry.id);
                         }
                         Ok(other) => report.error(
                             "tree_entry_type",
-                            format!("{path}: expected blob, got {:?}", other.object_type()),
+                            format!("{path}: expected blob, got {other:?}"),
                         ),
                         Err(error) => report.error("object", format!("{path}: {error}")),
                     },

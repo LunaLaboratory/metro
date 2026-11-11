@@ -186,7 +186,7 @@ for run in 1 2 3; do SIZES=100000 sh scripts/pack-bench.sh; done
 - `gc --pack` は冪等・増分。2 回目以降は未 pack の object だけを格納する。
 - prune 中は reader が `locks/packs.lock` の shared ロックで待つ（計測は単一プロセスなので影響しない）。
 - 100k のような大きい条件は **3 回測って中央値**を採る（WSL ext4 は run 間の分散が大きい）。
-- WSL の時刻同期で経過時間が負になることがある。スクリプトは負値を 0 に丸めるため、その run は捨てる。
+- WSL の実時間時計は host の suspend / 時刻同期で大きく戻ることがある（実測で −4〜−8 秒）。計測は `CLOCK_MONOTONIC`（perl）で行う。`scripts/pack-bench.sh` / `pack-build-bench.sh` はこの方式。perl 起動のオーバーヘッドは約 7 ms/呼び出しで、対象操作は 250 ms 以上。
 
 ## 13. pack build / compaction ベンチマーク（D14-G）
 

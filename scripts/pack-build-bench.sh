@@ -18,25 +18,25 @@ ROOT=${BENCH_ROOT:-/home/nekomakura/pack-build}
 export METRO_USER_NAME=perf
 export METRO_USER_EMAIL=perf@example.com
 
-now_ns() { date +%s%N; }
 cold() {
     sync
     echo 3 > /proc/sys/vm/drop_caches
+}
+
+# CLOCK_MONOTONIC via perl: WSL's wall clock can step (host suspend / time sync).
+now_ns() {
+    perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f\n", clock_gettime(CLOCK_MONOTONIC) * 1e9'
 }
 
 timed() {
     local dir=$1 out=$2
     shift 2
     cold
-    local t0 t1 elapsed
+    local t0 t1
     t0=$(now_ns)
     ( cd "$dir" && METRO_PROFILE=1 "$@" >/dev/null 2>"$out" )
     t1=$(now_ns)
-    elapsed=$(( (t1 - t0) / 1000000 ))
-    if [ "$elapsed" -lt 0 ]; then
-        elapsed=0
-    fi
-    echo "$elapsed"
+    echo $(( (t1 - t0) / 1000000 ))
 }
 
 mkdir -p "$ROOT"

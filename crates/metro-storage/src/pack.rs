@@ -564,12 +564,27 @@ impl PackSet {
     }
 
     /// Full validation for `fsck`: packs that failed to load plus every loaded
-    /// pack's checksum and entry ranges. A pack that cannot be loaded is an
-    /// error here even though reads skip it.
+    /// pack's whole-pack checksum. Entry headers are validated by `read_entry`
+    /// whenever an object is read (fsck reads them all), so re-reading every
+    /// entry here would only duplicate I/O.
     pub fn verify(&self) -> Vec<String> {
         let mut problems = self.warnings.clone();
         for pack in &self.packs {
-            if let Err(error) = pack.file.verify_index(&pack.index) {
+            if pack.index.pack_checksum != pack.file.checksum() {
+                problems.push(format!(
+                    "pack-{}: index does not belong to this pack",
+                    pack.id
+                ));
+                continue;
+            }
+            if pack.index.entries.len() as u32 != pack.file.object_count() {
+                problems.push(format!(
+                    "pack-{}: index entry count does not match the pack",
+                    pack.id
+                ));
+                continue;
+            }
+            if let Err(error) = pack.file.verify_checksum() {
                 problems.push(format!("pack-{}: {error}", pack.id));
             }
         }

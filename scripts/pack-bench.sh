@@ -21,28 +21,29 @@ ROOT=${BENCH_ROOT:-/home/nekomakura/pack-bench}
 export METRO_USER_NAME=perf
 export METRO_USER_EMAIL=perf@example.com
 
-now_ns() { date +%s%N; }
 cold() {
     sync
     echo 3 > /proc/sys/vm/drop_caches
 }
 
 # timed <dir> <profile-out> <command...>  -> prints wall ms
+#
+# WSL's wall clock can step backwards (host suspend / time sync), so elapsed
+# time is measured with CLOCK_MONOTONIC via perl. Perl startup adds a few ms;
+# reported operations are >= 250 ms.
+now_ns() {
+    perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f\n", clock_gettime(CLOCK_MONOTONIC) * 1e9'
+}
+
 timed() {
     local dir=$1 out=$2
     shift 2
     cold
-    local t0 t1 elapsed
+    local t0 t1
     t0=$(now_ns)
     ( cd "$dir" && METRO_PROFILE=1 "$@" >/dev/null 2>"$out" )
     t1=$(now_ns)
-    elapsed=$(( (t1 - t0) / 1000000 ))
-    # WSL time sync can step the guest clock backwards; treat that as 0 and
-    # re-measure rather than reporting a negative duration.
-    if [ "$elapsed" -lt 0 ]; then
-        elapsed=0
-    fi
-    echo "$elapsed"
+    echo $(( (t1 - t0) / 1000000 ))
 }
 
 profile_line() {
@@ -62,11 +63,20 @@ storage() {
 
 mkdir -p "$ROOT"
 
+# A previous run's child process can still be writing while we delete; retry.
+wipe() {
+    for _ in 1 2 3 4 5; do
+        rm -rf "$1" && return 0
+        sleep 1
+    done
+    rm -rf "$1"
+}
+
 for n in $SIZES; do
     repo="$ROOT/$n/repo"
     out="$ROOT/$n"
     mkdir -p "$out"
-    rm -rf "$repo"
+    wipe "$repo"
     mkdir -p "$repo"
     dirs=100
     per=$(( (n + dirs - 1) / dirs ))

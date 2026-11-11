@@ -338,7 +338,9 @@ impl ObjectStore {
         hasher.update(&bytes[..HEADER_LEN]);
         let mut decoder = zstd::stream::read::Decoder::new(&bytes[HEADER_LEN..])
             .map_err(|_| StorageError::CorruptObject(id))?;
-        let mut buffer = vec![0u8; 64 * 1024];
+        // Stack buffer: this runs once per object (100k+ in `fsck`), so a heap
+        // allocation per call is measurable.
+        let mut buffer = [0u8; 16 * 1024];
         let mut total = 0u64;
         loop {
             let read = decoder
@@ -556,11 +558,7 @@ impl ObjectStore {
     /// Read an object from a pack, reloading the pack set once if the id is not
     /// found in the cached one (another process may have just published a pack).
     fn read_packed(&self, id: ObjectId) -> Result<Object, StorageError> {
-        if let Some(bytes) = self.with_packs(|packs| packs.read(id))?? {
-            return self.decode_stored(id, &bytes);
-        }
-        self.reload_packs()?;
-        match self.with_packs(|packs| packs.read(id))?? {
+        match self.packed_bytes(id)? {
             Some(bytes) => self.decode_stored(id, &bytes),
             None => Err(StorageError::ObjectNotFound(id)),
         }
@@ -599,8 +597,38 @@ impl ObjectStore {
         Ok(object)
     }
 
+    /// Verify that `id` exists and its stored bytes hash to `id`, without
+    /// materialising the object. `fsck` uses this for every object.
     pub fn verify(&self, id: ObjectId) -> Result<(), StorageError> {
-        self.read(id).map(|_| ())
+        let path = self.object_path(id);
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return match self.packed_bytes(id)? {
+                    Some(bytes) => self.verify_stored_only(id, &bytes),
+                    None => Err(StorageError::ObjectNotFound(id)),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let max_payload = u64::from(self.max_object_size);
+        let max_file = max_payload + max_payload / 128 + 1024;
+        if metadata.len() > max_file {
+            return Err(StorageError::CorruptObject(id));
+        }
+        let io_start = profile::stamp();
+        let bytes = fs::read(&path)?;
+        profile::since(profile::READ_IO, io_start);
+        self.verify_stored_only(id, &bytes)
+    }
+
+    /// Raw stored bytes of a packed object, reloading packs once on a miss.
+    fn packed_bytes(&self, id: ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
+        if let Some(bytes) = self.with_packs(|packs| packs.read(id))?? {
+            return Ok(Some(bytes));
+        }
+        self.reload_packs()?;
+        self.with_packs(|packs| packs.read(id))?
     }
 
     fn write_temp(&self, header: &[u8], compressed: &[u8]) -> Result<PathBuf, StorageError> {
