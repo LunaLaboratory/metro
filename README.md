@@ -52,6 +52,7 @@ v0.1 の規範:
 - `docs/bench/2026-11-11-pack-build.md`: 並列 pack 構築と compaction
 - `docs/bench/2026-11-12-status.md` / `docs/STATUS.md`: status 最適化と FS レイヤー方針
 - `docs/bench/2026-11-12-checkout.md`: checkout の fsync バッチ化（D16）
+- `docs/bench/2026-11-14-checkout-parallel.md`: checkout の並列化（C3-B）
 - `docs/EXTERNAL-CHECK.md`: 低性能端末での検証手順（原本は `docs/external-check/`）
 - `docs/handover/v0.1-line-task/`: v0.1 を渡して v0.2 line モデルを実装させる課題・受入テスト
 - `docs/MRT.md`: Metro MRT（Git LFS 代替）構想

@@ -80,28 +80,45 @@ for n in $SIZES; do
 
     # Four rounds: alternating target commits so every round rewrites the tree.
     # Rounds 1 and 3 drop caches (cold); 2 and 4 keep them (warm).
+    # With CHECKOUT_WORKERS set (e.g. "1 2 4 8 16"), run two cold rounds per
+    # worker count instead.
     v1=$(cd "$repo" && "$BIN" log --oneline | awk '$2 == "v1" { print $1 }' | tail -1)
     v2=$(cd "$repo" && "$BIN" log --oneline | awk '$2 == "v2" { print $1 }' | tail -1)
     if [ -z "$v1" ] || [ -z "$v2" ]; then
         echo "cannot resolve v1/v2 in $repo" >&2
         exit 1
     fi
-    round=0
-    for target in "$v1" "$v2" "$v1" "$v2"; do
-        round=$((round + 1))
-        if [ $((round % 2)) -eq 1 ]; then
-            tag="cold$round"
-            cold
-        else
-            tag="warm$round"
+
+    run_round() {
+        # run_round <tag> <target> <workers>
+        tag=$1
+        target=$2
+        workers=$3
+        cold
+        if [ -n "$workers" ]; then
+            METRO_CHECKOUT_WORKERS=$workers
+            export METRO_CHECKOUT_WORKERS
         fi
         ms=$(timed "$repo" "$out/$tag.txt" "$BIN" checkout --force "$target")
+        unset METRO_CHECKOUT_WORKERS 2>/dev/null || true
         fsync=$(profile_line "$out/$tag.txt" write.file_sync)
         dirsync=$(profile_line "$out/$tag.txt" write.dir_sync)
         write=$(profile_line "$out/$tag.txt" write.data)
         read=$(profile_line "$out/$tag.txt" checkout.read)
         pre=$(profile_line "$out/$tag.txt" checkout.preflight)
-        echo "CHECKOUT n=$n round=$round wall_ms=$ms write=$write file_sync=$fsync dir_sync=$dirsync read=$read preflight=$pre"
-        echo "{\"n\":$n,\"round\":$round,\"wall_ms\":$ms,\"write_s\":\"$write\",\"file_sync_s\":\"$fsync\",\"dir_sync_s\":\"$dirsync\",\"read_s\":\"$read\",\"preflight_s\":\"$pre\"}" >> "$ROOT/results.jsonl"
-    done
+        echo "CHECKOUT n=$n tag=$tag workers=${workers:-default} wall_ms=$ms write=$write file_sync=$fsync dir_sync=$dirsync read=$read preflight=$pre"
+        echo "{\"n\":$n,\"tag\":\"$tag\",\"workers\":\"${workers:-default}\",\"wall_ms\":$ms,\"write_s\":\"$write\",\"file_sync_s\":\"$fsync\",\"dir_sync_s\":\"$dirsync\",\"read_s\":\"$read\",\"preflight_s\":\"$pre\"}" >> "$ROOT/results.jsonl"
+    }
+
+    if [ -n "${CHECKOUT_WORKERS:-}" ]; then
+        for w in $CHECKOUT_WORKERS; do
+            run_round "w$w-a" "$v1" "$w"
+            run_round "w$w-b" "$v2" "$w"
+        done
+    else
+        run_round cold1 "$v1" ""
+        run_round warm1 "$v2" ""
+        run_round cold2 "$v1" ""
+        run_round warm2 "$v2" ""
+    fi
 done

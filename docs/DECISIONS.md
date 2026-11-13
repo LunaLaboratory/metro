@@ -204,6 +204,7 @@
 - 維持する保証: untracked を書き込み・削除しない、dirty を `--force` なしで上書きしない、symlink / reparse point を拒否する。
 - 失う保証: checkout 中断時に worktree が「全ファイル旧」または「全ファイル新」になること。部分更新を許容する。
 - 再検討: checkout 全体の atomicity が必要になったら journal / transaction marker を導入する（`docs/STATUS.md` ではなく本決議の下で設計）。
+- **並列化（2026-11-14、C3-B）**: 書き込み（object read → temp → rename → chmod）は `METRO_CHECKOUT_WORKERS`（既定は `METRO_WORKERS` と同じ）で並列化する。パスは一意なので競合しない。**全 worker の完了 → dir fsync → index** の順序は変えない。fault injector 使用時は thread-local の都合で単一 worker に固定する。
 
 ---
 

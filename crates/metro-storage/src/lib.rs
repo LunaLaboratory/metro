@@ -1018,6 +1018,13 @@ pub mod fault {
             None => Ok(()),
         })
     }
+
+    /// Whether this thread has a fault injector installed. Parallel workers do
+    /// not inherit thread-local injectors, so callers that need deterministic
+    /// injection must stay single-threaded.
+    pub fn is_active() -> bool {
+        INJECTOR.with(|cell| cell.borrow().is_some())
+    }
 }
 
 #[cfg(test)]

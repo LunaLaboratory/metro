@@ -1686,6 +1686,7 @@ impl Repository {
 
         // ---------------------------------------------------------- preflight
         let preflight_start = profile::stamp();
+        let mut target_paths: Vec<PathBuf> = Vec::with_capacity(target_entries.len());
         for entry in target_entries {
             if entry.path.len() > self.config.max_path_bytes {
                 return Err(CoreError::InvalidPath(entry.path.clone()));
@@ -1694,6 +1695,7 @@ impl Repository {
                 return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
             }
             let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
+            target_paths.push(full.clone());
 
             // A parent component may currently be a tracked file that the
             // target replaces with a directory.
@@ -1842,13 +1844,82 @@ impl Repository {
             }
         }
 
-        for entry in target_entries {
-            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
-            let read_start = profile::stamp();
-            let bytes = self.blob_bytes(entry.blob_id)?;
-            profile::since(profile::CHECKOUT_READ, read_start);
-            metro_storage::write_worktree_file(&full, &bytes, &mut touched)?;
-            apply_mode(&full, entry.mode)?;
+        let workers = {
+            #[cfg(feature = "fault")]
+            {
+                // Fault injectors are thread-local and not inherited by workers,
+                // so injected runs stay single-threaded and deterministic.
+                if metro_storage::fault::is_active() {
+                    1
+                } else {
+                    self.checkout_workers()
+                }
+            }
+            #[cfg(not(feature = "fault"))]
+            {
+                self.checkout_workers()
+            }
+        };
+        let workers = workers.min(target_entries.len().max(1));
+        if workers <= 1 || target_entries.len() < 64 {
+            for (entry, full) in target_entries.iter().zip(&target_paths) {
+                self.write_checkout_entry(entry, full, &mut touched)?;
+            }
+        } else {
+            // Bounded parallel writes: each entry has a unique path, so workers
+            // never race on a file. The first failure cancels the rest; the
+            // index is only written after every worker has joined.
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let chunk = target_entries.len().div_ceil(workers);
+            let mut collected: Vec<BTreeSet<PathBuf>> = Vec::new();
+            let mut error: Option<CoreError> = None;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (block, slice) in target_entries.chunks(chunk).enumerate() {
+                    let paths = &target_paths[block * chunk..block * chunk + slice.len()];
+                    let cancelled = &cancelled;
+                    handles.push(
+                        scope.spawn(move || -> Result<BTreeSet<PathBuf>, CoreError> {
+                            let mut local = BTreeSet::new();
+                            for (entry, full) in slice.iter().zip(paths) {
+                                if cancelled.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if let Err(error) =
+                                    self.write_checkout_entry(entry, full, &mut local)
+                                {
+                                    cancelled.store(true, Ordering::Relaxed);
+                                    return Err(error);
+                                }
+                            }
+                            Ok(local)
+                        }),
+                    );
+                }
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(dirs)) => collected.push(dirs),
+                        Ok(Err(found)) => {
+                            if error.is_none() {
+                                error = Some(found);
+                            }
+                        }
+                        Err(_) => {
+                            if error.is_none() {
+                                error = Some(CoreError::Config(
+                                    "checkout worker thread panicked".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(error) = error {
+                return Err(error);
+            }
+            for dirs in collected {
+                touched.extend(dirs);
+            }
         }
         let sync_start = profile::stamp();
         for dir in touched {
@@ -1860,6 +1931,36 @@ impl Repository {
         profile::since(profile::DIR_SYNC, sync_start);
 
         Ok(next_index)
+    }
+
+    /// Write one destination file for `checkout`: read the object, temp+rename,
+    /// then apply the mode. `touched` collects parent directories for the
+    /// caller's batched fsync.
+    fn write_checkout_entry(
+        &self,
+        entry: &IndexEntry,
+        full: &Path,
+        touched: &mut BTreeSet<PathBuf>,
+    ) -> Result<(), CoreError> {
+        let read_start = profile::stamp();
+        let bytes = self.blob_bytes(entry.blob_id)?;
+        profile::since(profile::CHECKOUT_READ, read_start);
+        metro_storage::write_worktree_file(full, &bytes, touched)?;
+        apply_mode(full, entry.mode)?;
+        Ok(())
+    }
+
+    /// Workers for checkout writes. `METRO_CHECKOUT_WORKERS` overrides the add
+    /// setting so checkout can be tuned separately from `add`.
+    fn checkout_workers(&self) -> usize {
+        if let Ok(value) = std::env::var("METRO_CHECKOUT_WORKERS") {
+            if let Ok(workers) = value.parse::<usize>() {
+                if (1..=64).contains(&workers) {
+                    return workers;
+                }
+            }
+        }
+        self.worker_count()
     }
 
     // ----------------------------------------------------------------- reset

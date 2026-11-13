@@ -235,5 +235,6 @@ SIZES=100000 bash scripts/checkout-bench.sh
 - v1 / v2 の 2 commit を用意し、全ファイルが異なる状態で交互相に `checkout --force` する（4 ラウンド）。
 - 奇数ラウンドは `drop_caches`（cold）、偶数はそのまま（warm）。
 - 記録: wall、`write.data` / `write.file_sync` / `write.dir_sync` / `checkout.read` / `checkout.preflight`。
+- worker スケーリング: `CHECKOUT_WORKERS="1 2 4 8 16"` を付けると、worker ごとに 2 ラウンド（cold）実行する。
 - 結果: `docs/bench/2026-11-12-checkout.md`。
 - `checkout`（非 force）は HEAD と index がずれていると `StagedChanges` で止まるため、ベンチは `--force` を使う。
