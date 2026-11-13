@@ -19,6 +19,8 @@ git status                 # クリーンであること
 
 ```sh
 cd src/metro
+git add -A
+git commit -m "implement v0.2.0 line model"
 git bundle create ../../submission.bundle --all
 ```
 
@@ -26,10 +28,30 @@ git bundle create ../../submission.bundle --all
 
 ```sh
 cd src/metro
-git format-patch --stdout origin/main > ../../submission.patch
-# baseline がタグなら:
+git add -A
+git commit -m "implement v0.2.0 line model"
 git format-patch --stdout v0.1-baseline > ../../submission.patch
 ```
+
+## 2.1 提出物に含めないもの
+
+**作業フォルダを丸ごと tar しない。** 次のものは送らない。
+
+- `target/`（ビルド成果物。数百 MB になる）
+- `acceptance-work/`（受入テストの一時ディレクトリ）
+- 元の配布 tarball（`metro-v0.1-line-task-*.tar.gz`）
+- `.metro/`（テストで作ったリポジトリ）
+
+送るもの:
+
+```text
+submission.bundle   （または submission.patch）
+REPORT.md
+grading/results/    （採点スクリプトを自分で回した場合）
+```
+
+> 参考: 作業フォルダ全体を tar すると 130 MB を超えることがある。
+> bundle は通常数十 KB で済む。
 
 ## 3. 提出前に確認
 
