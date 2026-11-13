@@ -22,6 +22,7 @@ sh scripts/make-external-package.sh
   - 開発機で `cargo build --release -p metro-cli` した `metro` をコピーする（同じ OS / arch のみ）。
   - 端末で `cargo build --release --locked -p metro-cli` する（Rust ツールチェーンが必要）。
 - `METRO_BIN` でバイナリのパスを指定する。
+- Windows の `metro.exe` を WSL から起動する場合、profile の `[count]` を読むには `WSLENV=METRO_PROFILE` を設定する（WSL interop は既定で環境変数を渡さない）。`check.sh` は `METRO_PROFILE=1` を付けて実行する。
 
 ## 3. 実行
 
