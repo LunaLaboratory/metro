@@ -132,6 +132,23 @@ bash ../acceptance.sh        # Git Bash / WSL の bash から
 - untracked を change で消す → 重大（該当項目 0）
 - `--line` が `.metro/current` を書き換える → 該当項目 0
 
+### ゲート（部分点の下限）
+
+グループごとに「これが通らないと 0 点」のチェックを置く。ゲートが通れば、
+残りは通過率で比例配分する。
+
+| グループ | ゲート |
+|---|---|
+| line | `line add feature` |
+| change | `change to feature` |
+| errors | `line rename` |
+| tag | `tag at HEAD` |
+| close | `close current line` |
+| end | `end non-current line` |
+| `--line` | `side add via --line` |
+
+v0.1 のままでは回帰の 15 点だけになる（採点スクリプトで確認済み）。
+
 ---
 
 ## 5. 提出物

@@ -1,0 +1,58 @@
+line	line add feature
+line	line list shows feature
+line	line list marks current
+line	line show works
+line	new line forks from current head
+change	change to feature
+change	.metro/current written
+change	feature add
+change	feature commit
+change	feature has its own commit
+change	feature keeps the fork point
+change	change back to central
+change	file a.txt content
+change	central has its own commit
+change	central log excludes feature
+change	central status clean
+errors	change unknown line
+errors	line show unknown
+errors	line rename
+errors	renamed line is listed
+errors	old name is gone
+tag	tag at HEAD
+tag	tag list shows tag
+tag	duplicate tag rejected
+tag	tag delete
+tag	tag list empty after delete
+close	line add closedline
+close	change to closedline
+close	add before close
+close	close current line
+close	commit on closed line
+close	add after close
+close	change away from closed line
+close	line list hides closed line
+close	line list --all shows closed line
+close	change to closed line is allowed
+close	commit on closed line after re-change
+close	change back
+close	fsck after close
+end	change to closedline again
+end	end current line
+end	change away
+end	end non-current line
+end	ended line is gone from --all
+end	ended line show
+end	fsck after end
+line-option	line add side
+line-option	side add via --line
+line-option	side commit via --line
+line-option	--line does not change current
+line-option	side has its commit
+line-option	central does not see side
+base	init
+base	central add
+base	central commit
+base	central add 2
+base	central commit 2
+base	fsck final

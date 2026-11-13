@@ -17,11 +17,11 @@
 | `NOTES.md` | ビルド・テスト・環境の注意 |
 | `ACCEPTANCE.md` | 合格条件と採点、実行方法 |
 | `REPORT.md` | 提出時の報告テンプレート |
+| `SUBMISSION.md` | 提出方法（git bundle / patch） |
 | `BASELINE.md` | 開始時点（v0.1）の受入テスト結果 |
 | `acceptance.sh` | 受入テスト本体（**変更禁止**） |
 | `baseline-output.txt` | v0.1 で `acceptance.sh` を実行した出力 |
-| `src/metro/` | v0.1 のソース一式（target なし） |
-| `bin/metro-v0.1-linux-x86_64` | v0.1 のビルド済み Linux バイナリ（参考） |
+| `src/metro/` | v0.1 のソース一式（git リポジトリ、target なし） |
 
 ---
 
@@ -40,6 +40,9 @@ cd src/metro
 cargo build --release --locked -p metro-cli
 METRO_BIN=$PWD/target/release/metro sh ../acceptance.sh
 ```
+
+`src/metro` は v0.1 を baseline commit とした **git リポジトリ**です。
+変更はそこで commit し、`SUBMISSION.md` の方法で提出してください。
 
 ---
 
