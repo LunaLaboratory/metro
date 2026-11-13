@@ -73,7 +73,12 @@ fsck_after_exit=0
 untracked_kept=0
 [ -f keep.txt ] && untracked_kept=1
 
-echo "{\"files\":$FILES,\"add_ms\":$add_ms,\"commit_ms\":$commit_ms,\"status_ms\":$status_ms,\"fsck_ms\":$fsck_ms,\"readd_ms\":$readd_ms,\"checkout_ms\":$checkout_ms,\"worktree_files\":${worktree_files:-0},\"worktree_dirs\":${worktree_dirs:-0},\"file_fsync\":${file_fsync:-0},\"untracked_kept\":$untracked_kept,\"fsck_exit\":$fsck_after_exit}"
+# The index written by checkout must carry real stat data: a status right after
+# checkout hashes nothing. This guards the C3-E index-quality fix.
+METRO_PROFILE=1 "$BIN" status >/dev/null 2>"$ROOT/status-profile.txt"
+status_hashes=$(count_of worktree_hashes)
+
+echo "{\"files\":$FILES,\"add_ms\":$add_ms,\"commit_ms\":$commit_ms,\"status_ms\":$status_ms,\"fsck_ms\":$fsck_ms,\"readd_ms\":$readd_ms,\"checkout_ms\":$checkout_ms,\"worktree_files\":${worktree_files:-0},\"worktree_dirs\":${worktree_dirs:-0},\"file_fsync\":${file_fsync:-0},\"status_hashes\":${status_hashes:-0},\"untracked_kept\":$untracked_kept,\"fsck_exit\":$fsck_after_exit}"
 
 # Thresholds are generous and only apply to the smoke dataset (<= 2000 files).
 if [ "$FILES" -le 2000 ]; then
@@ -87,6 +92,8 @@ if [ "$FILES" -le 2000 ]; then
     [ "${worktree_files:-0}" -eq "$FILES" ] || { echo "gate: checkout wrote ${worktree_files:-0} files, expected $FILES" >&2; failed=1; }
     [ "${worktree_dirs:-0}" -eq "$used_dirs" ] || { echo "gate: checkout fsynced ${worktree_dirs:-0} dirs, expected $used_dirs" >&2; failed=1; }
     [ "${file_fsync:-0}" -eq 1 ] || { echo "gate: checkout performed ${file_fsync:-0} file fsyncs, expected 1 (index only)" >&2; failed=1; }
+    [ "${status_hashes:-1}" -eq 0 ] || { echo "gate: status after checkout hashed ${status_hashes:-?} files, expected 0" >&2; failed=1; }
+    [ "$untracked_kept" -eq 1 ] || { echo "gate: checkout removed an untracked file" >&2; failed=1; }
     [ "$untracked_kept" -eq 1 ] || { echo "gate: checkout removed an untracked file" >&2; failed=1; }
     exit "$failed"
 fi

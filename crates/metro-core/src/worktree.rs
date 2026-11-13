@@ -81,6 +81,7 @@ fn walk(root: &Path, prefix: &str, scan: &mut WorktreeScan) -> Result<(), CoreEr
             format!("{prefix}/{name}")
         };
         let metadata = fs::symlink_metadata(entry.path())?;
+        metro_storage::profile::counters::inc(metro_storage::profile::counters::WORKTREE_STATS);
         if is_reparse_point(&metadata) {
             scan.files.push((relative, metadata));
             continue;

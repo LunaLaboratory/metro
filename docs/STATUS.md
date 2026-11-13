@@ -55,6 +55,24 @@ warm の内訳（改善後）:
 
 **FS は律速ではない。** 改善前の `statx` は 200,219 回（1 ファイル 2 回）。改善後は 100,219 回（1 ファイル 1 回）で、理論下限に一致する。詳細は `docs/bench/2026-11-12-status.md`。
 
+### 3.1 checkout 直後の status（C3-E、2026-11-14）
+
+checkout が書く index に実 stat を持たせるようにしたため、checkout 直後の status は
+**hash 0 回**で判定できる（`docs/bench/2026-11-14-status-after-checkout.md`）。
+
+| 条件（100k） | wall | stat | hash |
+|---|---:|---:|---:|
+| checkout 直後 warm | 566 ms | 100,100 | **0** |
+| 10 files 変更 | 451 ms | 100,100 | **10** |
+| 10 files 削除 | 466 ms | 100,090 | **0** |
+| untracked 10 | 453 ms | 100,110 | **0** |
+| commit → checkout → status | 412 ms | 100,101 | **0** |
+
+hash は「stat が index と一致しないファイル」だけに発生する。
+
+2026-11-14 の再計測では、通常 status も cold 1,264 ms / warm 484 ms
+（`find` の対照が +7% 遅い環境）。S1 の水準を維持している。
+
 ---
 
 ## 4. 実施済みの改善（2026-11-12）

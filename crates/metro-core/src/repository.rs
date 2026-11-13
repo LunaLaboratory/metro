@@ -968,6 +968,7 @@ impl Repository {
     }
 
     fn hash_worktree_entry(&self, path: &Path, chunked: bool) -> Result<ObjectId, CoreError> {
+        profile::counters::inc(profile::counters::WORKTREE_HASHES);
         if !chunked {
             return self.hash_worktree_file(path);
         }

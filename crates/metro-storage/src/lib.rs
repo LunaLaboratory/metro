@@ -151,14 +151,18 @@ pub mod profile {
         pub const DIR_FSYNC: usize = 1;
         pub const WORKTREE_FILES: usize = 2;
         pub const WORKTREE_DIR_FSYNC: usize = 3;
+        pub const WORKTREE_STATS: usize = 4;
+        pub const WORKTREE_HASHES: usize = 5;
 
         const NAMES: [&str; TOTAL] = [
             "file_fsync",
             "dir_fsync",
             "worktree_files_written",
             "worktree_dir_fsync",
+            "worktree_stats",
+            "worktree_hashes",
         ];
-        const TOTAL: usize = 4;
+        const TOTAL: usize = 6;
 
         static COUNTERS: [AtomicU64; TOTAL] = [const { AtomicU64::new(0) }; TOTAL];
 

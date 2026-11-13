@@ -127,6 +127,7 @@ METRO_PROFILE=1 target/release/metro add . 2> profile.txt
 - **checkout**（v1 ↔ v2 の全ファイル書き換え）
   - wall time（2k で < 5 s）
   - **構造**: `worktree_files_written` = ファイル数、`worktree_dir_fsync` = ディレクトリ数、`file_fsync` = 1（index のみ）
+  - checkout 直後の `status` が **hash 0**（index に実 stat が入っている）
   - untracked file が残る
   - checkout 後の `fsck` が 0
 - 3,000 件以上は計測のみ（v0.3 目標の追跡用）
