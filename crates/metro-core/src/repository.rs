@@ -1665,8 +1665,9 @@ impl Repository {
         let index = self.read_index()?;
         let ref_state = self.ref_state()?;
         // Validate the target index (duplicates, case collisions, path rules)
-        // before touching the working tree.
-        let next_index = Index::new(
+        // before touching the working tree. The returned index is rebuilt after
+        // the writes with real stat metadata.
+        Index::new(
             target_line,
             target_head,
             target_generation,
@@ -1694,88 +1695,92 @@ impl Repository {
             if entry.mode == FileMode::Symlink {
                 return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
             }
-            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
-            target_paths.push(full.clone());
-
-            // A parent component may currently be a tracked file that the
-            // target replaces with a directory.
-            let components: Vec<&str> = entry.path.split('/').collect();
-            let mut prefix = String::new();
-            for component in &components[..components.len() - 1] {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(component);
-                let prefix_path = worktree::safe_worktree_path(&self.root, &prefix)?;
-                if let Ok(metadata) = fs::symlink_metadata(&prefix_path) {
-                    if metadata.is_file() {
-                        if target_map.contains_key(prefix.as_str()) {
-                            return Err(CoreError::InvalidPath(entry.path.clone()));
-                        }
-                        match index_map.get(prefix.as_str()) {
-                            Some(previous) => {
-                                if !force
-                                    && self
-                                        .hash_worktree_entry(&prefix_path, previous.is_chunked())?
-                                        != previous.blob_id
-                                {
-                                    return Err(CoreError::DirtyWorktree(prefix.clone()));
-                                }
-                            }
-                            None => return Err(CoreError::UntrackedConflict(prefix.clone())),
-                        }
-                    }
-                }
-            }
-
-            match fs::symlink_metadata(&full) {
-                Ok(metadata)
-                    if metadata.file_type().is_symlink()
-                        || worktree::is_reparse_point(&metadata) =>
-                {
-                    return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
-                }
-                Ok(metadata) if metadata.is_file() => {
-                    if let Some(previous) = index_map.get(entry.path.as_str()) {
-                        if !force
-                            && self.hash_worktree_entry(&full, previous.is_chunked())?
-                                != previous.blob_id
-                        {
-                            return Err(CoreError::DirtyWorktree(entry.path.clone()));
-                        }
-                    } else if self.hash_worktree_entry(&full, entry.is_chunked())? != entry.blob_id
-                    {
-                        return Err(CoreError::UntrackedConflict(entry.path.clone()));
-                    }
-                }
-                Ok(metadata) if metadata.is_dir() => {
-                    // A tracked directory becomes a file. Every path below it
-                    // must be tracked, clean, and absent from the target.
-                    for file in worktree::list_files_under(&self.root, &entry.path)? {
-                        if target_map.contains_key(file.as_str()) {
-                            return Err(CoreError::InvalidPath(entry.path.clone()));
-                        }
-                        match index_map.get(file.as_str()) {
-                            Some(previous) => {
-                                let file_path = worktree::safe_worktree_path(&self.root, &file)?;
-                                if !force
-                                    && self
-                                        .hash_worktree_entry(&file_path, previous.is_chunked())?
-                                        != previous.blob_id
-                                {
-                                    return Err(CoreError::DirtyWorktree(file));
-                                }
-                            }
-                            None => return Err(CoreError::UntrackedConflict(file)),
-                        }
-                    }
-                }
-                Ok(_) => return Err(CoreError::InvalidPath(entry.path.clone())),
-                Err(error) if worktree::is_missing(&error) => {}
-                Err(error) => return Err(error.into()),
-            }
+            target_paths.push(self.root.join(&entry.path));
         }
 
+        // Parent directories are validated once per directory (serial; about
+        // 100 directories for 100k files).
+        let path_start = profile::stamp();
+        self.validate_checkout_parents(
+            target_entries,
+            &target_map,
+            &index_map,
+            index.written_at_ns,
+            force,
+        )?;
+        profile::since(profile::CHECKOUT_PATH, path_start);
+
+        // Per-entry checks (stat, dirty detection, directory replacement) are
+        // independent. Parents are validated, so a direct join is safe.
+        let workers = self
+            .checkout_worker_count()
+            .min(target_entries.len().max(1));
+        let checks_start = profile::stamp();
+        if workers <= 1 || target_entries.len() < 64 {
+            for (entry, full) in target_entries.iter().zip(&target_paths) {
+                self.check_checkout_entry(
+                    entry,
+                    full,
+                    &target_map,
+                    &index_map,
+                    index.written_at_ns,
+                    force,
+                )?;
+            }
+        } else {
+            let chunk = target_entries.len().div_ceil(workers);
+            let mut collected: Vec<(usize, Vec<Result<(), CoreError>>)> = Vec::new();
+            let mut panic_error: Option<CoreError> = None;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (block, slice) in target_entries.chunks(chunk).enumerate() {
+                    let paths = &target_paths[block * chunk..block * chunk + slice.len()];
+                    let target_map = &target_map;
+                    let index_map = &index_map;
+                    handles.push(scope.spawn(move || -> (usize, Vec<Result<(), CoreError>>) {
+                        let mut out = Vec::with_capacity(slice.len());
+                        for (entry, full) in slice.iter().zip(paths) {
+                            out.push(self.check_checkout_entry(
+                                entry,
+                                full,
+                                target_map,
+                                index_map,
+                                index.written_at_ns,
+                                force,
+                            ));
+                        }
+                        (block, out)
+                    }));
+                }
+                for handle in handles {
+                    match handle.join() {
+                        Ok(value) => collected.push(value),
+                        Err(_) => {
+                            if panic_error.is_none() {
+                                panic_error = Some(CoreError::Config(
+                                    "checkout preflight worker panicked".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(error) = panic_error {
+                return Err(error);
+            }
+            // Report the first error in path order, not by thread completion.
+            collected.sort_by_key(|(block, _)| *block);
+            for (_, results) in collected {
+                for result in results {
+                    result?;
+                }
+            }
+        }
+        profile::since(profile::CHECKOUT_PATH, checks_start);
+
+        // Paths that exist only in the current index are deleted by checkout;
+        // they must be clean (or `force`) and must not be untracked conflicts.
+        let delete_start = profile::stamp();
         for entry in index.entries() {
             if target_map.contains_key(entry.path.as_str()) {
                 continue;
@@ -1800,7 +1805,9 @@ impl Repository {
                 Err(error) => return Err(error.into()),
             }
         }
+        profile::since(profile::CHECKOUT_PATH, delete_start);
 
+        // Refuse to discard staged changes unless forced.
         if !force {
             let head_entries = self.tree_entries_at(ref_state.head)?;
             let head_map: BTreeMap<&str, &IndexEntry> = head_entries
@@ -1844,26 +1851,17 @@ impl Repository {
             }
         }
 
-        let workers = {
-            #[cfg(feature = "fault")]
-            {
-                // Fault injectors are thread-local and not inherited by workers,
-                // so injected runs stay single-threaded and deterministic.
-                if metro_storage::fault::is_active() {
-                    1
-                } else {
-                    self.checkout_workers()
-                }
-            }
-            #[cfg(not(feature = "fault"))]
-            {
-                self.checkout_workers()
-            }
-        };
-        let workers = workers.min(target_entries.len().max(1));
+        // The index is rebuilt from the files actually written, so it carries
+        // real size/mtime/ctime values. Without that, the next `status` or
+        // checkout has to hash every file to learn it is clean.
+        let mut written_entries: Vec<Option<IndexEntry>> = vec![None; target_entries.len()];
+        let workers = self
+            .checkout_worker_count()
+            .min(target_entries.len().max(1));
         if workers <= 1 || target_entries.len() < 64 {
-            for (entry, full) in target_entries.iter().zip(&target_paths) {
-                self.write_checkout_entry(entry, full, &mut touched)?;
+            for (index, (entry, full)) in target_entries.iter().zip(&target_paths).enumerate() {
+                written_entries[index] =
+                    Some(self.write_checkout_entry(entry, full, &mut touched)?);
             }
         } else {
             // Bounded parallel writes: each entry has a unique path, so workers
@@ -1871,34 +1869,36 @@ impl Repository {
             // index is only written after every worker has joined.
             let cancelled = std::sync::atomic::AtomicBool::new(false);
             let chunk = target_entries.len().div_ceil(workers);
-            let mut collected: Vec<BTreeSet<PathBuf>> = Vec::new();
+            let mut collected: Vec<(usize, Vec<IndexEntry>, BTreeSet<PathBuf>)> = Vec::new();
             let mut error: Option<CoreError> = None;
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for (block, slice) in target_entries.chunks(chunk).enumerate() {
                     let paths = &target_paths[block * chunk..block * chunk + slice.len()];
                     let cancelled = &cancelled;
-                    handles.push(
-                        scope.spawn(move || -> Result<BTreeSet<PathBuf>, CoreError> {
+                    handles.push(scope.spawn(
+                        move || -> Result<(usize, Vec<IndexEntry>, BTreeSet<PathBuf>), CoreError> {
                             let mut local = BTreeSet::new();
+                            let mut entries = Vec::with_capacity(slice.len());
                             for (entry, full) in slice.iter().zip(paths) {
                                 if cancelled.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                if let Err(error) =
-                                    self.write_checkout_entry(entry, full, &mut local)
-                                {
-                                    cancelled.store(true, Ordering::Relaxed);
-                                    return Err(error);
+                                match self.write_checkout_entry(entry, full, &mut local) {
+                                    Ok(updated) => entries.push(updated),
+                                    Err(found) => {
+                                        cancelled.store(true, Ordering::Relaxed);
+                                        return Err(found);
+                                    }
                                 }
                             }
-                            Ok(local)
-                        }),
-                    );
+                            Ok((block, entries, local))
+                        },
+                    ));
                 }
                 for handle in handles {
                     match handle.join() {
-                        Ok(Ok(dirs)) => collected.push(dirs),
+                        Ok(Ok(value)) => collected.push(value),
                         Ok(Err(found)) => {
                             if error.is_none() {
                                 error = Some(found);
@@ -1917,7 +1917,11 @@ impl Repository {
             if let Some(error) = error {
                 return Err(error);
             }
-            for dirs in collected {
+            collected.sort_by_key(|(block, _, _)| *block);
+            for (block, entries, dirs) in collected {
+                for (offset, entry) in entries.into_iter().enumerate() {
+                    written_entries[block * chunk + offset] = Some(entry);
+                }
                 touched.extend(dirs);
             }
         }
@@ -1930,24 +1934,50 @@ impl Repository {
         }
         profile::since(profile::DIR_SYNC, sync_start);
 
-        Ok(next_index)
+        let updated: Vec<IndexEntry> = written_entries
+            .into_iter()
+            .map(|entry| {
+                entry.ok_or_else(|| {
+                    CoreError::Config("checkout did not write every entry".to_owned())
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Index::new(
+            target_line,
+            target_head,
+            target_generation,
+            now_ns(),
+            updated,
+        )
     }
 
     /// Write one destination file for `checkout`: read the object, temp+rename,
-    /// then apply the mode. `touched` collects parent directories for the
-    /// caller's batched fsync.
+    /// apply the mode, then record the resulting stat metadata.
+    ///
+    /// Returning an updated `IndexEntry` keeps the index's stat cache valid, so
+    /// the next `status` or checkout does not have to hash every file.
     fn write_checkout_entry(
         &self,
         entry: &IndexEntry,
         full: &Path,
         touched: &mut BTreeSet<PathBuf>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<IndexEntry, CoreError> {
         let read_start = profile::stamp();
         let bytes = self.blob_bytes(entry.blob_id)?;
         profile::since(profile::CHECKOUT_READ, read_start);
         metro_storage::write_worktree_file(full, &bytes, touched)?;
         apply_mode(full, entry.mode)?;
-        Ok(())
+        let metadata = fs::symlink_metadata(full)?;
+        IndexEntry::new(
+            entry.path.clone(),
+            file_mode(&metadata),
+            entry.blob_id,
+            metadata.len(),
+            metadata.modified().map(system_time_ns).unwrap_or(0),
+            metadata.created().map(system_time_ns).unwrap_or(0),
+            [0; 24],
+            entry.flags,
+        )
     }
 
     /// Workers for checkout writes. `METRO_CHECKOUT_WORKERS` overrides the add
@@ -1961,6 +1991,146 @@ impl Repository {
             }
         }
         self.worker_count()
+    }
+
+    /// Worker count after fault-injection gating. Fault injectors are
+    /// thread-local and not inherited by workers, so injected runs must stay
+    /// single-threaded to keep failures deterministic.
+    fn checkout_worker_count(&self) -> usize {
+        #[cfg(feature = "fault")]
+        {
+            if metro_storage::fault::is_active() {
+                return 1;
+            }
+        }
+        self.checkout_workers()
+    }
+
+    /// Validate every parent directory of the checkout target once.
+    ///
+    /// A parent may currently be a tracked file that the target replaces with a
+    /// directory; that case is checked here. Doing it per unique prefix keeps
+    /// the cost at O(directories) instead of O(files).
+    fn validate_checkout_parents(
+        &self,
+        target_entries: &[IndexEntry],
+        target_map: &BTreeMap<&str, &IndexEntry>,
+        index_map: &BTreeMap<&str, &IndexEntry>,
+        index_written_at: i64,
+        force: bool,
+    ) -> Result<(), CoreError> {
+        let mut validated: BTreeSet<&str> = BTreeSet::new();
+        for entry in target_entries {
+            for (offset, _) in entry.path.match_indices('/') {
+                let prefix = &entry.path[..offset];
+                if !validated.insert(prefix) {
+                    continue;
+                }
+                let prefix_path = worktree::safe_worktree_path(&self.root, prefix)?;
+                if let Ok(metadata) = fs::symlink_metadata(&prefix_path) {
+                    if metadata.is_file() {
+                        if target_map.contains_key(prefix) {
+                            return Err(CoreError::InvalidPath(entry.path.clone()));
+                        }
+                        match index_map.get(prefix) {
+                            Some(previous) => {
+                                let dirty_start = profile::stamp();
+                                let clean = force
+                                    || metadata_matches_entry(
+                                        previous,
+                                        &metadata,
+                                        index_written_at,
+                                    )
+                                    || self
+                                        .hash_worktree_entry(&prefix_path, previous.is_chunked())?
+                                        == previous.blob_id;
+                                profile::since(profile::CHECKOUT_DIRTY, dirty_start);
+                                if !clean {
+                                    return Err(CoreError::DirtyWorktree(prefix.to_owned()));
+                                }
+                            }
+                            None => return Err(CoreError::UntrackedConflict(prefix.to_owned())),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check one destination path before checkout mutates the worktree.
+    ///
+    /// Rejects symlinks/reparse points, dirty tracked files (unless `force`) and
+    /// untracked files that would be overwritten. The stat cache is consulted
+    /// before hashing, so a clean tree does not read every file.
+    fn check_checkout_entry(
+        &self,
+        entry: &IndexEntry,
+        full: &Path,
+        target_map: &BTreeMap<&str, &IndexEntry>,
+        index_map: &BTreeMap<&str, &IndexEntry>,
+        index_written_at: i64,
+        force: bool,
+    ) -> Result<(), CoreError> {
+        match fs::symlink_metadata(full) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) =>
+            {
+                Err(CoreError::SymlinkUnsupported(entry.path.clone()))
+            }
+            Ok(metadata) if metadata.is_file() => {
+                if let Some(previous) = index_map.get(entry.path.as_str()) {
+                    let dirty_start = profile::stamp();
+                    let clean = force
+                        || metadata_matches_entry(previous, &metadata, index_written_at)
+                        || self.hash_worktree_entry(full, previous.is_chunked())?
+                            == previous.blob_id;
+                    profile::since(profile::CHECKOUT_DIRTY, dirty_start);
+                    if clean {
+                        Ok(())
+                    } else {
+                        Err(CoreError::DirtyWorktree(entry.path.clone()))
+                    }
+                } else {
+                    let dirty_start = profile::stamp();
+                    let matches =
+                        self.hash_worktree_entry(full, entry.is_chunked())? == entry.blob_id;
+                    profile::since(profile::CHECKOUT_DIRTY, dirty_start);
+                    if matches {
+                        Ok(())
+                    } else {
+                        Err(CoreError::UntrackedConflict(entry.path.clone()))
+                    }
+                }
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                // A tracked directory becomes a file. Every path below it must
+                // be tracked, clean, and absent from the target.
+                let dirty_start = profile::stamp();
+                for file in worktree::list_files_under(&self.root, &entry.path)? {
+                    if target_map.contains_key(file.as_str()) {
+                        return Err(CoreError::InvalidPath(entry.path.clone()));
+                    }
+                    match index_map.get(file.as_str()) {
+                        Some(previous) => {
+                            let file_path = worktree::safe_worktree_path(&self.root, &file)?;
+                            let clean = force
+                                || self.hash_worktree_entry(&file_path, previous.is_chunked())?
+                                    == previous.blob_id;
+                            if !clean {
+                                return Err(CoreError::DirtyWorktree(file));
+                            }
+                        }
+                        None => return Err(CoreError::UntrackedConflict(file)),
+                    }
+                }
+                profile::since(profile::CHECKOUT_DIRTY, dirty_start);
+                Ok(())
+            }
+            Ok(_) => Err(CoreError::InvalidPath(entry.path.clone())),
+            Err(error) if worktree::is_missing(&error) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     // ----------------------------------------------------------------- reset

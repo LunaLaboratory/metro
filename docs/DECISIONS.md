@@ -205,6 +205,11 @@
 - 失う保証: checkout 中断時に worktree が「全ファイル旧」または「全ファイル新」になること。部分更新を許容する。
 - 再検討: checkout 全体の atomicity が必要になったら journal / transaction marker を導入する（`docs/STATUS.md` ではなく本決議の下で設計）。
 - **並列化（2026-11-14、C3-B）**: 書き込み（object read → temp → rename → chmod）は `METRO_CHECKOUT_WORKERS`（既定は `METRO_WORKERS` と同じ）で並列化する。パスは一意なので競合しない。**全 worker の完了 → dir fsync → index** の順序は変えない。fault injector 使用時は thread-local の都合で単一 worker に固定する。
+- **preflight（2026-11-14、C3-E）**:
+  - 親ディレクトリの検証はディレクトリ単位で 1 回（100k で約 50 万 stat → 10 万 + 100）。
+  - 対象エントリの stat / dirty 検査は並列化する（読み取りのみ。エラーはパス順で最初）。
+  - **index は書き込み後の stat で再構築する**。tree の entry をそのまま使うと mtime/size が 0 になり、次の status / checkout が全ファイルを hash してしまう。
+  - 結果: 100k 5.59 → 3.87 s、preflight 1.56 → 0.14 s、非 force の dirty 28.4 s（累積）→ 0.03 s。
 
 ---
 

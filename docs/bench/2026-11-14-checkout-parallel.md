@@ -77,3 +77,52 @@ index atomic write（呼び出し側）
 2. rename/chmod の削減（同一 mode の省略、rename の一括化）。
 3. 書き込み先のディレクトリ分散（現状は 100 dirs で足りている）。
 4. checkout 全体の journal（D16 の再検討事項）。
+
+---
+
+## 6. preflight の最適化（C3-E、同日）
+
+C3-B 後の 100k w16 は preflight 1.56 s（wall の 28%）だった。内訳を追加して分解した。
+
+| 段階 | 内容 | 100k w16（最適化前） |
+|---|---|---:|
+| checkout.path | パス検証 + 対象 stat | 1.50 s |
+| checkout.dirty | dirty 検査（hash） | 0.002 s |
+
+dirty は `--force` でなかったためほぼ 0。**path が支配的**だったので、以下の順で削った。
+
+1. **親ディレクトリの検証をディレクトリ単位に**（E1/E2）
+   - 従来は 1 ファイルごとに `safe_worktree_path` がパス成分を stat し、
+     さらに親 prefix を再検証していた（100k で約 50 万 stat）。
+   - 親 prefix を `BTreeSet<&str>` で一意化し、ディレクトリごとに 1 回だけ検証。
+   - 検証済みの親には `root.join` で直接アクセスする。
+2. **対象エントリの検査を並列化**（E2）
+   - 親検証の後、`symlink_metadata` + dirty 検査 + ディレクトリ置換検査を
+     `METRO_CHECKOUT_WORKERS` で並列に実行（読み取りのみ、書き込みなし）。
+   - エラーは**パス順で最初のもの**を返す（スレッドの完了順に依存しない）。
+3. **checkout が書く index に stat 情報を入れる**（E3）
+   - 従来は tree の entry をそのまま index にしていたため `mtime/size` が 0 で、
+     次の status / checkout が全ファイルを hash していた。
+   - 書き込み後に `symlink_metadata` を取り、`IndexEntry` を作り直す。
+
+### 結果
+
+| 指標 | C3-B | C3-E | 目標 |
+|---|---:|---:|---:|
+| checkout 100k（w16） | 5.59 s | **3.87 s** | < 4.5 s |
+| preflight 100k（w16） | 1.56 s | **0.14 s** | < 0.6 s |
+| checkout 10k（w16） | 549 ms | **455 ms** | < 450 ms |
+| 非 force `checkout HEAD`（100k、clean） | preflight 2.18 s / dirty 28.4 s | **preflight 0.26 s / dirty 0.03 s** | — |
+
+- index に stat が入ったことで、**checkout 直後の status も hash なし**で判定できる。
+- 2k の perf gate は 82 ms 前後を維持（`worktree_files=2000`、`worktree_dirs=20`、`file_fsync=1`）。
+- 検証: Windows/WSL tests、`--features fault`（process_crash 4）、checkout_fsync 4、
+  worker 不変テスト、100k 実行後の内容 / status / fsck。
+
+### 不変条件（並列 preflight でも維持）
+
+1. preflight は worktree を書き換えない（stat / hash のみ）。
+2. worker は index を変更しない。統合は coordinator（単一スレッド）。
+3. target path の一意性は `Index::new` の検証で担保。
+4. いずれかの検査が失敗したら書き込みフェーズへ進まない。
+5. 全 worker の join → dir fsync → index atomic write の順序は不変。

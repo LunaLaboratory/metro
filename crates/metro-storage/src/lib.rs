@@ -58,7 +58,9 @@ pub mod profile {
     pub const CHECKOUT_READ: usize = 20;
     pub const CHECKOUT_INDEX: usize = 21;
     pub const WRITE_DATA: usize = 22;
-    pub const TOTAL: usize = 23;
+    pub const CHECKOUT_PATH: usize = 23;
+    pub const CHECKOUT_DIRTY: usize = 24;
+    pub const TOTAL: usize = 25;
 
     const NAMES: [&str; TOTAL] = [
         "write.encode",
@@ -84,6 +86,8 @@ pub mod profile {
         "checkout.read",
         "checkout.index",
         "write.data",
+        "checkout.path",
+        "checkout.dirty",
     ];
 
     static ENABLED: AtomicU8 = AtomicU8::new(0);

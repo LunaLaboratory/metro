@@ -157,6 +157,7 @@ v0.1 は **Single Writer / Multiple Reader**。
 - worktree は**派生ビュー**であり、リポジトリの正本は object / index / ref。checkout のファイル書き込みに per-file の fsync は行わない。
 - 順序: 全ファイルを temp → rename → **触れたディレクトリを 1 回ずつ fsync** → **index を atomic write**。
 - 並列化（`METRO_CHECKOUT_WORKERS`）しても順序は同じ。**全 worker の完了を待ってから** dir fsync と index 書き込みを行う。
+- 書き込む index は、**書き込み後の stat（size / mtime / ctime / mode）で再構築**する。これにより checkout 直後の `status` が全ファイルを hash せずに済む。
 - 途中でクラッシュした場合、worktree は部分的に更新され、index は更新前のまま。`status` が差分として報告し、再実行した `checkout` が修復する。**リポジトリの object / ref は壊れない。**
 - untracked file は書き込み対象にも削除対象にもならない。
 - 個々のファイル置換は atomic（temp + rename）。checkout 全体の atomicity は保証しない（journal は未実装）。

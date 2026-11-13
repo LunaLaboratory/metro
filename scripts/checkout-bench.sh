@@ -106,8 +106,10 @@ for n in $SIZES; do
         write=$(profile_line "$out/$tag.txt" write.data)
         read=$(profile_line "$out/$tag.txt" checkout.read)
         pre=$(profile_line "$out/$tag.txt" checkout.preflight)
-        echo "CHECKOUT n=$n tag=$tag workers=${workers:-default} wall_ms=$ms write=$write file_sync=$fsync dir_sync=$dirsync read=$read preflight=$pre"
-        echo "{\"n\":$n,\"tag\":\"$tag\",\"workers\":\"${workers:-default}\",\"wall_ms\":$ms,\"write_s\":\"$write\",\"file_sync_s\":\"$fsync\",\"dir_sync_s\":\"$dirsync\",\"read_s\":\"$read\",\"preflight_s\":\"$pre\"}" >> "$ROOT/results.jsonl"
+        path=$(profile_line "$out/$tag.txt" checkout.path)
+        dirty=$(profile_line "$out/$tag.txt" checkout.dirty)
+        echo "CHECKOUT n=$n tag=$tag workers=${workers:-default} wall_ms=$ms preflight=$pre path=$path dirty=$dirty write=$write file_sync=$fsync dir_sync=$dirsync read=$read"
+        echo "{\"n\":$n,\"tag\":\"$tag\",\"workers\":\"${workers:-default}\",\"wall_ms\":$ms,\"preflight_s\":\"$pre\",\"path_s\":\"$path\",\"dirty_s\":\"$dirty\",\"write_s\":\"$write\",\"file_sync_s\":\"$fsync\",\"dir_sync_s\":\"$dirsync\",\"read_s\":\"$read\"}" >> "$ROOT/results.jsonl"
     }
 
     if [ -n "${CHECKOUT_WORKERS:-}" ]; then

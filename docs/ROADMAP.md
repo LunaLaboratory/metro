@@ -225,6 +225,11 @@
 | C3-B | bounded parallel write | object read + temp write + rename の並列化。**実装済み（`METRO_CHECKOUT_WORKERS`）** |
 | C3-C | worker scaling | 1/2/4/8/16 の 10k / 100k 比較。**計測済み** |
 | C3-D | 障害注入・耐久性再検証 | 並列化後も C2 の保証を維持。**fault 実行時は単一 worker に固定して検証** |
+| C3-E1 | preflight の段階計測 | `checkout.path` / `checkout.dirty` を追加。**完了** |
+| C3-E2 | 独立処理の並列化 | 親検証をディレクトリ単位化 + 対象検査を並列化。**完了** |
+| C3-E3 | 結果統合と index stat cache | パス順で最初のエラー、書き込み後の stat で index を再構築。**完了** |
+| C3-E4 | worker scaling | 100k w16 で preflight 1.56 s → 0.14 s。**計測済み** |
+| C3-E5 | 障害注入・Windows/WSL 検証 | fault 時は単一 worker、workspace tests / process_crash / checkout_fsync。**完了** |
 | C4 | 障害注入 | checkout 中断後に index が旧版、再実行で復旧。**実装済み（process_crash）** |
 
 決定: `DECISIONS.md` D16（worktree は派生ビュー、per-file fsync なし、dir fsync は index より前）。
