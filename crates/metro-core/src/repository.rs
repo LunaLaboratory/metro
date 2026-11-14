@@ -333,7 +333,8 @@ impl Repository {
                 generation,
             },
         )?;
-        let index = self.rebuild_index(source_head, generation)?;
+        let mut index = self.rebuild_index(source_head, generation)?;
+        index.line_id = id;
         index.write(&self.lines.line_dir(id).join("index"))?;
         let parent = if source_head.is_zero() {
             String::new()
@@ -2632,6 +2633,10 @@ impl Repository {
             fs::remove_file(path)?;
             count += 1;
         }
+        for path in worktree::list_worktree_temp_files(&self.root)? {
+            fs::remove_file(path)?;
+            count += 1;
+        }
         Ok(count)
     }
 
@@ -3232,6 +3237,49 @@ mod tests {
         assert_eq!(central.line_id(), central.central_line_id());
         central.change_line("feature", false).unwrap();
         assert!(dir.0.join("b.txt").is_file());
+    }
+
+    #[test]
+    fn prune_temp_files_removes_checkout_temps_but_not_user_tmp() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let temp = format!("{}1-1.tmp", metro_storage::WORKTREE_TEMP_PREFIX);
+        fs::write(dir.0.join(&temp), b"partial").unwrap();
+        fs::write(dir.0.join("user.tmp"), b"keep").unwrap();
+
+        // The reserved prefix is invisible to status, so an interrupted
+        // checkout never shows up as an untracked file.
+        let untracked = repo.status().unwrap().untracked;
+        assert!(
+            !untracked
+                .iter()
+                .any(|entry| entry.starts_with(".metro-tmp-")),
+            "temp file leaked into status: {untracked:?}"
+        );
+        assert!(untracked.contains(&"user.tmp".to_owned()));
+
+        assert_eq!(repo.prune_temp_files().unwrap(), 1);
+        assert!(!dir.0.join(&temp).exists());
+        assert!(dir.0.join("user.tmp").exists(), "user file was removed");
+    }
+
+    #[test]
+    fn add_line_writes_an_index_for_the_new_line() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let meta = repo.add_line("feature", None).unwrap();
+
+        // The forked index must name the new line, not the line it was created
+        // from; otherwise `fsck --all-lines` reports a mismatch.
+        let report = repo.fsck_all_lines().unwrap();
+        assert!(report.ok(), "fsck errors: {:?}", report.errors);
+        let feature = repo
+            .select_line(LineId::from_hex(&meta.id).unwrap())
+            .unwrap();
+        assert_eq!(feature.read_index().unwrap().line_id.to_hex(), meta.id);
     }
 
     #[test]

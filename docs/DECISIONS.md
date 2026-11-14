@@ -211,6 +211,38 @@
   - **index は書き込み後の stat で再構築する**。tree の entry をそのまま使うと mtime/size が 0 になり、次の status / checkout が全ファイルを hash してしまう。
   - 結果: 100k 5.59 → 3.87 s、preflight 1.56 → 0.14 s、非 force の dirty 28.4 s（累積）→ 0.03 s。
 
+### D17. 検証・採点システム v2（決定済み 2026-11-14）
+
+- 背景: v0.1 line task の旧採点は CLI の振る舞い 58 項目だけで、外部提出に 100 / 100 を付けた。
+  しかし同じ実装で `tag -d ../config.toml` が `.metro/config.toml` を削除し、
+  `close central` / `end central` が central を破壊し、`end --reason` が読めない
+  tombstone を書くことを実測で確認した。欠陥クラスに対する検出感度は 0 だった。
+- **決定**:
+  - 採点を L0 契約 / L1 振る舞い / L2 敵対的・データ保護 / L3 不変条件 / L4 クラッシュの
+    5 層に分ける（100 点）。L2 の critical 違反は合計を 55 で頭打ちにする。
+  - 検査は公開 CLI のみ。JSON・`fsck --all-lines`・名前検証・fork 元の記録を v2 の契約に加える。
+  - grader 自身の感度を mutant shim で測る（`verify/selftest`）。参照実装 100、
+    全 mutant が指定検査で失点することを CI 条件にする。
+  - 性能・耐久性（syscall 形状・crash・EIO）は候補課題の外なので
+    `v0.3-storage` spec に分離し、自プロジェクトのゲートとして回す。
+- 維持する保証: 観測可能な CLI の振る舞いだけを採点する（`.metro/tags` か `refs/tags` かは問わない）。
+- 失う保証: v1 と v2 の点数の直接比較。過去の提出は v1 の点数を維持し、v2 は参考値として併記する。
+- 実装: `projects/software/metro/verify/`、方針は `docs/GRADING.md`。
+
+### D18. worktree 一時ファイルの名前と後始末（D16 の補足、2026-11-14）
+
+- 背景: checkout は「temp → rename」で書くが、temp を対象ディレクトリに `<pid>-<n>.tmp`
+  で作っていた。`change` 中の SIGKILL で worktree に temp が残り、`status` が untracked
+  として表示し、非 force の再実行が dirty 判定で止まることを検証で発見した。
+- **決定**:
+  - worktree の temp は予約接頭辞 `.metro-tmp-` を付ける。walk は `.metro*` を無視するため
+    `status` に出ない。
+  - `fsck --prune-temp` が `.metro` と worktree の両方から `.metro-tmp-*` を削除する。
+    ユーザーの `*.tmp` は削除しない。
+  - D16 の「全ファイル書き込み → ディレクトリ fsync → index」の順序は変えない。
+- 検証: `process_crash` の checkout 断、`v0.2-line` の crash 検査、
+  `prune_temp_files_removes_checkout_temps_but_not_user_tmp`。
+
 ---
 
 ## 5. 決議の期限

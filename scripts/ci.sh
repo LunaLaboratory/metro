@@ -16,6 +16,14 @@ cargo run --release -p metro-fuzz --locked -- 1000000
 # v0.3 performance regression gate (smoke, 2k files).
 sh scripts/perf-gate.sh 2000
 
+# Layer-aware verification: behaviour, adversarial input, invariants, crash.
+if command -v python3 >/dev/null 2>&1; then
+    sh scripts/verify.sh v0.2-line
+    sh scripts/verify.sh v0.3-storage
+else
+    echo "python3 not installed; verification specs skipped"
+fi
+
 if command -v cargo-deny >/dev/null 2>&1; then
     cargo deny check
 else

@@ -30,6 +30,11 @@ pub mod pack;
 const COMPRESSION_LEVEL: i32 = 3;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Worktree temp files use a hidden prefix that the worktree walker ignores
+/// (`is_ignored_name` skips `.metro*`). A crash can therefore leave a temp file
+/// without polluting `status`; `fsck --prune-temp` removes it.
+pub const WORKTREE_TEMP_PREFIX: &str = ".metro-tmp-";
+
 /// Optional phase timing, enabled with `METRO_PROFILE=1`.
 pub mod profile {
     use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -799,7 +804,8 @@ pub fn write_worktree_file(
     fs::create_dir_all(parent)?;
     for _ in 0..100 {
         let temp = parent.join(format!(
-            "{}-{}.tmp",
+            "{}{}-{}.tmp",
+            WORKTREE_TEMP_PREFIX,
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));

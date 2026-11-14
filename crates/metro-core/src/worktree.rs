@@ -4,7 +4,7 @@
 //! what is on disk so `status`, `add`, and `checkout` can make decisions.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use metro_domain::{Blob, Object, ObjectId};
 use metro_format::{encode_object, object_id};
@@ -235,6 +235,40 @@ fn collect_temp_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(
         if file_type.is_dir() {
             collect_temp_files(&entry.path(), out)?;
         } else if file_type.is_file() && entry.file_name().to_string_lossy().ends_with(".tmp") {
+            out.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// List worktree temp files left by an interrupted checkout.
+///
+/// They use the reserved `.metro-tmp-` prefix, which the walker ignores, so
+/// `status` never reports them; only an explicit `fsck --prune-temp` removes
+/// them. A plain `*.tmp` in the worktree belongs to the user and is untouched.
+pub fn list_worktree_temp_files(root: &Path) -> Result<Vec<PathBuf>, CoreError> {
+    let mut out = Vec::new();
+    collect_worktree_temp_files(root, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn collect_worktree_temp_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type()?.is_dir() {
+            if name == ".metro" {
+                continue;
+            }
+            collect_worktree_temp_files(&entry.path(), out)?;
+        } else if name.starts_with(metro_storage::WORKTREE_TEMP_PREFIX) {
             out.push(entry.path());
         }
     }

@@ -33,4 +33,11 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # v0.3 performance regression gate (smoke, 2k files).
 wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && export CARGO_TARGET_DIR='$TargetDir' && sh scripts/perf-gate.sh 2000"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# Layer-aware verification (behaviour + adversarial + invariants + crash).
+wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && python3 verify/run.py run --spec v0.2-line --bin '$TargetDir/release/metro' --out '$TargetDir/verify-v02'"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+wsl.exe -d $Distro -e bash -lc "cd '$wslPath' && python3 verify/run.py run --spec v0.3-storage --bin '$TargetDir/release/metro' --out '$TargetDir/verify-storage'"
 exit $LASTEXITCODE
