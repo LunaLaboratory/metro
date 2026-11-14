@@ -35,6 +35,7 @@ from pathlib import Path
 
 GIT = os.environ.get("GIT_BIN", "git")
 METRO = os.environ.get("METRO_BIN", "/home/nekomakura/metro-target/release/metro")
+EXTRA_ENV: dict[str, str] = {}
 
 
 class Recorder:
@@ -52,6 +53,15 @@ class Recorder:
 
 def run(binary: str, repo: Path, args: list[str], *, timeout: float = 3600):
     started = time.perf_counter()
+    env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "TZ": "UTC",
+        "GIT_TERMINAL_PROMPT": "0",
+        "METRO_USER_NAME": "bench",
+        "METRO_USER_EMAIL": "bench@example.com",
+        **EXTRA_ENV,
+    }
     try:
         completed = subprocess.run(
             [binary, *args],
@@ -61,14 +71,7 @@ def run(binary: str, repo: Path, args: list[str], *, timeout: float = 3600):
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env={
-                **os.environ,
-                "LC_ALL": "C",
-                "TZ": "UTC",
-                "GIT_TERMINAL_PROMPT": "0",
-                "METRO_USER_NAME": "bench",
-                "METRO_USER_EMAIL": "bench@example.com",
-            },
+            env=env,
         )
         return (
             time.perf_counter() - started,
@@ -108,6 +111,23 @@ def modify_dataset(repo: Path, files: int, dirs: int = 100) -> None:
         )
 
 
+def write_dataset_large(repo: Path, files: int, mebibytes: int = 2) -> None:
+    import random
+
+    repo.mkdir(exist_ok=True)
+    for index in range(files):
+        payload = random.Random(index).randbytes(mebibytes * 1024 * 1024)
+        (repo / f"f{index}.bin").write_bytes(payload)
+
+
+def modify_dataset_large(repo: Path, files: int, mebibytes: int = 2) -> None:
+    import random
+
+    for index in range(files):
+        payload = random.Random(index + 10_000).randbytes(mebibytes * 1024 * 1024)
+        (repo / f"f{index}.bin").write_bytes(payload)
+
+
 def du(path: Path, allocated: bool) -> int:
     if not path.exists():
         return 0
@@ -128,7 +148,7 @@ class GitAdapter:
     binary = GIT
 
     def modes(self) -> list[str]:
-        return ["default", "fsync-all"]
+        return ["default", "committed", "fsync-all"]
 
     def size_path(self, repo: Path) -> Path:
         return repo / ".git"
@@ -142,6 +162,8 @@ class GitAdapter:
         subprocess.run([GIT, "config", "gc.auto", "0"], cwd=repo, check=True)
         if mode == "fsync-all":
             subprocess.run([GIT, "config", "core.fsync", "all"], cwd=repo, check=True)
+        elif mode == "committed":
+            subprocess.run([GIT, "config", "core.fsync", "committed"], cwd=repo, check=True)
         else:
             subprocess.run([GIT, "config", "--unset", "core.fsync"], cwd=repo, check=False)
 
@@ -247,14 +269,20 @@ def run_case(
     mode: str,
     repeat: int,
     timeout: float,
+    *,
+    dataset: str = "small",
+    warm_add: bool = False,
 ) -> None:
     repo = root / f"{adapter.name}-n{n}-{mode}-r{repeat}"
     adapter.init(repo, mode)
-    write_dataset(repo, n)
+    if dataset == "large":
+        write_dataset_large(repo, n)
+    else:
+        write_dataset(repo, n)
     common = dict(rec=rec, vcs=adapter.name, binary=adapter.binary, repo=repo, n=n, mode=mode, repeat=repeat, timeout=timeout)
 
     measure(**common, op="status_before", argv=adapter.argv("status"), is_cold=False)
-    measure(**common, op="add_initial", argv=adapter.argv("add"), is_cold=True)
+    measure(**common, op="add_initial", argv=adapter.argv("add"), is_cold=not warm_add)
     measure(**common, op="commit_initial", argv=adapter.argv("commit", "v1"), is_cold=False)
     v1 = adapter.rev(repo)
     measure(**common, op="status_clean", argv=adapter.argv("status"), is_cold=False)
@@ -266,7 +294,10 @@ def run_case(
     measure(**common, op="switch_same", argv=adapter.argv("switch_same"), is_cold=False)
     measure(**common, op="status_post", argv=adapter.argv("status"), is_cold=False)
 
-    modify_dataset(repo, n)
+    if dataset == "large":
+        modify_dataset_large(repo, n)
+    else:
+        modify_dataset(repo, n)
     measure(**common, op="status_modified", argv=adapter.argv("status"), is_cold=False)
     measure(**common, op="diff_modified", argv=adapter.argv("diff"), is_cold=False)
     measure(**common, op="add_modified", argv=adapter.argv("add"), is_cold=False)
@@ -363,7 +394,14 @@ def main() -> int:
     parser.add_argument("--out", default=None)
     parser.add_argument("--repeats", default="1000:3,10000:2,100000:1")
     parser.add_argument("--timeout", type=float, default=3600)
+    parser.add_argument("--dataset", choices=["small", "large"], default="small")
+    parser.add_argument("--warm-add", action="store_true", help="do not drop caches before add_initial")
+    parser.add_argument("--env", action="append", default=[], help="extra env KEY=VALUE (e.g. METRO_WORKERS=4)")
     args = parser.parse_args()
+
+    for item in args.env:
+        key, value = item.split("=", 1)
+        EXTRA_ENV[key] = value
 
     sizes = [int(value) for value in args.sizes.split(",") if value.strip()]
     repeats: dict[int, int] = {}
@@ -394,7 +432,17 @@ def main() -> int:
             for n in sizes:
                 for repeat in range(repeats.get(n, 1)):
                     print(f"run {adapter.name} n={n} mode={mode} repeat={repeat + 1}", flush=True)
-                    run_case(adapter, rec, root, n, mode, repeat, args.timeout)
+                    run_case(
+                        adapter,
+                        rec,
+                        root,
+                        n,
+                        mode,
+                        repeat,
+                        args.timeout,
+                        dataset=args.dataset,
+                        warm_add=args.warm_add,
+                    )
 
     summary = summarize(rec.rows)
     (out / "summary.md").write_text(summary + "\n", encoding="utf-8")
