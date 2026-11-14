@@ -14,6 +14,7 @@ SPEC = Spec(
     name="v0.3-storage",
     version="1.0.0",
     description="pack/checkout durability, syscall shape and crash recovery",
+    pass_line=90.0,
 )
 
 # ---------------------------------------------------------- L3 structure

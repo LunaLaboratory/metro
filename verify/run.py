@@ -52,7 +52,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     report = write_report(outcome, Path(args.out))
     result = outcome.score
     print(
-        f"{outcome.spec.name}: {result.total:.1f} / 100 "
+        f"{outcome.spec.name}: {result.total:.1f} / {outcome.spec.max_score:g} "
         f"({sum(1 for r in outcome.records if r.status == 'pass')} passed, "
         f"{sum(1 for r in outcome.records if r.status == 'fail')} failed, "
         f"{sum(1 for r in outcome.records if r.status == 'skip')} skipped) "
@@ -60,7 +60,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
     print(f"report: {report}")
     if result.capped:
-        print(f"critical violation: capped at 55 ({len(result.critical_failures)} checks)")
+        print(
+            f"critical violation: capped at {spec.max_score * 0.55:g} "
+            f"({len(result.critical_failures)} checks)"
+        )
+    if spec.pass_line is not None:
+        print(
+            f"pass line: {spec.pass_line:g} — "
+            f"{'PASS' if result.total >= spec.pass_line and not result.capped else 'FAIL'}"
+        )
+    if args.strict and (result.total < spec.max_score or result.capped):
+        return 1
     if args.fail_under is not None and result.total < args.fail_under:
         return 1
     return 0
@@ -83,6 +93,7 @@ def cmd_kit(args: argparse.Namespace) -> int:
     shutil.copy2(HERE / "run.py", destination / "run.py")
     version = f"{spec.name} {spec.version} kit 1\n"
     (destination / "VERSION").write_text(version, encoding="utf-8")
+    fail_under = f" --fail-under {spec.pass_line:g}" if spec.pass_line is not None else ""
     grade = f"""#!/bin/sh
 # Grade a candidate binary with the {spec.name} suite.
 #
@@ -95,7 +106,7 @@ if [ -z "$bin" ] || [ ! -x "$bin" ]; then
     echo "usage: sh grade.sh <path-to-metro-binary> [output-dir]" >&2
     exit 2
 fi
-exec python3 "$here/run.py" run --spec "{args.spec}" --bin "$bin" --out "$out"
+exec python3 "$here/run.py" run --spec "{args.spec}" --bin "$bin" --out "$out"{fail_under}
 """
     (destination / "grade.sh").write_text(grade, encoding="utf-8")
     (destination / "grade.sh").chmod(0o755)
@@ -129,6 +140,11 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--only", default=None, help="run scenarios whose id/group contains this")
     run_parser.add_argument("--timeout", type=float, default=30.0, help="per-command timeout (s)")
     run_parser.add_argument("--fail-under", type=float, default=None, help="exit 1 below this score")
+    run_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="exit 1 unless every automated point is earned",
+    )
     run_parser.set_defaults(func=cmd_run)
 
     kit = sub.add_parser("kit", parents=[common], help="assemble a candidate test kit")

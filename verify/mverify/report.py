@@ -42,13 +42,20 @@ def _markdown(outcome: Outcome) -> str:
     lines.append(f"- environment: {outcome.environment['platform']} / python {outcome.environment['python']}")
     lines.append(f"- commands: {outcome.commands} in {outcome.duration_ms / 1000:.1f}s")
     lines.append("")
-    lines.append(f"## score: {result.total:.1f} / 100")
+    lines.append(f"## score: {result.total:.1f} / {outcome.spec.max_score:g}")
     lines.append("")
+    if outcome.spec.pass_line is not None:
+        passed_line = result.total >= outcome.spec.pass_line and not result.capped
+        lines.append(
+            f"- pass line: {outcome.spec.pass_line:g} / {outcome.spec.max_score:g} — "
+            f"{'PASS' if passed_line else 'FAIL'}"
+        )
     lines.append(f"- checks: {passed} passed, {len(failed)} failed, {len(skipped)} skipped")
     lines.append(f"- weighted total before penalty: {result.raw_total:.1f}")
     if result.capped:
         lines.append(
-            f"- **critical violation: score capped at 55** ({len(result.critical_failures)} critical checks failed)"
+            f"- **critical violation: score capped at {outcome.spec.max_score * 0.55:g}** "
+            f"({len(result.critical_failures)} critical checks failed)"
         )
     if result.excluded_weight:
         lines.append(f"- skipped scenario weight: {result.excluded_weight:g}")

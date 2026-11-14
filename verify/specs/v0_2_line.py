@@ -38,6 +38,7 @@ SPEC = Spec(
     name="v0.2-line",
     version="1.0.0",
     description="v0.2 line model on top of the v0.1 baseline (CLI only)",
+    pass_line=90.0,
 )
 
 

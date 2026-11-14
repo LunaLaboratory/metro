@@ -72,6 +72,8 @@ class Spec:
     version: str
     description: str
     scenarios: list[Scenario] = field(default_factory=list)
+    max_score: float = 100.0
+    pass_line: float | None = None
 
     def scenario(
         self,

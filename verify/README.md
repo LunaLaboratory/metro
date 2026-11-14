@@ -46,10 +46,17 @@ credit by crashing the spec.
 
 Current specs:
 
-| spec | checks | weight | purpose |
-|---|---:|---:|---|
-| `v0.2-line` | ~730 | 100 | the line-model task (candidate grading) |
-| `v0.3-storage` | ~43 | 100 | our own gate: syscall shape, crash recovery, GC |
+| spec | checks | points | pass line | purpose |
+|---|---:|---:|---:|---|
+| `v0.1-base` | ~264 | 100 | 90 | v0.1 commands and worktree semantics |
+| `v0.2-line` | ~734 | 100 | 90 | the line-model task (candidate grading) |
+| `v0.2-line-extreme` | ~526 | 500 | 475 | hard gate: crash boundaries, concurrency, adversarial, scaling |
+| `v0.3-storage` | ~43 | 100 | 90 | pack / GC / checkout durability |
+
+The extreme gate is hard but not rigged: every check is an observable
+behaviour or invariant, and the reference implementation scores 500/500. There
+is no reserved, capped or unreachable score. Our CI runs all four with
+`--strict`, which requires every automated point.
 
 ## Self-test (grader sensitivity)
 

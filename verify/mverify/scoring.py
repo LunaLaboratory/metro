@@ -37,8 +37,9 @@ class Score:
     excluded_weight: float = 0.0
 
 
-def score(spec: Spec, records: Iterable[CheckRecord], *, critical_cap: float = CRITICAL_CAP) -> Score:
+def score(spec: Spec, records: Iterable[CheckRecord], *, critical_cap: float | None = None) -> Score:
     records = list(records)
+    cap = spec.max_score * 0.55 if critical_cap is None else critical_cap
     by_scenario: dict[str, list[CheckRecord]] = {}
     for record in records:
         by_scenario.setdefault(record.scenario, []).append(record)
@@ -79,7 +80,11 @@ def score(spec: Spec, records: Iterable[CheckRecord], *, critical_cap: float = C
 
     included = [item for item in scenarios if item.included]
     total_weight = sum(item.weight for item in included)
-    raw = 100.0 * sum(item.score for item in included) / total_weight if total_weight else 0.0
+    raw = (
+        spec.max_score * sum(item.score for item in included) / total_weight
+        if total_weight
+        else 0.0
+    )
 
     layers: dict[str, tuple[float, float]] = {}
     for layer in ("L0", "L1", "L2", "L3", "L4"):
@@ -88,8 +93,8 @@ def score(spec: Spec, records: Iterable[CheckRecord], *, critical_cap: float = C
         layer_score = sum(item.score for item in layer_items)
         layers[layer] = (layer_score, layer_weight)
 
-    capped = bool(critical_failures) and raw > critical_cap
-    total = min(raw, critical_cap) if critical_failures else raw
+    capped = bool(critical_failures) and raw > cap
+    total = min(raw, cap) if critical_failures else raw
     excluded = sum(item.weight for item in scenarios if not item.included)
     return Score(
         total=round(total, 2),

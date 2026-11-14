@@ -53,6 +53,34 @@
 
 ## 3. 実行方法
 
+4 つの spec がある。合計は約 1,567 チェック。
+
+| spec | チェック | 点 | 合格ライン | 用途 |
+|---|---:|---:|---:|---|
+| `v0.1-base` | 264 | 100 | 90 | v0.1 の CLI / worktree / index / 履歴 / 復旧 |
+| `v0.2-line` | 734 | 100 | 90 | line 課題の通常採点 |
+| `v0.2-line-extreme` | 526 | 500 | 475 | 関門: rename 境界の crash、同時実行、敵対的入力、スケーリング |
+| `v0.3-storage` | 43 | 100 | 90 | pack / GC / checkout の耐久性 |
+
+**満点は人為的に作らない。** 予約枠・上限・到達不能な検査は置かない。extreme は
+「正しい実装なら通るが、雑な実装は確実に落ちる」検査だけで構成し、参照実装は
+500 / 500、v0.1 は 100 / 100 を取る。合格ラインは採点キットの `grade.sh` に
+埋め込み、CI は `--strict`（全自動点）で回す。
+
+extreme の内訳:
+
+- 9 操作 × rename 境界の `SIGKILL`（commit / add / change / checkout / line add /
+  tag / close / end / gc-pack）
+- fsync EIO 注入（commit / change / checkout / line add）
+- 8 プロセス × 5 ラウンドの同時 tag、同時 line add、4 line の同時 commit
+- 名前・パスの全行列（通常 suite と同じ契約）
+- 1k / 10k のスケーリング比と構造（O(n²) の検出。絶対 ms ではなく比で判定）
+- 10k の content oracle、fsck、temp 残留
+
+```sh
+sudo python3 verify/run.py run --spec v0.2-line-extreme --bin target/release/metro --out out/ --strict
+```
+
 ```sh
 # 候補の採点（テストキットのみを渡す）
 python3 verify/run.py run --spec v0.2-line --bin /path/to/metro --out results/
