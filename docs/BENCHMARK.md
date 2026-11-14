@@ -239,3 +239,33 @@ SIZES=100000 bash scripts/checkout-bench.sh
 - worker スケーリング: `CHECKOUT_WORKERS="1 2 4 8 16"` を付けると、worker ごとに 2 ラウンド（cold）実行する。
 - 結果: `docs/bench/2026-11-12-checkout.md`。
 - `checkout`（非 force）は HEAD と index がずれていると `StagedChanges` で止まるため、ベンチは `--force` を使う。
+
+## 16. Git 対比ベースライン（対外比較）
+
+外部レポートの数値は参考値とし、metro のリポジトリ内で Git を同じ条件で測る。
+`scripts/baseline.py` は Git と metro を同一データセット・同一時計・同一 cache 方針で
+実行し、`scripts/git-baseline.py` は Git の `default` / `core.fsync=all` を複数回測る。
+
+```sh
+sudo python3 scripts/git-baseline.py --sizes 1000,10000,100000 --modes default,fsync-all
+sudo python3 scripts/baseline.py --vcs metro --sizes 1000,10000,100000
+```
+
+100k files、WSL2/ext4、cold の主結果（詳細は `docs/bench/2026-11-14-git-baseline.md`）:
+
+| 操作 | Git default | Git fsync=all | metro critical |
+|---|---:|---:|---:|
+| add（初回） | 21.33 s | 356.66 s | **57.24 s** |
+| commit | 0.336 s | 0.896 s | 0.531 s |
+| status | 0.089 s | 0.112 s | 0.472 s |
+| fsck | 0.442 s | 0.392 s | 5.006 s |
+| gc | 42.66 s | 42.98 s | **8.32 s** |
+| checkout（全書換） | 21.65 s | 24.51 s | **3.77 s** |
+
+- 耐久性を揃えた比較（metro `critical` vs Git `core.fsync=all`）では、add 6.2×、
+  checkout 6.5×、gc 5.2×、commit 1.7× で metro が速い。status 4.2×、fsck 12.8×、
+  diff（clean）58× は metro が遅い。
+- Git の既定 fsync は 100k add 21.3 秒だが、外部 QEMU 試験では電源断で 6/6 破損した
+  設定であり、metro の比較対象にはしない。
+- `add`（全変更）が 139 秒と異常に遅い原因は `Index::upsert` の per-entry
+  `retain` + 全ソート（`stage_files` が 100k 回呼ぶ O(n²)）。修正候補として記録済み。
