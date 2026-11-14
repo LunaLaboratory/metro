@@ -53,14 +53,14 @@
 
 ## 3. 実行方法
 
-4 つの spec がある。合計は約 1,567 チェック。
+4 つの spec がある。合計は約 1,659 チェック。
 
 | spec | チェック | 点 | 合格ライン | 用途 |
 |---|---:|---:|---:|---|
 | `v0.1-base` | 264 | 100 | 90 | v0.1 の CLI / worktree / index / 履歴 / 復旧 |
 | `v0.2-line` | 734 | 100 | 90 | line 課題の通常採点 |
 | `v0.2-line-extreme` | 526 | 500 | 475 | 関門: rename 境界の crash、同時実行、敵対的入力、スケーリング |
-| `v0.3-storage` | 43 | 100 | 90 | pack / GC / checkout の耐久性 |
+| `v0.3-storage` | 135 | 100 | 90 | pack / GC / 破損 / crash / chunking |
 
 **満点は人為的に作らない。** 予約枠・上限・到達不能な検査は置かない。extreme は
 「正しい実装なら通るが、雑な実装は確実に落ちる」検査だけで構成し、参照実装は
@@ -138,6 +138,10 @@ python3 verify/selftest/run_selftest.py --bin target/release/metro --out /tmp/se
 
 ## 7. 変更履歴
 
+- 2026-11-15: v0.1-base（264）と extreme（526 / 500 点）を追加。v0.3-storage を
+  135 に拡張（GC root 集合・破損・crash・chunking）。合計 1,659 チェック。
+  GC が index の staged blob を削除する不具合を検証で発見し修正
+  （`reachable_from` が blob / tree / chunklist 根を辿るように）。
 - 2026-11-14: v2 初版。734 チェック、critical cap、selftest 7 mutant、
   `v0.3-storage` 分離。`line add` の index line id 不一致と、checkout の
   一時ファイルが worktree に残る問題を検証で発見し修正。

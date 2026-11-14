@@ -4403,6 +4403,21 @@ mod tests {
     }
 
     #[test]
+    fn gc_keeps_objects_staged_in_the_index() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "one");
+        write(&dir, "orphan.txt", "orphan\n");
+        repo.stage_file("orphan.txt").unwrap();
+
+        let report = repo.gc(false).unwrap();
+        assert_eq!(report.removed, 0, "gc removed a staged blob");
+        let check = repo.fsck().unwrap();
+        assert!(check.ok(), "fsck errors: {:?}", check.errors);
+    }
+
+    #[test]
     fn gc_keeps_tombstoned_line_objects() {
         let dir = TestDir::new();
         let repo = init(&dir);

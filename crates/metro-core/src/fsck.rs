@@ -463,15 +463,40 @@ pub fn reachable_from(
     let mut reachable = BTreeSet::new();
     let mut visited = HashSet::new();
     for root in roots {
-        if !root.is_zero() {
-            walk_commit(
+        if root.is_zero() {
+            continue;
+        }
+        match store.object_type(*root) {
+            Ok(ObjectType::Commit) => walk_commit(
                 store,
                 *root,
                 max_path_bytes,
                 &mut report,
                 &mut reachable,
                 &mut visited,
-            );
+            ),
+            Ok(ObjectType::Tree) => walk_tree(
+                store,
+                *root,
+                "",
+                0,
+                max_path_bytes,
+                &mut report,
+                &mut reachable,
+                &mut visited,
+            ),
+            Ok(ObjectType::Blob) => {
+                reachable.insert(*root);
+            }
+            Ok(ObjectType::ChunkList) => {
+                reachable.insert(*root);
+                if let Ok(Object::ChunkList(list)) = store.read(*root) {
+                    for chunk in list.chunks() {
+                        reachable.insert(chunk.id);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     reachable

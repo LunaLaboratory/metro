@@ -268,4 +268,296 @@ def crash(ctx):
             ctx.skip(f"crash.gc.{name}", "gc is not supported by this binary")
 
 
+# ------------------------------------------------------------ helpers
+def pack_paths(repo):
+    return [
+        path
+        for path in repo.metro_paths()
+        if path.startswith("packs/")
+        and (path.endswith(".pack") or path.endswith(".idx") or path.endswith(".index"))
+    ]
+
+
+def central_index_path(repo):
+    return f"lines/{repo.line_id('central')}/index"
+
+
+def object_path(object_id):
+    hex_id = str(object_id).split(":")[-1]
+    return f"objects/{hex_id[:2]}/{hex_id[2:]}"
+
+
+def packed_repo(ctx, name):
+    repo = ctx.repo(name)
+    repo.commit_file("a.txt", "one\n", "one")
+    repo.commit_file("b.txt", "two\n", "two")
+    repo.commit_file("a.txt", "three\n", "three")
+    repo.ok("gc", "--pack")
+    repo.ok("gc", "--prune-packed")
+    return repo
+
+
+# ------------------------------------------------------------ L3 pack CLI
+@SPEC.scenario(
+    "pack-cli",
+    layer="L3",
+    weight=30,
+    description="gc --pack / --prune-packed / --compact contract and idempotence",
+)
+def pack_cli(ctx):
+    repo = ctx.repo("pack-cli")
+    repo.commit_file("a.txt", "one\n", "one")
+    repo.commit_file("b.txt", "two\n", "two")
+
+    dry = repo.run("gc", "--pack", "--dry-run")
+    ctx.ok("pack.dry_run.exit", dry)
+    ctx.eq("pack.dry_run.no_pack", pack_paths(repo), [])
+
+    first = repo.run("gc", "--pack")
+    ctx.ok("pack.create.exit", first)
+    ctx.check("pack.create.pack", any(path.endswith(".pack") for path in pack_paths(repo)), "no pack written")
+    ctx.check("pack.create.index", any(not path.endswith(".pack") for path in pack_paths(repo)), "no pack index")
+    packs = sorted(path for path in pack_paths(repo) if path.endswith(".pack"))
+    ctx.ok("pack.idempotent.exit", repo.run("gc", "--pack"))
+    ctx.eq("pack.idempotent.count", sorted(path for path in pack_paths(repo) if path.endswith(".pack")), packs)
+
+    ctx.eq("pack.read.log", repo.run("log", "--oneline").code, 0)
+    ctx.eq("pack.read.show", repo.run("show", "HEAD").code, 0)
+    ctx.eq("pack.read.checkout", repo.run("checkout", "--force", "HEAD").code, 0)
+    ctx.eq("pack.read.fsck", repo.run("fsck").code, 0)
+    ctx.eq("pack.read.fsck_all", repo.run("fsck", "--all-lines").code, 0)
+
+    loose_before = len(
+        [
+            p
+            for p in repo.metro_paths()
+            if p.startswith("objects/") and not p.startswith("objects/tmp/")
+        ]
+    )
+    prune = repo.run("gc", "--prune-packed")
+    ctx.ok("pack.prune.exit", prune)
+    loose_after = len(
+        [
+            p
+            for p in repo.metro_paths()
+            if p.startswith("objects/") and not p.startswith("objects/tmp/")
+        ]
+    )
+    ctx.check("pack.prune.removed", loose_after < loose_before, f"loose {loose_before} -> {loose_after}")
+    ctx.ok("pack.prune.idempotent", repo.run("gc", "--prune-packed"))
+    ctx.eq("pack.prune.fsck", repo.run("fsck").code, 0)
+    ctx.eq("pack.prune.log", repo.run("log", "--oneline").code, 0)
+
+    ctx.eq("pack.conflict.exit", repo.run("gc", "--pack", "--compact").code, 2)
+    ctx.eq("pack.compact.single.exit", repo.run("gc", "--compact").code, 0)
+    ctx.ok("pack.compact.dry_run", repo.run("gc", "--compact", "--dry-run"))
+
+
+@SPEC.scenario(
+    "gc-roots",
+    layer="L3",
+    weight=40,
+    description="GC keeps objects reachable from lines, tags and tombstones",
+)
+def gc_roots(ctx):
+    repo = ctx.repo("gc-roots")
+    repo.commit_file("a.txt", "one\n", "one")
+    c0 = repo.head()
+    ctx.ok("roots.tag.exit", repo.run("tag", "keep", c0))
+    repo.add_line("feature")
+    repo.ok("change", "feature")
+    repo.commit_file("b.txt", "feature\n", "feature")
+    c1 = repo.head()
+    ctx.ok("roots.tag_feature.exit", repo.run("tag", "feature-tag", c1))
+    repo.ok("change", "central", "--force")
+    ctx.ok("roots.end.exit", repo.run("end", "feature", "--reason", "done"))
+
+    dry = repo.run("gc", "--dry-run")
+    ctx.ok("roots.dry.exit", dry)
+    ctx.contains("roots.dry.zero", dry.out, "unreachable 0")
+
+    gc = repo.run("gc")
+    ctx.ok("roots.gc.exit", gc)
+    ctx.eq("roots.central.kept", repo.run("show", c0).code, 0)
+    ctx.eq("roots.tagged.kept", repo.run("show", c1).code, 0)
+    ctx.eq("roots.tag.list", repo.run("tag").code, 0)
+    ctx.eq("roots.fsck", repo.run("fsck", "--all-lines").code, 0, critical=True)
+    ctx.eq("roots.log", repo.run("log", "--oneline").code, 0)
+    ctx.eq("roots.status", repo.run("status", "--short").code, 0)
+
+    # An object staged but never committed is a GC root; after a mixed reset it
+    # becomes unreachable and can be removed.
+    repo.write("orphan.txt", "orphan\n")
+    repo.ok("add", "orphan.txt")
+    dry = repo.run("gc", "--dry-run")
+    ctx.ok("roots.staged.dry", dry)
+    ctx.contains("roots.staged.kept", dry.out, "unreachable 0")
+    repo.ok("reset", "--mixed", "HEAD")
+    before = len(repo.metro_paths())
+    dry = repo.run("gc", "--dry-run")
+    ctx.ok("roots.orphan.dry", dry)
+    ctx.check("roots.orphan.reported", "unreachable 1" in dry.out, dry.out[:200])
+    ctx.ok("roots.orphan.gc", repo.run("gc"))
+    after = len(repo.metro_paths())
+    ctx.check("roots.orphan.removed", after < before, f"objects {before} -> {after}")
+    ctx.eq("roots.orphan.fsck", repo.run("fsck", "--all-lines").code, 0)
+
+
+@SPEC.scenario(
+    "corruption",
+    layer="L2",
+    weight=50,
+    description="damaged pack / ref / index / object / config is detected, never a panic",
+)
+def corruption(ctx):
+    cases = []
+
+    repo = packed_repo(ctx, "corrupt-pack")
+    pack, index = next((p for p in pack_paths(repo) if p.endswith(".pack")), None), next(
+        (p for p in pack_paths(repo) if p.endswith(".idx")), None
+    )
+    if pack:
+        cases.append(("pack_truncated", repo, pack, "truncate"))
+    if index:
+        cases.append(("pack_index_garbage", repo, index, "garbage"))
+
+    deleted = packed_repo(ctx, "corrupt-pack-deleted")
+    pack = next((p for p in pack_paths(deleted) if p.endswith(".pack")), None)
+    if pack:
+        cases.append(("pack_deleted", deleted, pack, "delete"))
+
+    ref_repo = ctx.repo("corrupt-ref")
+    ref_repo.commit_file("a.txt", "one\n", "one")
+    cases.append(("ref_garbage", ref_repo, f"refs/lines/{ref_repo.line_id('central')}", "garbage"))
+    ref_deleted = ctx.repo("corrupt-ref-deleted")
+    ref_deleted.commit_file("a.txt", "one\n", "one")
+    cases.append(
+        ("ref_deleted", ref_deleted, f"refs/lines/{ref_deleted.line_id('central')}", "delete")
+    )
+
+    obj_repo = ctx.repo("corrupt-object")
+    obj_repo.commit_file("a.txt", "one\n", "one")
+    cases.append(("object_deleted", obj_repo, object_path(obj_repo.head()), "delete"))
+    obj_flipped = ctx.repo("corrupt-object-flipped")
+    obj_flipped.commit_file("a.txt", "one\n", "one")
+    cases.append(("object_flipped", obj_flipped, object_path(obj_flipped.head()), "flip"))
+
+    idx_repo = ctx.repo("corrupt-index")
+    idx_repo.commit_file("a.txt", "one\n", "one")
+    cases.append(("index_flipped", idx_repo, central_index_path(idx_repo), "flip"))
+
+    config_repo = ctx.repo("corrupt-config")
+    config_repo.commit_file("a.txt", "one\n", "one")
+    cases.append(("config_garbage", config_repo, "config.toml", "garbage"))
+
+    for label, repo, relative, damage in cases:
+        target = repo.path(".metro/" + relative)
+        try:
+            if damage == "delete":
+                target.unlink()
+            elif damage == "truncate":
+                data = target.read_bytes()
+                target.write_bytes(data[: max(1, len(data) // 3)])
+            elif damage == "flip":
+                data = bytearray(target.read_bytes())
+                if data:
+                    data[len(data) // 2] ^= 0xFF
+                target.write_bytes(bytes(data))
+            else:
+                target.write_bytes(b"garbage")
+        except OSError:
+            pass
+        fsck = repo.run("fsck")
+        ctx.check(f"corrupt.{label}.fsck", fsck.code != 0, f"fsck accepted damage (exit {fsck.code})")
+        ctx.check(
+            f"corrupt.{label}.no_panic",
+            "panicked" not in fsck.err and "RUST_BACKTRACE" not in fsck.err,
+            fsck.err[:200],
+        )
+
+    rebuild = ctx.repo("corrupt-index-rebuild")
+    rebuild.commit_file("a.txt", "one\n", "one")
+    rebuild.remove(".metro/" + central_index_path(rebuild))
+    ctx.eq("corrupt.rebuild.exit", rebuild.run("fsck", "--rebuild-index").code, 0)
+    ctx.eq("corrupt.rebuild.status", rebuild.status_short(), [])
+    ctx.eq("corrupt.rebuild.fsck", rebuild.run("fsck").code, 0)
+
+
+@SPEC.scenario(
+    "crash-gc",
+    layer="L4",
+    weight=40,
+    requires=("strace",),
+    description="SIGKILL during pack / prune / compact leaves a usable repository",
+)
+def crash_gc(ctx):
+    from mverify import sysprobe
+
+    def check_kill(label, repo, argv, inject, fsck_argv=("fsck",)):
+        result, trace = repo.run_traced(*argv, trace_name=label, inject=inject)
+        ctx.check(f"xgc.{label}.killed", result.code != 0 and sysprobe.killed(trace), f"exit {result.code}")
+        ctx.eq(f"xgc.{label}.fsck", repo.run(*fsck_argv).code, 0, critical=True)
+        ctx.ok(f"xgc.{label}.log", repo.run("log", "--oneline"))
+
+    for when in (1, 2):
+        repo = ctx.repo(f"xgc-pack-{when}")
+        repo.commit_file("a.txt", "one\n", "one")
+        repo.commit_file("a.txt", "two\n", "two")
+        check_kill(f"pack-{when}", repo, ["gc", "--pack"], f"rename:signal=KILL:when={when}")
+        ctx.ok(f"xgc.pack-{when}.retry", repo.run("gc", "--pack"))
+
+    for when in (1,):
+        repo = ctx.repo(f"xgc-prune-{when}")
+        repo.commit_file("a.txt", "one\n", "one")
+        repo.commit_file("a.txt", "two\n", "two")
+        repo.ok("gc", "--pack")
+        check_kill(f"prune-{when}", repo, ["gc", "--prune-packed"], f"unlink:signal=KILL:when={when}")
+        ctx.ok(f"xgc.prune-{when}.retry", repo.run("gc", "--prune-packed"))
+
+    for when in (1, 2):
+        repo = ctx.repo(f"xgc-compact-{when}")
+        repo.commit_file("a.txt", "one\n", "one")
+        repo.ok("gc", "--pack")
+        repo.commit_file("b.txt", "two\n", "two")
+        repo.ok("gc", "--pack")
+        check_kill(f"compact-{when}", repo, ["gc", "--compact"], f"rename:signal=KILL:when={when}")
+        ctx.ok(f"xgc.compact-{when}.retry", repo.run("gc", "--compact"))
+
+
+@SPEC.scenario(
+    "large-chunk",
+    layer="L3",
+    weight=20,
+    description="files at the chunk threshold round-trip through pack and prune",
+)
+def large_chunk(ctx):
+    import random
+
+    repo = ctx.repo("large-chunk")
+    payloads = {}
+    for index in range(3):
+        payload = random.Random(100 + index).randbytes(2 * 1024 * 1024)
+        payloads[f"big{index}.bin"] = payload
+        repo.write(f"big{index}.bin", payload)
+    repo.ok("add", ".")
+    repo.ok("commit", "-m", "large")
+
+    entries = {entry["name"]: entry for entry in repo.tree_entries(repo.commit_tree("HEAD"))}
+    for index in range(3):
+        name = f"big{index}.bin"
+        ctx.eq(f"large.tree.{index}.kind", entries[name]["kind"], "chunklist")
+    ctx.eq("large.fsck", repo.run("fsck").code, 0)
+    repo.write("big0.bin", b"changed")
+    ctx.ok("large.checkout", repo.run("checkout", "--force", "HEAD"))
+    ctx.eq("large.restore", repo.read("big0.bin"), payloads["big0.bin"])
+
+    ctx.ok("large.pack", repo.run("gc", "--pack"))
+    ctx.ok("large.prune", repo.run("gc", "--prune-packed"))
+    ctx.eq("large.pack.fsck", repo.run("fsck").code, 0)
+    ctx.ok("large.pack.checkout", repo.run("checkout", "--force", "HEAD"))
+    ctx.eq("large.pack.restore", repo.read("big1.bin"), payloads["big1.bin"])
+    ctx.eq("large.pack.fsck_all", repo.run("fsck", "--all-lines").code, 0, critical=True)
+
+
+
 
