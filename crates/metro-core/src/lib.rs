@@ -18,6 +18,7 @@ pub mod recovery;
 pub mod refs;
 pub mod repository;
 pub mod sideline;
+pub mod signing;
 pub mod tree;
 pub mod worktree;
 
@@ -32,3 +33,4 @@ pub use reachability::{Reachability, ReachabilityError, Root, RootKind, Roots};
 pub use refs::Ref;
 pub use repository::{ChangeKind, GcReport, LogEntry, Repository, Status, StatusEntry};
 pub use sideline::{PackMeta, SidelineEntry, Sidelines};
+pub use signing::{CommitVerification, GeneratedKey, KeyRecord, KeyStore};

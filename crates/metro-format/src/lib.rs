@@ -6,14 +6,16 @@
 //! `docs/FORMAT.md`. It does not touch the filesystem or compress payloads.
 
 use metro_domain::{
-    Blob, ChunkList, ChunkRef, Commit, DomainError, FileMode, Identity, LineId, Object, ObjectId,
-    ObjectType, Tree, TreeEntry, TreeEntryKind, MAX_CHUNKS, MAX_TREE_ENTRIES,
+    Blob, ChunkList, ChunkRef, Commit, CommitSignature, DomainError, FileMode, Identity, LineId,
+    Object, ObjectId, ObjectType, Tree, TreeEntry, TreeEntryKind, MAX_CHUNKS, MAX_TREE_ENTRIES,
 };
 
 pub const MAGIC: &[u8; 9] = b"METROOBJ\0";
 pub const FORMAT_VERSION: u8 = 1;
 /// Trees that contain a `Mount` entry are written with version 2.
 pub const TREE_FORMAT_VERSION: u8 = 2;
+/// Signed commits are written with version 2 (`docs/V0.2.5-SIGNING.md` §4).
+pub const COMMIT_FORMAT_VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 9 + 1 + 1 + 4;
 pub const DEFAULT_MAX_OBJECT_SIZE: u32 = 1024 * 1024 * 1024;
 pub const MAX_STRING_BYTES: u32 = 1024 * 1024;
@@ -134,11 +136,6 @@ pub fn hash_blob_stream<R: std::io::Read>(
 }
 
 pub fn encode_object(object: &Object) -> Result<Vec<u8>, FormatError> {
-    let payload = encode_payload(object);
-    let payload_len = u32::try_from(payload.len()).map_err(|_| FormatError::PayloadTooLarge {
-        len: payload.len(),
-        max: u32::MAX as usize,
-    })?;
     let version = match object {
         Object::Tree(tree)
             if tree.entries().iter().any(|entry| {
@@ -148,8 +145,14 @@ pub fn encode_object(object: &Object) -> Result<Vec<u8>, FormatError> {
             TREE_FORMAT_VERSION
         }
         Object::ChunkList(_) => TREE_FORMAT_VERSION,
+        Object::Commit(commit) if commit.signature().is_some() => COMMIT_FORMAT_VERSION,
         _ => FORMAT_VERSION,
     };
+    let payload = encode_payload(object, version);
+    let payload_len = u32::try_from(payload.len()).map_err(|_| FormatError::PayloadTooLarge {
+        len: payload.len(),
+        max: u32::MAX as usize,
+    })?;
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(MAGIC);
     out.push(object.object_type().as_u8());
@@ -176,6 +179,7 @@ pub fn decode_header(bytes: &[u8], max_object_size: u32) -> Result<ObjectHeader,
     let supported = match object_type {
         ObjectType::Tree => version == FORMAT_VERSION || version == TREE_FORMAT_VERSION,
         ObjectType::ChunkList => version == TREE_FORMAT_VERSION,
+        ObjectType::Commit => version == FORMAT_VERSION || version == COMMIT_FORMAT_VERSION,
         _ => version == FORMAT_VERSION,
     };
     if !supported {
@@ -213,19 +217,41 @@ pub fn decode_object(bytes: &[u8], max_object_size: u32) -> Result<Object, Forma
     decode_payload(header.object_type, header.version, payload)
 }
 
-fn encode_payload(object: &Object) -> Vec<u8> {
+fn encode_commit_body(writer: &mut Writer, commit: &Commit) {
+    writer.put_u32(commit.parents().len() as u32);
+    for parent in commit.parents() {
+        writer.put_object_id(*parent);
+    }
+    writer.put_object_id(commit.tree());
+    writer.put_identity(commit.author());
+    writer.put_identity(commit.committer());
+    writer.put_string(commit.message());
+    writer.put_line_id(commit.line_id());
+}
+
+/// Bytes covered by a commit signature: the unsigned commit v2 payload.
+///
+/// The signature is over `metro-sign`'s domain prefix followed by these bytes
+/// (see `docs/V0.2.5-SIGNING.md` §4). The algorithm and length fields are not
+/// covered; the object id still hashes the complete encoded object.
+pub fn commit_signing_payload(commit: &Commit) -> Vec<u8> {
+    let mut writer = Writer::default();
+    encode_commit_body(&mut writer, commit);
+    writer.into_inner()
+}
+
+fn encode_payload(object: &Object, version: u8) -> Vec<u8> {
     let mut writer = Writer::default();
     match object {
         Object::Commit(commit) => {
-            writer.put_u32(commit.parents().len() as u32);
-            for parent in commit.parents() {
-                writer.put_object_id(*parent);
+            encode_commit_body(&mut writer, commit);
+            if version >= COMMIT_FORMAT_VERSION {
+                if let Some(signature) = commit.signature() {
+                    writer.put_u8(signature.algorithm());
+                    writer.put_u16(signature.bytes().len() as u16);
+                    writer.put_bytes(signature.bytes());
+                }
             }
-            writer.put_object_id(commit.tree());
-            writer.put_identity(commit.author());
-            writer.put_identity(commit.committer());
-            writer.put_string(commit.message());
-            writer.put_line_id(commit.line_id());
         }
         Object::Tree(tree) => {
             writer.put_u32(tree.entries().len() as u32);
@@ -271,9 +297,14 @@ fn decode_payload(
             let committer = reader.read_identity()?;
             let message = reader.read_string()?;
             let line_id = reader.read_line_id()?;
-            Object::Commit(Commit::new(
-                parents, tree, author, committer, message, line_id,
-            )?)
+            let mut commit = Commit::new(parents, tree, author, committer, message, line_id)?;
+            if version >= COMMIT_FORMAT_VERSION {
+                let algorithm = reader.read_u8()?;
+                let signature_len = reader.read_u16()? as usize;
+                let signature = reader.read_bytes(signature_len)?.to_vec();
+                commit = commit.with_signature(CommitSignature::new(algorithm, signature)?)?;
+            }
+            Object::Commit(commit)
         }
         ObjectType::Tree => {
             let entry_count = reader.read_u32()? as usize;
@@ -361,6 +392,10 @@ impl Writer {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
+    fn put_u16(&mut self, value: u16) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
     fn put_i32(&mut self, value: i32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
@@ -445,6 +480,11 @@ impl<'a> Reader<'a> {
     fn read_u32(&mut self) -> Result<u32, FormatError> {
         let bytes = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn read_u16(&mut self) -> Result<u16, FormatError> {
+        let bytes = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
     }
 
     fn read_i32(&mut self) -> Result<i32, FormatError> {
@@ -608,6 +648,89 @@ mod tests {
             decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap(),
             test_commit()
         );
+    }
+
+    fn signed_commit() -> Object {
+        let Object::Commit(commit) = test_commit() else {
+            unreachable!()
+        };
+        let signed = commit
+            .with_signature(CommitSignature::ed25519([7u8; 64]))
+            .unwrap();
+        Object::Commit(signed)
+    }
+
+    #[test]
+    fn signed_commit_roundtrips_as_version_2() {
+        let raw = encode_object(&signed_commit()).unwrap();
+        assert_eq!(raw[MAGIC.len() + 1], COMMIT_FORMAT_VERSION);
+        assert_ne!(raw, encode_object(&test_commit()).unwrap());
+        let decoded = decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap();
+        assert_eq!(decoded, signed_commit());
+        let Object::Commit(commit) = decoded else {
+            unreachable!()
+        };
+        assert_eq!(commit.signature().unwrap().algorithm(), 1);
+        assert_eq!(commit.signature().unwrap().bytes(), &[7u8; 64]);
+    }
+
+    #[test]
+    fn v1_commit_decodes_without_a_signature() {
+        let raw = encode_object(&test_commit()).unwrap();
+        assert_eq!(raw[MAGIC.len() + 1], FORMAT_VERSION);
+        let Object::Commit(commit) = decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE).unwrap() else {
+            unreachable!()
+        };
+        assert!(commit.signature().is_none());
+    }
+
+    #[test]
+    fn signing_payload_covers_the_body_but_not_the_signature() {
+        let Object::Commit(commit) = test_commit() else {
+            unreachable!()
+        };
+        let body = commit_signing_payload(&commit);
+        let signed = commit
+            .with_signature(CommitSignature::ed25519([9u8; 64]))
+            .unwrap();
+        assert_eq!(commit_signing_payload(&signed), body);
+        // The unsigned payload is exactly the v2 payload minus alg/len/sig.
+        let raw = encode_object(&Object::Commit(signed)).unwrap();
+        let v2_payload = &raw[HEADER_LEN..];
+        assert_eq!(&v2_payload[..body.len()], body.as_slice());
+        assert_eq!(v2_payload.len(), body.len() + 1 + 2 + 64);
+    }
+
+    #[test]
+    fn rejects_an_unknown_signature_algorithm() {
+        let Object::Commit(commit) = signed_commit() else {
+            unreachable!()
+        };
+        let body = commit_signing_payload(&commit);
+        let mut raw = encode_object(&Object::Commit(commit)).unwrap();
+        let alg_offset = HEADER_LEN + body.len();
+        raw[alg_offset] = 9;
+        assert!(matches!(
+            decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE),
+            Err(FormatError::Domain(
+                DomainError::UnsupportedSignatureAlgorithm(9)
+            ))
+        ));
+    }
+
+    #[test]
+    fn rejects_a_truncated_signature() {
+        let Object::Commit(commit) = signed_commit() else {
+            unreachable!()
+        };
+        let body = commit_signing_payload(&commit);
+        let mut raw = encode_object(&Object::Commit(commit)).unwrap();
+        let len_offset = HEADER_LEN + body.len() + 1;
+        raw[len_offset] = 63;
+        assert!(matches!(
+            decode_object(&raw, DEFAULT_MAX_OBJECT_SIZE),
+            Err(FormatError::Domain(DomainError::InvalidSignatureLength(63)))
+        ));
     }
 
     #[test]

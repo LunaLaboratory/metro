@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use metro_domain::{
-    Blob, Commit, FileMode, Identity, LineId, Object, ObjectId, ObjectType, TreeEntryKind,
+    Blob, Commit, CommitSignature, FileMode, Identity, LineId, Object, ObjectId, ObjectType,
+    TreeEntryKind,
 };
 use metro_format::object_id;
 #[cfg(feature = "fault")]
@@ -609,6 +610,7 @@ impl Repository {
                 head,
             }],
             true,
+            None,
         )?;
         let _ = crate::audit::record(&self.metro_dir, "sideline.add", head);
         Ok(entry)
@@ -750,6 +752,7 @@ impl Repository {
             &format!("sideline merge {relative}"),
             std::slice::from_ref(&mount),
             true,
+            None,
         )?;
         let _ = crate::audit::record(&self.metro_dir, "sideline.merge", head);
         let _ = self.pack_sideline(&relative)?;
@@ -1381,13 +1384,18 @@ impl Repository {
     // ---------------------------------------------------------------- commit
 
     pub fn commit(&self, message: &str) -> Result<ObjectId, CoreError> {
-        self.commit_internal(message, &[], false)
+        self.commit_internal(message, &[], false, None)
+    }
+
+    /// Create a signed commit (commit v2) with a raw Ed25519 secret key.
+    pub fn commit_signed(&self, message: &str, secret: &[u8; 32]) -> Result<ObjectId, CoreError> {
+        self.commit_internal(message, &[], false, Some(secret))
     }
 
     /// Create a commit even when the tree is empty (used to seed an empty
     /// sideline so its Mount has a valid head).
     pub fn commit_empty(&self, message: &str) -> Result<ObjectId, CoreError> {
-        self.commit_internal(message, &[], true)
+        self.commit_internal(message, &[], true, None)
     }
 
     fn commit_internal(
@@ -1395,9 +1403,10 @@ impl Repository {
         message: &str,
         extra_mounts: &[MountEntry],
         allow_empty: bool,
+        signer: Option<&[u8; 32]>,
     ) -> Result<ObjectId, CoreError> {
         let _lock = self.lock()?;
-        self.commit_locked(message, extra_mounts, allow_empty)
+        self.commit_locked(message, extra_mounts, allow_empty, signer)
     }
 
     fn commit_locked(
@@ -1405,6 +1414,7 @@ impl Repository {
         message: &str,
         extra_mounts: &[MountEntry],
         allow_empty: bool,
+        signer: Option<&[u8; 32]>,
     ) -> Result<ObjectId, CoreError> {
         if message.trim().is_empty() {
             return Err(CoreError::EmptyCommitMessage);
@@ -1464,6 +1474,16 @@ impl Repository {
             message,
             self.line_id,
         )?;
+        let commit = match signer {
+            Some(secret) => {
+                let payload = metro_format::commit_signing_payload(&commit);
+                let signed = metro_sign::commit_message(&payload);
+                let signature = metro_sign::sign(secret, &signed)
+                    .map_err(|error| CoreError::Config(error.to_string()))?;
+                commit.with_signature(CommitSignature::ed25519(signature))?
+            }
+            None => commit,
+        };
         let commit_id = self.store.write_deferred(&Object::Commit(commit))?;
         self.verify_new_commit(commit_id, tree_id)?;
         self.store.flush_pending_dirs()?;
@@ -2208,6 +2228,7 @@ impl Repository {
             self.config.max_path_bytes,
         )?;
         crate::fsck::add_pack_problems(&mut report, &self.store)?;
+        self.add_signing_checks(&mut report, self.line_id)?;
         profile::since(profile::FSCK, start);
         Ok(report)
     }
@@ -2231,6 +2252,78 @@ impl Repository {
         Ok((lines, tags, tombstones))
     }
 
+    /// Key store rooted at this repository's `.metro/keys`.
+    pub fn key_store(&self) -> crate::signing::KeyStore {
+        crate::signing::KeyStore::new(&self.metro_dir)
+    }
+
+    /// Verify a revision's signature and policy (`HEAD` by default).
+    pub fn verify_commit(
+        &self,
+        revision: &str,
+    ) -> Result<crate::signing::CommitVerification, CoreError> {
+        let id = self.resolve_revision(revision)?;
+        crate::signing::verify_commit(&self.store, &self.key_store(), &self.root, id)
+    }
+
+    /// Verify `HEAD`, or the whole first-parent history when `all` is set.
+    pub fn verify_history(
+        &self,
+        all: bool,
+    ) -> Result<Vec<crate::signing::CommitVerification>, CoreError> {
+        let head = self.head()?;
+        if head.is_zero() {
+            return Ok(Vec::new());
+        }
+        crate::signing::verify_history(&self.store, &self.key_store(), &self.root, head, all)
+    }
+
+    /// `owners.toml` / `policy.toml` from the repository root.
+    pub fn policy(&self) -> Result<crate::signing::Policy, CoreError> {
+        crate::signing::load_policy(&self.root)
+    }
+
+    /// Report signature and policy problems for one line's HEAD.
+    fn add_signing_checks(
+        &self,
+        report: &mut crate::fsck::FsckReport,
+        line: LineId,
+    ) -> Result<(), CoreError> {
+        let reference = match RefStore::new(&self.metro_dir, line).read()? {
+            Some(reference) if !reference.head.is_zero() => reference,
+            _ => return Ok(()),
+        };
+        let policy = self.policy()?;
+        let verdict = match crate::signing::verify_commit(
+            &self.store,
+            &self.key_store(),
+            &self.root,
+            reference.head,
+        ) {
+            Ok(verdict) => verdict,
+            // A missing / non-commit HEAD is already reported by the structural
+            // checks; keep the signature check best effort.
+            Err(error) => {
+                report.error("signature", error.to_string());
+                return Ok(());
+            }
+        };
+        if let Some(error) = &verdict.error {
+            report.error("signature", format!("commit {}: {error}", verdict.commit));
+        }
+        for violation in &verdict.violations {
+            if policy.is_strict() {
+                report.error("policy", format!("commit {}: {violation}", verdict.commit));
+            } else {
+                report.warn(format!("commit {}: {violation}", verdict.commit));
+            }
+        }
+        if !verdict.signed && !policy.require_signature {
+            report.warn(format!("commit {}: unsigned commit (v1)", verdict.commit));
+        }
+        Ok(())
+    }
+
     /// Check every line, tag and tombstone in the repository.
     pub fn fsck_all_lines(&self) -> Result<crate::fsck::FsckReport, CoreError> {
         let (lines, tags, tombstones) = self.reachability_inputs()?;
@@ -2243,6 +2336,10 @@ impl Repository {
             &tombstones,
             self.config.max_path_bytes,
         )?;
+        let mut report = report;
+        for (id, _) in &lines {
+            self.add_signing_checks(&mut report, *id)?;
+        }
         profile::since(profile::FSCK, start);
         Ok(report)
     }

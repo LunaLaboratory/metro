@@ -104,9 +104,26 @@ line_id:      [u8; 16]
 
 - v0.1 は `parent_count` 0 または 1。将来の merge 用に最大 16 まで読めるが、v0.1 は 2 以上を書かない。
 - `line_id` は 128-bit。v0.1 は `central` の 1 line のみ。
-- v1 に signature / owners / policy は **含めない**。v0.2 で commit v2 を定義する。
+- v1 に signature / owners / policy は **含めない**。v0.2.5 の commit v2（§3.4a）で署名を定義する。
 - 未知の commit version は `UnsupportedCommitVersion`。
 - `message` は UTF-8。長さ上限は 1 MiB。
+
+### 3.4a Commit v2（署名、v0.2.5）
+
+版 = 2。v1 の全フィールドの後ろに次を付ける。
+
+```text
+signature_alg: u8        # 1 = Ed25519
+signature_len: u16
+signature:     [u8; signature_len]
+```
+
+- v2 は必ず署名付き。`signature_alg = 1`、`signature_len = 64`。alg 1 以外・長さ違いは拒否する。
+- 署名対象は `b"metro-commit-v2\0"` と、**alg / len / signature を除く v2 の body**
+  （v1 と同じフィールド列）を連結したバイト列。
+- ObjectId は v2 全体（署名を含む）の BLAKE3-256。署名を変えると object id も変わる。
+- `line_id` は署名対象に含める（line のすり替え防止）。
+- v1 reader は version 2 の commit を `UnsupportedVersion` で拒否する。v2 reader は v1 も読める。
 
 ### 3.5 Tree v1
 

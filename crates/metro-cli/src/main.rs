@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use metro_core::{
-    unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, LineMeta, LogEntry,
-    Repository, Status, StatusEntry,
+    unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, KeyRecord, LineMeta,
+    LogEntry, Repository, Status, StatusEntry,
 };
 use metro_domain::{Commit, LineId, Object, ObjectId};
 
@@ -32,7 +32,7 @@ options:
 commands:
   init [<dir>]
   add <path>... | add -A
-  commit -m <msg>
+  commit -m <msg> [--sign <key-id>]
   status [--short]
   log [-n <count>] [--oneline]
   diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
@@ -56,6 +56,8 @@ commands:
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
   gc [--dry-run] [--pack | --prune-packed | --compact]
+  key generate | key list | key trust <id> --owner <name> | key revoke <id>
+  verify [<rev>] [--all]
   migrate";
 
 fn main() -> ExitCode {
@@ -245,6 +247,8 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "end" => cmd_end(&global, rest),
         "tag" => cmd_tag(&global, rest),
         "gc" => cmd_gc(&global, rest),
+        "key" => cmd_key(&global, rest),
+        "verify" => cmd_verify(&global, rest),
         "migrate" => cmd_migrate(&global, rest),
         other => Err(usage(format!("unknown command: {other}"))),
     }
@@ -1051,6 +1055,250 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     Ok(EXIT_OK)
 }
 
+fn cmd_key(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--json" {
+            json = true;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    let args = filtered.as_slice();
+    let action = args
+        .first()
+        .ok_or_else(|| usage("key requires generate | list | trust | revoke"))?;
+    let mut rest = &args[1..];
+    let store = global.open()?.key_store();
+    match action.as_str() {
+        "generate" => {
+            if !rest.is_empty() {
+                return Err(usage("key generate takes no arguments"));
+            }
+            let generated = store.generate()?;
+            if json {
+                println!(
+                    "{{\"generated\":{{\"key\":{},\"public\":{},\"secret\":{}}}}}",
+                    json_string(&generated.id),
+                    json_string(&generated.public_path.display().to_string()),
+                    json_string(&generated.secret_path.display().to_string())
+                );
+            } else {
+                println!("key {}", generated.id);
+                println!("public {}", generated.public_path.display());
+                println!("secret {} (0600)", generated.secret_path.display());
+            }
+            Ok(EXIT_OK)
+        }
+        "list" => {
+            if !rest.is_empty() {
+                return Err(usage("key list takes no arguments"));
+            }
+            let keys = store.list()?;
+            if json {
+                print_keys_json(&keys);
+            } else if keys.is_empty() {
+                println!("no keys");
+            } else {
+                for key in keys {
+                    println!(
+                        "{} trusted={} revoked={} owner={}",
+                        key.id,
+                        key.trusted,
+                        key.revoked,
+                        if key.owner.is_empty() {
+                            "-"
+                        } else {
+                            key.owner.as_str()
+                        }
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "trust" => {
+            let mut id = None;
+            let mut owner = None;
+            while let Some(arg) = rest.first() {
+                match arg.as_str() {
+                    "--owner" => {
+                        owner = rest.get(1).cloned();
+                        if owner.is_none() {
+                            return Err(usage("--owner requires a name"));
+                        }
+                        rest = &rest[2..];
+                    }
+                    value if value.starts_with('-') => {
+                        return Err(usage(format!("unknown key trust option: {value}")))
+                    }
+                    value => {
+                        id = Some(value.to_owned());
+                        rest = &rest[1..];
+                    }
+                }
+            }
+            let id = id.ok_or_else(|| usage("key trust <id> --owner <name>"))?;
+            let owner = owner.ok_or_else(|| usage("key trust <id> --owner <name>"))?;
+            let key = store.trust(&id, &owner)?;
+            if json {
+                print_key_json(&key);
+            } else {
+                println!("trusted {} for {}", key.id, key.owner);
+            }
+            Ok(EXIT_OK)
+        }
+        "revoke" => {
+            let id = rest
+                .first()
+                .ok_or_else(|| usage("key revoke <id>"))?
+                .to_owned();
+            if rest.len() > 1 {
+                return Err(usage("key revoke takes one key id"));
+            }
+            let key = store.revoke(&id)?;
+            if json {
+                print_key_json(&key);
+            } else {
+                println!("revoked {}", key.id);
+            }
+            Ok(EXIT_OK)
+        }
+        other => Err(usage(format!("unknown key action: {other}"))),
+    }
+}
+
+fn print_key_json(key: &KeyRecord) {
+    println!(
+        "{{\"key\":{{\"id\":{},\"owner\":{},\"trusted\":{},\"revoked\":{}}}}}",
+        json_string(&key.id),
+        json_string(&key.owner),
+        key.trusted,
+        key.revoked
+    );
+}
+
+fn print_keys_json(keys: &[KeyRecord]) {
+    let mut out = String::from("{\"keys\":[");
+    for (position, key) in keys.iter().enumerate() {
+        if position > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"id\":{},\"owner\":{},\"trusted\":{},\"revoked\":{}}}",
+            json_string(&key.id),
+            json_string(&key.owner),
+            key.trusted,
+            key.revoked
+        ));
+    }
+    out.push_str("]}");
+    println!("{out}");
+}
+
+fn cmd_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut all = false;
+    let mut revision: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--all" => all = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown verify option: {value}")))
+            }
+            value => revision = Some(value.to_owned()),
+        }
+    }
+    if all && revision.is_some() {
+        return Err(usage("verify takes <rev> or --all, not both"));
+    }
+    let repo = global.open()?;
+    let strict = repo.policy()?.is_strict();
+    let verdicts = if all {
+        repo.verify_history(true)?
+    } else {
+        vec![repo.verify_commit(revision.as_deref().unwrap_or("HEAD"))?]
+    };
+    let errors = verdicts
+        .iter()
+        .filter(|verdict| verdict.has_errors(strict))
+        .count();
+    let warnings = verdicts
+        .iter()
+        .filter(|verdict| !verdict.is_clean() && !verdict.has_errors(strict))
+        .count();
+    if json {
+        let mut out = String::from("{\"verify\":{\"ok\":");
+        out.push_str(if errors == 0 { "true" } else { "false" });
+        out.push_str(&format!(
+            ",\"strict\":{strict},\"warnings\":{warnings},\"commits\":["
+        ));
+        for (position, verdict) in verdicts.iter().enumerate() {
+            if position > 0 {
+                out.push(',');
+            }
+            let key = verdict
+                .key_id
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
+            out.push_str(&format!(
+                "{{\"commit\":{},\"signed\":{},\"key\":{},\"trusted\":{},\"revoked\":{},\"status\":{},\"issues\":[{}]}}",
+                json_string(&verdict.commit.to_string()),
+                verdict.signed,
+                key,
+                verdict.trusted,
+                verdict.revoked,
+                json_string(if verdict.has_errors(strict) {
+                    "error"
+                } else if verdict.is_clean() {
+                    "ok"
+                } else {
+                    "warning"
+                }),
+                verdict
+                    .error
+                    .iter()
+                    .chain(verdict.violations.iter())
+                    .map(|issue| json_string(issue))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+        out.push_str("]}}");
+        println!("{out}");
+    } else {
+        for verdict in &verdicts {
+            let status = if verdict.has_errors(strict) {
+                "error"
+            } else if verdict.is_clean() {
+                "ok"
+            } else {
+                "warning"
+            };
+            let key = verdict
+                .key_id
+                .as_deref()
+                .map(|id| format!(" key {id}"))
+                .unwrap_or_default();
+            println!(
+                "{} {}{}: {} [{}]",
+                short_id(verdict.commit),
+                if verdict.signed { "signed" } else { "unsigned" },
+                key,
+                status,
+                verdict.summary()
+            );
+        }
+    }
+    if errors == 0 {
+        Ok(EXIT_OK)
+    } else {
+        Ok(EXIT_GENERAL)
+    }
+}
+
 fn cmd_migrate(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut json = global.json;
     for arg in args {
@@ -1348,6 +1596,7 @@ fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
 
 fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut message = None;
+    let mut sign: Option<String> = None;
     let mut json = global.json;
     let mut index = 0;
     while index < args.len() {
@@ -1359,6 +1608,13 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
                     return Err(usage("-m requires a message"));
                 }
             }
+            "--sign" => {
+                index += 1;
+                sign = args.get(index).cloned();
+                if sign.is_none() {
+                    return Err(usage("--sign requires a key id or secret path"));
+                }
+            }
             "--json" => json = true,
             other => return Err(usage(format!("unknown commit option: {other}"))),
         }
@@ -1366,16 +1622,52 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let message = message.ok_or_else(|| usage("commit requires -m <msg>"))?;
     let repo = global.open()?;
-    let id = repo.commit(&message)?;
+    let mut signed_by: Option<String> = None;
+    let id = if let Some(spec) = sign {
+        let store = repo.key_store();
+        let path = std::path::Path::new(&spec);
+        let (secret, key_id) = if path.is_file() {
+            let key_id = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (store.load_secret_file(path)?, key_id)
+        } else {
+            (store.load_secret(&spec)?, spec.clone())
+        };
+        signed_by = Some(key_id);
+        repo.commit_signed(&message, &secret)?
+    } else if let Some(path) = std::env::var_os("METRO_SIGNING_KEY") {
+        let path = std::path::PathBuf::from(path);
+        let store = repo.key_store();
+        let key_id = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let secret = store.load_secret_file(&path)?;
+        signed_by = Some(key_id);
+        repo.commit_signed(&message, &secret)?
+    } else {
+        repo.commit(&message)?
+    };
     let subject = message.lines().next().unwrap_or("").trim();
     if json {
+        let signed = match &signed_by {
+            Some(key) => format!("true,\"key\":{}", json_string(key)),
+            None => "false".to_owned(),
+        };
         println!(
-            "{{\"commit\":\"{}\",\"subject\":{}}}",
+            "{{\"commit\":\"{}\",\"subject\":{},\"signed\":{}}}",
             id,
-            json_string(subject)
+            json_string(subject),
+            signed
         );
     } else {
-        println!("[central {}] {subject}", short_id(id));
+        let suffix = match &signed_by {
+            Some(key) => format!(" (signed {key})"),
+            None => String::new(),
+        };
+        println!("[central {}] {subject}{suffix}", short_id(id));
     }
     Ok(EXIT_OK)
 }

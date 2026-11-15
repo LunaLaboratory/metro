@@ -5,6 +5,7 @@ members = [
     "crates/metro-format",
     "crates/metro-storage",
     "crates/metro-core",
+    "crates/metro-sign",
     "crates/metro-cli",
     "crates/metro-test-support",
     "crates/metro-fuzz",
@@ -20,6 +21,7 @@ metro-domain = { path = "crates/metro-domain" }
 metro-format = { path = "crates/metro-format" }
 metro-storage = { path = "crates/metro-storage" }
 metro-core = { path = "crates/metro-core" }
+metro-sign = { path = "crates/metro-sign" }
 metro-test-support = { path = "crates/metro-test-support" }
 blake3 = "=1.5.5"
 serde = { version = "1", features = ["derive"] }

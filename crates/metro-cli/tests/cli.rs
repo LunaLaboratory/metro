@@ -45,6 +45,15 @@ fn metro_in(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn metro_env(dir: &TestDir, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_metro"));
+    command.args(args).current_dir(dir.path());
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -577,6 +586,76 @@ fn sideline_merge_up_to_date_succeeds() {
         "{}",
         stdout(&output)
     );
+}
+
+#[test]
+fn signed_commit_and_verify() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+    let generated = metro_env(&dir, &["key", "generate"], &envs);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let text = stdout(&generated);
+    let id = text
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .strip_prefix("key ")
+        .unwrap()
+        .to_owned();
+    let trusted = metro_env(&dir, &["key", "trust", &id, "--owner", "alice"], &envs);
+    assert!(trusted.status.success(), "{}", stderr(&trusted));
+
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    let commit = metro_env(&dir, &["commit", "-m", "signed", "--sign", &id], &envs);
+    assert!(commit.status.success(), "{}", stderr(&commit));
+    assert!(stdout(&commit).contains("(signed "), "{}", stdout(&commit));
+
+    let verify = metro(&dir, &["verify"]);
+    assert!(verify.status.success(), "{}", stderr(&verify));
+    assert!(stdout(&verify).contains("signed key"));
+    let verify_json = metro(&dir, &["verify", "--json"]);
+    assert!(verify_json.status.success());
+    assert!(stdout(&verify_json).contains("\"ok\":true"));
+    let fsck = metro(&dir, &["fsck"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
+    assert!(stdout(&fsck).contains("0 error(s)"));
+}
+
+#[test]
+fn verify_reports_unsigned_commits_and_policy() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(
+        dir.path().join("policy.toml"),
+        b"[policy]\nmode = \"warn\"\nrequire_signature = true\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "unsigned"]);
+
+    let verify = metro(&dir, &["verify"]);
+    assert!(
+        verify.status.success(),
+        "warn mode must not fail: {}",
+        stderr(&verify)
+    );
+    assert!(stdout(&verify).contains("warning"), "{}", stdout(&verify));
+    assert!(stdout(&verify).contains("unsigned"), "{}", stdout(&verify));
+
+    fs::write(
+        dir.path().join("policy.toml"),
+        b"[policy]\nmode = \"strict\"\nrequire_signature = true\n",
+    )
+    .unwrap();
+    let strict = metro(&dir, &["verify"]);
+    assert!(!strict.status.success(), "strict mode must fail");
+    assert!(stdout(&strict).contains("error"), "{}", stdout(&strict));
 }
 
 #[test]

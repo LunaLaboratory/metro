@@ -18,6 +18,7 @@ SPEC_MODULES = {
     "v0.1-base": "specs.v0_1_base",
     "v0.2-line": "specs.v0_2_line",
     "v0.2-line-extreme": "specs.v0_2_line_extreme",
+    "v0.2.5-signing": "specs.v0_2_5_signing",
     "v0.3-storage": "specs.v0_3_storage",
 }
 

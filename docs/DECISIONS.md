@@ -268,6 +268,23 @@
   publish・読み取り確認してから旧 pack を退役」で削除し、到達可能 packed 0 件なら全 pack を退役する。
   100k fsck の再計測は `docs/bench/2026-11-15-fsck-stats.md`（warm）。cold は root 権限待ち。
 
+### D20. v0.2.5 署名の運用（決定済み 2026-11-15）
+
+- 背景: D10 で「remote より前に署名」と決定済み。設計は `docs/V0.2.5-SIGNING.md`。
+- **決定**:
+  - commit v2（Ed25519）を採用し、署名対象は `b"metro-commit-v2\0"` + 署名を除く body。
+    形式は `docs/FORMAT.md` §3.4a。v1 commit はそのまま読める（未署名は warning）。
+  - 鍵は `metro-sign` crate に隔離し、core は dalek に直接依存しない。
+  - key-id = BLAKE3(公開鍵) の先頭 8 バイト hex。秘密鍵は repo に置かず、
+    `~/.config/metro/keys/<id>.key`（0600）に保存する。`HOME` / `USERPROFILE` を使用。
+  - `verify` の既定は HEAD。`--all` で現在 line の履歴。policy は `warn` / `strict`。
+  - `fsck` は署名不正・未信頼・失効を error、未署名を warning とする。
+    policy が `require_signature` なら未署名は policy 違反（strict で error）。
+  - path の policy は **最長一致の prefix** 1 つを適用する（glob は v0.3 以降）。
+- 実装: `crates/metro-sign`、`crates/metro-core/src/signing.rs`、commit v2（`metro-format`）。
+- 検証: `verify/specs/v0_2_5_signing.py`（48 チェック）、core の署名テスト 5 件。
+- 未決のまま残す: N-of-M / key rotation / passphrase 保護（v0.3 以降）。
+
 ---
 
 ## 5. 決議の期限
@@ -281,6 +298,7 @@
 | v0.3 設計前 | D11, D12 |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
+| v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |
 
 ---
 

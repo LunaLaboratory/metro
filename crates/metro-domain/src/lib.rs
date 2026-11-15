@@ -379,6 +379,38 @@ fn validate_identity(identity: &Identity) -> Result<(), DomainError> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitSignature {
+    algorithm: u8,
+    bytes: Vec<u8>,
+}
+
+impl CommitSignature {
+    /// Ed25519 signatures are always 64 bytes.
+    pub fn ed25519(bytes: [u8; 64]) -> Self {
+        Self {
+            algorithm: 1,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    pub fn new(algorithm: u8, bytes: Vec<u8>) -> Result<Self, DomainError> {
+        match algorithm {
+            1 if bytes.len() == 64 => Ok(Self { algorithm, bytes }),
+            1 => Err(DomainError::InvalidSignatureLength(bytes.len())),
+            other => Err(DomainError::UnsupportedSignatureAlgorithm(other)),
+        }
+    }
+
+    pub fn algorithm(&self) -> u8 {
+        self.algorithm
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     parents: Vec<ObjectId>,
     tree: ObjectId,
@@ -386,6 +418,7 @@ pub struct Commit {
     committer: Identity,
     message: String,
     line_id: LineId,
+    signature: Option<CommitSignature>,
 }
 
 impl Commit {
@@ -416,7 +449,19 @@ impl Commit {
             committer,
             message,
             line_id,
+            signature: None,
         })
+    }
+
+    /// Attach a signature (commit v2). Rejects an empty or invalid signature.
+    pub fn with_signature(mut self, signature: CommitSignature) -> Result<Self, DomainError> {
+        let checked = CommitSignature::new(signature.algorithm, signature.bytes)?;
+        self.signature = Some(checked);
+        Ok(self)
+    }
+
+    pub fn signature(&self) -> Option<&CommitSignature> {
+        self.signature.as_ref()
     }
 
     pub fn parents(&self) -> &[ObjectId] {
@@ -505,6 +550,10 @@ impl ChunkList {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+// Commits carry identities, a message and optionally a 64-byte signature, so
+// they dominate the enum size. Boxing them would add an allocation to every
+// commit read/write for no runtime benefit.
+#[allow(clippy::large_enum_variant)]
 pub enum Object {
     Commit(Commit),
     Tree(Tree),
@@ -540,6 +589,8 @@ pub enum DomainError {
     InvalidChunkList,
     InvalidObjectIdHex,
     InvalidLineIdHex,
+    UnsupportedSignatureAlgorithm(u8),
+    InvalidSignatureLength(usize),
 }
 
 impl fmt::Display for DomainError {
@@ -566,6 +617,12 @@ impl fmt::Display for DomainError {
             Self::InvalidChunkList => f.write_str("invalid chunk list"),
             Self::InvalidObjectIdHex => f.write_str("invalid object id hex"),
             Self::InvalidLineIdHex => f.write_str("invalid line id hex"),
+            Self::UnsupportedSignatureAlgorithm(value) => {
+                write!(f, "unsupported signature algorithm: {value}")
+            }
+            Self::InvalidSignatureLength(value) => {
+                write!(f, "invalid signature length: {value}")
+            }
         }
     }
 }

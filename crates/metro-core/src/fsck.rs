@@ -36,14 +36,14 @@ impl FsckReport {
         self.errors.is_empty()
     }
 
-    fn error(&mut self, code: &str, message: impl Into<String>) {
+    pub(crate) fn error(&mut self, code: &str, message: impl Into<String>) {
         self.errors.push(FsckIssue {
             code: code.to_owned(),
             message: message.into(),
         });
     }
 
-    fn warn(&mut self, message: impl Into<String>) {
+    pub(crate) fn warn(&mut self, message: impl Into<String>) {
         self.warnings.push(message.into());
     }
 }

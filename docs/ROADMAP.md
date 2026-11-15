@@ -146,13 +146,14 @@
 
 ### v0.2.5 — 所有権・署名（任意だが推奨）
 
-設計: `docs/V0.2.5-SIGNING.md`（2026-11-08）。
+設計: `docs/V0.2.5-SIGNING.md`（2026-11-08）。**実装済み（2026-11-15、D20）**。
 
 - Ed25519 署名（commit v2）
 - key generate/list/trust/revoke
 - owners / policy（line 名でなく line ID）
 - `verify`
-- audit hash chain
+- fsck は各 line の HEAD を検査（全履歴は `verify --all`）
+- audit hash chain（次項）
 
 完了条件:
 

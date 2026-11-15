@@ -1,0 +1,16 @@
+[package]
+name = "metro-sign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+metro-domain = { workspace = true }
+blake3 = { workspace = true }
+ed25519-dalek = { version = "=2.1.1", features = ["rand_core"] }
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+# Keep the lock on an edition-2021 release: zeroize 1.9 needs Cargo's
+# edition2024 support, which MSRV 1.80 does not have.
+zeroize = "=1.8.1"
+# base64ct 1.8 also requires edition2024.
+base64ct = "=1.6.0"
