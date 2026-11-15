@@ -20,6 +20,7 @@ metro-domain = { workspace = true }
 metro-format = { workspace = true }
 metro-sign = { workspace = true }
 metro-storage = { workspace = true }
+blake3 = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 

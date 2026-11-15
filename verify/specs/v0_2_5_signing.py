@@ -161,7 +161,7 @@ def trust_and_revocation(ctx):
 @SPEC.scenario(
     "policy",
     layer="L2",
-    weight=20,
+    weight=10,
     description="owners policy: wrong signer, strict mode and unsigned commits",
 )
 def policy(ctx):
@@ -219,3 +219,44 @@ def policy(ctx):
     ctx.eq("policy.warn.exit", warned.code, 0)
     ctx.contains("policy.warn.status", warned.out, "warning")
     ctx.contains("policy.warn.unsigned", warned.out, "unsigned")
+
+
+@SPEC.scenario(
+    "audit-chain",
+    layer="L2",
+    weight=10,
+    description="audit log hash chain: tampering fails fsck, a partial tail is repaired",
+)
+def audit_chain(ctx):
+    repo = ctx.repo("audit")
+    repo.commit_file("a.txt", "one\n", "one")
+    repo.commit_file("a.txt", "two\n", "two")
+    path = ".metro/audit/log.jsonl"
+    log = repo.read_text(path)
+    ctx.check("audit.records", log.count('"hash":"') >= 2, log[:200])
+
+    clean = repo.run("fsck")
+    ctx.eq("audit.clean.exit", clean.code, 0, critical=True)
+    ctx.contains("audit.clean.no-error", clean.out, "0 error(s)")
+
+    tampered = log.replace('"action":"commit"', '"action":"tampered"', 1)
+    ctx.check("audit.tamper.changed", tampered != log, "audit record was not rewritten")
+    repo.write(path, tampered)
+    rejected = repo.run("fsck")
+    ctx.check("audit.tamper.rejected", rejected.code != 0, f"exit {rejected.code}")
+    ctx.contains("audit.tamper.message", rejected.out + rejected.err, "audit")
+
+    # Restore a clean log, then append an incomplete record: fsck warns but the
+    # next commit repairs the tail and keeps the chain valid.
+    repo.write(path, log)
+    repo.write(path, log + '{"ts":1')
+    partial = repo.run("fsck")
+    ctx.eq("audit.partial.exit", partial.code, 0)
+    ctx.contains("audit.partial.warning", partial.out, "incomplete")
+    repo.write("b.txt", "three\n")
+    repo.ok("add", "b.txt")
+    repo.ok("commit", "-m", "after partial")
+    healed = repo.run("fsck")
+    ctx.eq("audit.healed.exit", healed.code, 0, critical=True)
+    ctx.contains("audit.healed.chained", repo.read_text(path), '"hash":"')
+

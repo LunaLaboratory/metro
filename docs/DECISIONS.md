@@ -281,6 +281,9 @@
   - `fsck` は署名不正・未信頼・失効を error、未署名を warning とする。
     policy が `require_signature` なら未署名は policy 違反（strict で error）。
   - path の policy は **最長一致の prefix** 1 つを適用する（glob は v0.3 以降）。
+  - audit log は BLAKE3 ハッシュチェーン（`prev` / `hash`）を持ち、`fsck` は鎖の破れを
+    error、未完了 tail を warning とする。旧形式（`prev` / `hash` なし）は legacy prefix として読む。
+    監査ログは commit point ではないため、欠損や追加失敗で操作を止めない。
 - 実装: `crates/metro-sign`、`crates/metro-core/src/signing.rs`、commit v2（`metro-format`）。
 - 検証: `verify/specs/v0_2_5_signing.py`（48 チェック）、core の署名テスト 5 件。
 - 未決のまま残す: N-of-M / key rotation / passphrase 保護（v0.3 以降）。

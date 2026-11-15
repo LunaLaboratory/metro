@@ -125,6 +125,10 @@ fn add_file_warnings(metro_dir: &Path, report: &mut FsckReport) -> Result<(), Co
     if crate::audit::has_incomplete_tail(metro_dir) {
         report.warn("audit log has an incomplete trailing record");
     }
+    let audit = crate::audit::verify(metro_dir);
+    if let Some(first) = audit.errors.first() {
+        report.error("audit_chain", format!("audit log: {first}"));
+    }
     Ok(())
 }
 
