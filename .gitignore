@@ -1,3 +1,4 @@
 fuzz-failure.bin
 __pycache__/
 *.pyc
+bench-history/
