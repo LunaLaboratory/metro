@@ -1,6 +1,6 @@
 # CI / CD（metro）
 
-- 状態: **CI-1 / CI-2 準備済み、nightly（CI-3）定義済み。ホスティング未決定のため未稼働**
+- 状態: **CI-1 はホスティング決定待ち。CI-2 はローカルで検証済み（`sh scripts/ci.sh` rc=0）。CI-3 は定義・smoke 検証済み**
 - 関連: `scripts/ci.sh` / `scripts/nightly-bench.sh` / `.github/workflows/`
 
 ---
@@ -44,6 +44,9 @@ artifacts（bench-history）/ docs/bench（必要な時だけ手動で記録）
 - `cargo-deny` / `cargo-audit` は**必須**。未導入なら CI は失敗する（skip しない）。
 - python3 も必須（spec 実行のため）。
 - 実行環境は WSL2 + ext4 を前提とする。`/mnt/*`（9p）は対象外。
+- 検証実績（2026-11-16）: この環境で `scripts/ci.sh` が rc=0。8 spec（263 / 734 / 526 / 58 /
+  178 / 37 / 29 / 24）、cargo-deny 全項目 ok、cargo-audit 0 件。
+- nightly の smoke（2,000 files / 1 run）も `nightly-bench.sh` で完走を確認。
 
 ### 依存監査ツールの導入
 
@@ -52,12 +55,14 @@ cargo install cargo-deny --locked
 cargo install cargo-audit --locked
 ```
 
+- 検証済みバージョン（2026-11-16）: `cargo-deny 0.20.2` / `cargo-audit 0.23.0`。
+  ツールは既定ツールチェーンでビルドし、リポジトリの `rust-toolchain.toml`（1.80）とは独立に動く。
+- `cargo audit` は advisory DB と crates.io index を取得するため**ネットワークが必要**。
+  オフライン CI では DB を runner にキャッシュし、`--stale` 等の扱いを別途決める。
 - `deny.toml`: ライセンス許可リスト、`multiple-versions = "deny"`、`wildcards = "deny"`、
-  advisory の vulnerability は deny、unmaintained は warn。
-- `cargo audit` は RustSec の脆弱性を検査する。ネットワーク / advisory DB に依存するため、
-  失敗時は DB の更新状況も確認する。
-- ツールのバージョンは runner に固定する（`cargo install --locked`）。CI の再現性のため、
-  導入したバージョンを `docs/CI.md` か runner のセットアップ記録に残す。
+  `allow-wildcard-paths`、`unmaintained = "workspace"`。`syn` / `windows-sys` の重複は
+  依存スタック由来のため skip している（理由を deny.toml にコメント）。
+- ワークスペース crate は未公開（`publish = false`）のため `[licenses] private = { ignore = true }`。
 
 ## 3. self-hosted runner の設計（CI-1）
 
@@ -108,6 +113,8 @@ sudo env PATH="$PATH" MODE=cold FILES=100000 REPEATS=3 \
 - `scripts/bench-compare.py` は直近 7 run の中央値と比較し、`--threshold`（既定 20%）を超える
   劣化を警告する。`--fail` を付けた場合だけ失敗扱い（単発のノイズで nightly を落とさない）。
 - **cold と warm を混ぜない**: `MODE=warm` は非 root、`MODE=cold` は root を強制する。
+  `baseline.py` は cold 対象の op 名を常に `cold` と表示するが、非 root では実際には
+  `drop_caches` しない（= warm）。履歴ディレクトリを mode 別に分けているため比較は混ざらない。
 - 100k は 1 run でも数分かかる。nightly は `REPEATS=3` を既定にし、中央値で比較する。
 - `docs/bench/` への記録は、意味のある変化があったときだけ手動で行う（nightly の全履歴は artifact）。
 
