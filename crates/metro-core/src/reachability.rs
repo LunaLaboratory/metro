@@ -30,6 +30,7 @@ pub enum RootKind {
     IndexNext,
     Tag,
     Tombstone,
+    Pin,
 }
 
 /// A root object and where it came from.
@@ -236,13 +237,20 @@ fn add_index_roots(
 /// Tags and tombstones are roots regardless of their object type. `fsck`
 /// additionally enforces that they point at commits; `gc` must stay
 /// conservative even when that check fails.
-pub fn meta_roots(tags: &[(String, ObjectId)], tombstones: &[(String, ObjectId)]) -> Roots {
+pub fn meta_roots(
+    tags: &[(String, ObjectId)],
+    tombstones: &[(String, ObjectId)],
+    pins: &[(String, ObjectId)],
+) -> Roots {
     let mut roots = Roots::default();
     for (name, head) in tags {
         roots.push(*head, RootKind::Tag, format!("tag {name}"));
     }
     for (name, head) in tombstones {
         roots.push(*head, RootKind::Tombstone, format!("tombstone {name}"));
+    }
+    for (name, id) in pins {
+        roots.push(*id, RootKind::Pin, format!("pin {name}"));
     }
     roots
 }
@@ -254,6 +262,7 @@ pub fn analyze(
     lines: &[(LineId, String)],
     tags: &[(String, ObjectId)],
     tombstones: &[(String, ObjectId)],
+    pins: &[(String, ObjectId)],
     max_path_bytes: usize,
 ) -> Reachability {
     let mut roots = Roots::default();
@@ -262,7 +271,7 @@ pub fn analyze(
         roots.entries.extend(snapshot.roots.entries);
         roots.errors.extend(snapshot.roots.errors);
     }
-    let meta = meta_roots(tags, tombstones);
+    let meta = meta_roots(tags, tombstones, pins);
     roots.entries.extend(meta.entries);
     roots.errors.extend(meta.errors);
     walk(store, &roots, max_path_bytes)
@@ -536,13 +545,14 @@ mod tests {
     }
 
     fn analyze_repo(repo: &Repository) -> Reachability {
-        let (lines, tags, tombstones) = repo.reachability_inputs().unwrap();
+        let (lines, tags, tombstones, pins) = repo.reachability_inputs().unwrap();
         analyze(
             repo.store(),
             repo.metro_dir(),
             &lines,
             &tags,
             &tombstones,
+            &pins,
             repo.config().max_path_bytes,
         )
     }

@@ -23,6 +23,7 @@ SPEC_MODULES = {
     "v0.3-merge": "specs.v0_3_merge",
     "v0.3-remote": "specs.v0_3_remote",
     "v0.3-reset": "specs.v0_3_reset",
+    "v0.3-view": "specs.v0_3_view",
 }
 
 

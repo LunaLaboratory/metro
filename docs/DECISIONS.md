@@ -182,6 +182,27 @@
 - 実装: `Repository::reset_hard`、CLI `reset --hard <rev>`。検証: `verify/specs/v0_3_reset.py`
   （24 チェック、SIGKILL を含む）。
 
+### D22. view / pinned（決定済み 2026-11-16）
+
+- **view = sparse materialization**。worktree に出す tracked path の範囲だけを管理し、
+  HEAD / index / 履歴 / ref は変更しない。
+  - `view 外` の tracked file は「未 materialize」として status の削除判定から除外する。
+    index は全ツリーのまま削らない。staged（HEAD vs index）は全件表示する。
+  - view 切替は既存ファイルを削除しない。untracked / ignored は常に保持する。
+  - `view apply` は view 内で存在しないファイルだけを materialize し、既存（dirty 含む）は上書きしない。
+    `view clear` は全 tracked の欠損を materialize する。
+  - checkout / reset --hard は view 外を書かず、view 外の削除もしない（index は全件保持）。
+    merge は merge 中の view 変更を拒否し、conflict path は view に含めてから解決する。
+  - 定義は `.metro/views/<name>.toml` + `.metro/view`。atomic replace、正規化、重複除去、
+    空集合拒否。壊れた定義・有効 view の欠落はエラーにして操作を中止する。
+- **pinned = GC 保持根**。commit / tree / blob / chunklist を指す不変の名前付きポインタ。
+  - 保存先 `.metro/pins.toml`。名前の重複・参照先の不在はエラー。初期実装では参照先を変更しない。
+  - `reachability::meta_roots` に `RootKind::Pin` として統合し、専用の走査を作らない。
+  - 参照先が欠落した pin は **GC fail closed**。pin 操作と GC は repo-wide lock で直列化する。
+  - remote tracking ref とは独立。fetch / pull / push で自動更新しない。
+- 実装: `crates/metro-core/src/view.rs` / `pin.rs`、CLI `view` / `pin`。
+  仕様: `docs/VIEW.md`。検証: `verify/specs/v0_3_view.py`（39 チェック）。
+
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
 - **決定**:
@@ -338,6 +359,7 @@
 | 追加 | D8（**2026-11-07 決定済み**。v0.1.x は固定 + 非既定値拒否、v0.2.3 で貫通） |
 | v0.3 設計前 | D11（**2026-11-16 決定済み**）, D12（**2026-11-16 決定済み**） |
 | v0.3 操作 | D21（**2026-11-16 決定済み**。`reset --hard`） |
+| v0.3 view / pinned | D22（**2026-11-16 決定済み**。`docs/VIEW.md`） |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 | v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |

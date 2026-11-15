@@ -175,7 +175,10 @@
   - SSH transport（`metro serve --stdio`）と `file://`、fetch / push / pull / clone
   - push は署名必須・fast-forward のみ・ref 更新が commit point
   - 仕様: `docs/REMOTE.md`、検証: `verify/specs/v0_3_remote.py`（29 チェック）
-- view / pinned
+- view / pinned。**実装済み（2026-11-16、D22）**
+  - view: sparse materialization（status / checkout / reset / merge 連携、非破壊）
+  - pinned: 不変の GC root（`meta_roots` に統合、欠落は fail closed）
+  - 仕様: `docs/VIEW.md`、検証: `verify/specs/v0_3_view.py`（39 チェック）
 - `reset --hard`（明示的な危険操作として）。**実装済み（2026-11-16、D21）**
   - HEAD / index / tracked worktree を一致、untracked は保持、merge 中は拒否
   - 検証: `verify/specs/v0_3_reset.py`（24 チェック、SIGKILL 含む）

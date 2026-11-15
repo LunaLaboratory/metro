@@ -14,6 +14,7 @@ pub mod fsck;
 pub mod index;
 pub mod line;
 pub mod merge;
+pub mod pin;
 pub mod reachability;
 pub mod recovery;
 pub mod refs;
@@ -22,6 +23,7 @@ pub mod repository;
 pub mod sideline;
 pub mod signing;
 pub mod tree;
+pub mod view;
 pub mod worktree;
 
 pub use branchline::{BranchlineConfig, BranchlineEntry, Branchlines};
@@ -31,6 +33,7 @@ pub use fsck::{FsckIssue, FsckReport, FsckStats};
 pub use index::{Index, IndexEntry};
 pub use line::{LineMeta, LineStore};
 pub use metro_storage::profile;
+pub use pin::{PinEntry, PinStore};
 pub use reachability::{Reachability, ReachabilityError, Root, RootKind, Roots};
 pub use refs::Ref;
 pub use repository::{
@@ -39,3 +42,4 @@ pub use repository::{
 };
 pub use sideline::{PackMeta, SidelineEntry, Sidelines};
 pub use signing::{CommitVerification, GeneratedKey, KeyRecord, KeyStore};
+pub use view::View;

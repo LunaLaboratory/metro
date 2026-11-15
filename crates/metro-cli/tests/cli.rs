@@ -735,6 +735,75 @@ fn reset_hard_restores_worktree_and_keeps_untracked() {
 }
 
 #[test]
+fn sparse_view_hides_and_materializes_paths() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::create_dir_all(dir.path().join("docs")).unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("docs/a.txt"), b"a\n").unwrap();
+    fs::write(dir.path().join("src/b.txt"), b"b\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "base"]);
+    let head_before = stdout(&metro(&dir, &["show", "HEAD", "--json"]));
+
+    assert!(metro(&dir, &["view", "set", "docs", "docs"])
+        .status
+        .success());
+    let apply = metro(&dir, &["view", "apply", "docs"]);
+    assert!(apply.status.success(), "{}", stderr(&apply));
+    assert_eq!(stdout(&metro(&dir, &["status", "--short"])), "");
+    assert_eq!(
+        stdout(&metro(&dir, &["show", "HEAD", "--json"])),
+        head_before
+    );
+    assert!(stdout(&metro(&dir, &["view", "list"])).contains("* docs"));
+
+    // Out-of-view tracked files may be absent; status must not call it deleted.
+    fs::remove_file(dir.path().join("src/b.txt")).unwrap();
+    assert_eq!(stdout(&metro(&dir, &["status", "--short"])), "");
+    fs::write(dir.path().join("top.txt"), b"outside\n").unwrap();
+    fs::write(dir.path().join("docs/untracked.txt"), b"inside\n").unwrap();
+    let short = stdout(&metro(&dir, &["status", "--short"]));
+    assert!(short.contains("?? docs/untracked.txt"), "{short}");
+    assert!(!short.contains("top.txt"), "{short}");
+
+    fs::write(dir.path().join("docs/a.txt"), b"dirty\n").unwrap();
+    let short = stdout(&metro(&dir, &["status", "--short"]));
+    assert!(short.contains("docs/a.txt"), "{short}");
+
+    let clear = metro(&dir, &["view", "clear"]);
+    assert!(clear.status.success(), "{}", stderr(&clear));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/b.txt")).unwrap(),
+        "b\n"
+    );
+    assert!(dir.path().join("top.txt").is_file());
+    let fsck = metro(&dir, &["fsck"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
+}
+
+#[test]
+fn pin_add_list_show_remove() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "base"]);
+
+    let add = metro(&dir, &["pin", "add", "base", "HEAD"]);
+    assert!(add.status.success(), "{}", stderr(&add));
+    assert!(stdout(&metro(&dir, &["pin", "list"])).contains("base"));
+    assert!(stdout(&metro(&dir, &["pin", "show", "base"])).contains("commit"));
+    assert!(!metro(&dir, &["pin", "add", "base", "HEAD"])
+        .status
+        .success());
+    assert!(!metro(&dir, &["pin", "show", "missing"]).status.success());
+    let remove = metro(&dir, &["pin", "remove", "base"]);
+    assert!(remove.status.success(), "{}", stderr(&remove));
+    assert!(!metro(&dir, &["pin", "remove", "base"]).status.success());
+}
+
+#[test]
 fn signed_commit_and_verify() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

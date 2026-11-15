@@ -59,6 +59,9 @@ commands:
   tag [<name>] [<rev>] | tag -d <name>
   gc [--dry-run] [--pack | --prune-packed | --compact]
   merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
+  view set|add <name> <path>... | view list | view show <name>
+  view apply <name> | view clear | view delete <name>
+  pin add <name> <rev|id> | pin list | pin show <name> | pin remove <name>
   remote add <name> <url> | remote list
   fetch [<remote>] [<line>]
   push [<remote>] [<line>]
@@ -259,6 +262,8 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "key" => cmd_key(&global, rest),
         "verify" => cmd_verify(&global, rest),
         "merge" => cmd_merge(&global, rest),
+        "view" => cmd_view(&global, rest),
+        "pin" => cmd_pin(&global, rest),
         "serve" => cmd_serve(&global, rest),
         "remote" => cmd_remote(&global, rest),
         "fetch" => cmd_fetch(&global, rest),
@@ -1873,6 +1878,241 @@ fn cmd_clone(global: &Global, args: &[String]) -> Result<u8, CliError> {
         );
     }
     Ok(EXIT_OK)
+}
+
+fn cmd_view(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--json" {
+            json = true;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    let args = filtered.as_slice();
+    let action = args
+        .first()
+        .ok_or_else(|| usage("view requires set | add | list | show | apply | clear | delete"))?;
+    let rest = &args[1..];
+    let repo = global.open()?;
+    match action.as_str() {
+        "set" | "add" => {
+            let name = rest
+                .first()
+                .ok_or_else(|| usage("view set|add <name> <path>..."))?;
+            let mut paths: Vec<String> = if action == "add" {
+                repo.read_view(name)
+                    .map(|view| view.paths)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            paths.extend(rest[1..].iter().cloned());
+            if paths.is_empty() {
+                return Err(usage("view set|add requires at least one path"));
+            }
+            let view = repo.save_view(name, &paths)?;
+            if json {
+                print_view_json(&view, false);
+            } else {
+                println!("view {}: {} path(s)", view.name, view.paths.len());
+            }
+            Ok(EXIT_OK)
+        }
+        "list" => {
+            let active = repo.view_store().active()?;
+            let names = repo.list_views()?;
+            if json {
+                let mut out = String::from("{\"views\":[");
+                for (position, name) in names.iter().enumerate() {
+                    if position > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "{{\"name\":{},\"active\":{}}}",
+                        json_string(name),
+                        active.as_deref() == Some(name.as_str())
+                    ));
+                }
+                out.push_str("]}");
+                println!("{out}");
+            } else if names.is_empty() {
+                println!("no views");
+            } else {
+                for name in names {
+                    let mark = if active.as_deref() == Some(name.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    println!("{mark} {name}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "show" => {
+            let name = rest.first().ok_or_else(|| usage("view show <name>"))?;
+            let view = repo.read_view(name)?;
+            let active = repo.view_store().active()?.as_deref() == Some(name.as_str());
+            if json {
+                print_view_json(&view, active);
+            } else {
+                println!("view {} (version {})", view.name, view.version);
+                for path in &view.paths {
+                    println!("  {path}");
+                }
+                if active {
+                    println!("active");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "apply" => {
+            let name = rest.first().ok_or_else(|| usage("view apply <name>"))?;
+            let written = repo.apply_view(name)?;
+            if json {
+                println!(
+                    "{{\"view\":{{\"name\":{},\"applied\":true,\"written\":{written}}}}}",
+                    json_string(name)
+                );
+            } else {
+                println!("applied view {name} ({written} file(s) materialized)");
+            }
+            Ok(EXIT_OK)
+        }
+        "clear" => {
+            if !rest.is_empty() {
+                return Err(usage("view clear takes no arguments"));
+            }
+            let written = repo.clear_view()?;
+            if json {
+                println!("{{\"view\":{{\"cleared\":true,\"written\":{written}}}}}");
+            } else {
+                println!("view cleared ({written} file(s) materialized)");
+            }
+            Ok(EXIT_OK)
+        }
+        "delete" => {
+            let name = rest.first().ok_or_else(|| usage("view delete <name>"))?;
+            repo.remove_view(name)?;
+            if json {
+                println!("{{\"deleted\":{}}}", json_string(name));
+            } else {
+                println!("deleted view {name}");
+            }
+            Ok(EXIT_OK)
+        }
+        other => Err(usage(format!("unknown view action: {other}"))),
+    }
+}
+
+fn print_view_json(view: &metro_core::View, active: bool) {
+    let paths: Vec<String> = view.paths.iter().map(|path| json_string(path)).collect();
+    println!(
+        "{{\"view\":{{\"name\":{},\"version\":{},\"active\":{},\"paths\":[{}]}}}}",
+        json_string(&view.name),
+        view.version,
+        active,
+        paths.join(",")
+    );
+}
+
+fn cmd_pin(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--json" {
+            json = true;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    let args = filtered.as_slice();
+    let action = args
+        .first()
+        .ok_or_else(|| usage("pin requires add | list | show | remove"))?;
+    let rest = &args[1..];
+    let repo = global.open()?;
+    match action.as_str() {
+        "add" => {
+            let name = rest
+                .first()
+                .ok_or_else(|| usage("pin add <name> <rev|id>"))?;
+            let revision = rest
+                .get(1)
+                .ok_or_else(|| usage("pin add <name> <rev|id>"))?;
+            if rest.len() > 2 {
+                return Err(usage("pin add takes <name> <rev|id>"));
+            }
+            let entry = repo.pin_add(name, revision)?;
+            if json {
+                print_pin_json(name, &entry);
+            } else {
+                println!("pinned {name} -> {} ({})", entry.id, entry.kind);
+            }
+            Ok(EXIT_OK)
+        }
+        "list" => {
+            let pins = repo.pin_list()?;
+            if json {
+                let mut out = String::from("{\"pins\":[");
+                for (position, (name, entry)) in pins.iter().enumerate() {
+                    if position > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "{{\"name\":{},\"id\":{},\"kind\":{}}}",
+                        json_string(name),
+                        json_string(&entry.id),
+                        json_string(&entry.kind)
+                    ));
+                }
+                out.push_str("]}");
+                println!("{out}");
+            } else if pins.is_empty() {
+                println!("no pins");
+            } else {
+                for (name, entry) in pins {
+                    println!("{name}\t{}\t{}", entry.id, entry.kind);
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "show" => {
+            let name = rest.first().ok_or_else(|| usage("pin show <name>"))?;
+            let entry = repo.pin_show(name)?;
+            if json {
+                print_pin_json(name, &entry);
+            } else {
+                println!("{name}\t{} ({})", entry.id, entry.kind);
+            }
+            Ok(EXIT_OK)
+        }
+        "remove" => {
+            let name = rest.first().ok_or_else(|| usage("pin remove <name>"))?;
+            if rest.len() > 1 {
+                return Err(usage("pin remove takes one name"));
+            }
+            repo.pin_remove(name)?;
+            if json {
+                println!("{{\"removed\":{}}}", json_string(name));
+            } else {
+                println!("removed pin {name}");
+            }
+            Ok(EXIT_OK)
+        }
+        other => Err(usage(format!("unknown pin action: {other}"))),
+    }
+}
+
+fn print_pin_json(name: &str, entry: &metro_core::PinEntry) {
+    println!(
+        "{{\"pin\":{{\"name\":{},\"id\":{},\"kind\":{}}}}}",
+        json_string(name),
+        json_string(&entry.id),
+        json_string(&entry.kind)
+    );
 }
 
 fn cmd_migrate(global: &Global, args: &[String]) -> Result<u8, CliError> {

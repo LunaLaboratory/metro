@@ -77,6 +77,7 @@ type ReachabilityInputs = (
     Vec<(LineId, String)>,
     Vec<(String, ObjectId)>,
     Vec<(String, ObjectId)>,
+    Vec<(String, ObjectId)>,
 );
 
 /// How a merge finished (D11).
@@ -1145,10 +1146,18 @@ impl Repository {
         self.ensure_line_open()?;
         self.recover_locked()?;
         let mut index = self.read_index()?;
+        let view = self.active_view()?;
         let paths: Vec<String> = index.entries().iter().map(|e| e.path.clone()).collect();
         let mut to_stage = Vec::new();
         let mut count = 0;
         for path in paths {
+            if let Some(view) = &view {
+                if !view.matches(&path) {
+                    // Not materialized in this view: never stage an implicit
+                    // deletion just because the file is absent.
+                    continue;
+                }
+            }
             let full = worktree::safe_worktree_path(&self.root, &path)?;
             match fs::symlink_metadata(&full) {
                 Ok(metadata)
@@ -1451,6 +1460,13 @@ impl Repository {
         }
         profile::since(profile::STATUS_STAT, stat_start);
 
+        // Sparse view: tracked files outside the view are not materialized, so
+        // their absence is not a deletion. Staged changes stay index-wide.
+        if let Some(view) = self.active_view()? {
+            unstaged.retain(|entry| view.matches(&entry.path));
+            untracked.retain(|path| view.matches(path));
+        }
+
         Ok(Status {
             head,
             staged,
@@ -1471,7 +1487,113 @@ impl Repository {
         self.commit_internal(message, &[], false, Some(secret))
     }
 
-    // ----------------------------------------------------------------- merge
+    // ----------------------------------------------------------------- view
+
+    pub fn view_store(&self) -> crate::view::ViewStore {
+        crate::view::ViewStore::new(&self.metro_dir)
+    }
+
+    pub fn list_views(&self) -> Result<Vec<String>, CoreError> {
+        self.view_store().list()
+    }
+
+    pub fn read_view(&self, name: &str) -> Result<crate::view::View, CoreError> {
+        self.view_store().read(name)
+    }
+
+    /// Create or replace a view definition. This never touches the worktree.
+    pub fn save_view(&self, name: &str, paths: &[String]) -> Result<crate::view::View, CoreError> {
+        let view = crate::view::View::new(name, paths)?;
+        let _repo = self.repo_lock()?;
+        self.view_store().write(&view)?;
+        let _ = crate::audit::record(&self.metro_dir, "view.save", ObjectId::ZERO);
+        Ok(view)
+    }
+
+    pub fn remove_view(&self, name: &str) -> Result<(), CoreError> {
+        let _repo = self.repo_lock()?;
+        self.view_store().remove(name)?;
+        let _ = crate::audit::record(&self.metro_dir, "view.remove", ObjectId::ZERO);
+        Ok(())
+    }
+
+    /// Active view definition, if one is set.
+    pub fn active_view(&self) -> Result<Option<crate::view::View>, CoreError> {
+        self.view_store().active_view()
+    }
+
+    /// Switch to `name`, materializing its missing paths. Existing files are
+    /// never overwritten or deleted; HEAD, index and history are unchanged.
+    pub fn apply_view(&self, name: &str) -> Result<usize, CoreError> {
+        let _repo = self.repo_lock()?;
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        if self.merge_state()?.is_some() {
+            return Err(CoreError::Config(
+                "merge in progress; finish or abort it before changing the view".to_owned(),
+            ));
+        }
+        let store = self.view_store();
+        let target = store.read(name)?;
+        // Force a read of the old active view so a corrupt definition fails
+        // before any worktree change.
+        let _ = self.active_view()?;
+        let written = self.materialize_missing(Some(&target))?;
+        store.set_active(name)?;
+        let _ = crate::audit::record(&self.metro_dir, "view.apply", ObjectId::ZERO);
+        Ok(written)
+    }
+
+    /// Remove the active view (full worktree again), materializing missing
+    /// tracked files. Existing files are never deleted.
+    pub fn clear_view(&self) -> Result<usize, CoreError> {
+        let _repo = self.repo_lock()?;
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        if self.merge_state()?.is_some() {
+            return Err(CoreError::Config(
+                "merge in progress; finish or abort it before changing the view".to_owned(),
+            ));
+        }
+        let _ = self.active_view()?;
+        let written = self.materialize_missing(None)?;
+        self.view_store().clear_active()?;
+        let _ = crate::audit::record(&self.metro_dir, "view.clear", ObjectId::ZERO);
+        Ok(written)
+    }
+
+    fn materialize_missing(&self, view: Option<&crate::view::View>) -> Result<usize, CoreError> {
+        let index = self.read_index()?;
+        let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut written = 0;
+        for entry in index.entries() {
+            if let Some(view) = view {
+                if !view.matches(&entry.path) {
+                    continue;
+                }
+            }
+            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
+            match fs::symlink_metadata(&full) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) {
+                        return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
+                    }
+                    // Never overwrite an existing (possibly user-edited) file.
+                    continue;
+                }
+                Err(error) if worktree::is_missing(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.write_checkout_entry(entry, &full, &mut touched)?;
+            written += 1;
+        }
+        for dir in touched {
+            if dir.is_dir() {
+                metro_storage::fsync_directory(&dir)?;
+            }
+        }
+        Ok(written)
+    }
 
     fn merge_state_path(&self) -> PathBuf {
         self.metro_dir.join("merge.toml")
@@ -2145,6 +2267,9 @@ impl Repository {
     ) -> Result<Index, CoreError> {
         let index = self.read_index()?;
         let ref_state = self.ref_state()?;
+        let view = self.active_view()?;
+        let in_view =
+            |path: &str| -> bool { view.as_ref().map(|view| view.matches(path)).unwrap_or(true) };
         // Validate the target index (duplicates, case collisions, path rules)
         // before touching the working tree. The returned index is rebuilt after
         // the writes with real stat metadata.
@@ -2199,6 +2324,9 @@ impl Repository {
         let checks_start = profile::stamp();
         if workers <= 1 || target_entries.len() < 64 {
             for (entry, full) in target_entries.iter().zip(&target_paths) {
+                if !in_view(&entry.path) {
+                    continue;
+                }
                 self.check_checkout_entry(
                     entry,
                     full,
@@ -2212,6 +2340,7 @@ impl Repository {
             let chunk = target_entries.len().div_ceil(workers);
             let mut collected: Vec<(usize, Vec<Result<(), CoreError>>)> = Vec::new();
             let mut panic_error: Option<CoreError> = None;
+            let view_ref = view.as_ref();
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for (block, slice) in target_entries.chunks(chunk).enumerate() {
@@ -2221,6 +2350,12 @@ impl Repository {
                     handles.push(scope.spawn(move || -> (usize, Vec<Result<(), CoreError>>) {
                         let mut out = Vec::with_capacity(slice.len());
                         for (entry, full) in slice.iter().zip(paths) {
+                            if let Some(view) = view_ref {
+                                if !view.matches(&entry.path) {
+                                    out.push(Ok(()));
+                                    continue;
+                                }
+                            }
                             out.push(self.check_checkout_entry(
                                 entry,
                                 full,
@@ -2264,6 +2399,9 @@ impl Repository {
         let delete_start = profile::stamp();
         for entry in index.entries() {
             if target_map.contains_key(entry.path.as_str()) {
+                continue;
+            }
+            if !in_view(&entry.path) {
                 continue;
             }
             let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
@@ -2319,6 +2457,9 @@ impl Repository {
             if target_map.contains_key(entry.path.as_str()) {
                 continue;
             }
+            if !in_view(&entry.path) {
+                continue;
+            }
             let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
             match fs::remove_file(&full) {
                 Ok(()) => {
@@ -2341,6 +2482,10 @@ impl Repository {
             .min(target_entries.len().max(1));
         if workers <= 1 || target_entries.len() < 64 {
             for (index, (entry, full)) in target_entries.iter().zip(&target_paths).enumerate() {
+                if !in_view(&entry.path) {
+                    written_entries[index] = Some(entry.clone());
+                    continue;
+                }
                 written_entries[index] =
                     Some(self.write_checkout_entry(entry, full, &mut touched)?);
             }
@@ -2350,6 +2495,7 @@ impl Repository {
             // index is only written after every worker has joined.
             let cancelled = std::sync::atomic::AtomicBool::new(false);
             let chunk = target_entries.len().div_ceil(workers);
+            let view_ref = view.as_ref();
             let mut collected: Vec<(usize, Vec<IndexEntry>, BTreeSet<PathBuf>)> = Vec::new();
             let mut error: Option<CoreError> = None;
             std::thread::scope(|scope| {
@@ -2362,6 +2508,12 @@ impl Repository {
                             let mut local = BTreeSet::new();
                             let mut entries = Vec::with_capacity(slice.len());
                             for (entry, full) in slice.iter().zip(paths) {
+                                if let Some(view) = view_ref {
+                                    if !view.matches(&entry.path) {
+                                        entries.push(entry.clone());
+                                        continue;
+                                    }
+                                }
                                 if cancelled.load(Ordering::Relaxed) {
                                     break;
                                 }
@@ -2721,7 +2873,41 @@ impl Repository {
                 .map_err(|_| CoreError::CorruptRef(format!("invalid tombstone head for {id}")))?;
             tombstones.push((id, head));
         }
-        Ok((lines, tags, tombstones))
+        let pins = self.pin_store().ids()?;
+        Ok((lines, tags, tombstones, pins))
+    }
+
+    // ---------------------------------------------------------------- pin
+
+    pub fn pin_store(&self) -> crate::pin::PinStore {
+        crate::pin::PinStore::new(&self.metro_dir)
+    }
+
+    /// Pin an object. Pins are immutable: the name must be unused.
+    pub fn pin_add(&self, name: &str, revision: &str) -> Result<crate::pin::PinEntry, CoreError> {
+        let _repo = self.repo_lock()?;
+        let id = self.resolve_revision(revision)?;
+        let object_type = self.store.object_type(id)?;
+        let entry = self
+            .pin_store()
+            .add(name, id, crate::pin::kind_name(object_type))?;
+        let _ = crate::audit::record(&self.metro_dir, "pin.add", id);
+        Ok(entry)
+    }
+
+    pub fn pin_remove(&self, name: &str) -> Result<(), CoreError> {
+        let _repo = self.repo_lock()?;
+        self.pin_store().remove(name)?;
+        let _ = crate::audit::record(&self.metro_dir, "pin.remove", ObjectId::ZERO);
+        Ok(())
+    }
+
+    pub fn pin_list(&self) -> Result<Vec<(String, crate::pin::PinEntry)>, CoreError> {
+        self.pin_store().list()
+    }
+
+    pub fn pin_show(&self, name: &str) -> Result<crate::pin::PinEntry, CoreError> {
+        self.pin_store().get(name)
     }
 
     /// Key store rooted at this repository's `.metro/keys`.
@@ -2804,9 +2990,9 @@ impl Repository {
         Ok(())
     }
 
-    /// Check every line, tag and tombstone in the repository.
+    /// Check every line, tag, tombstone and pin in the repository.
     pub fn fsck_all_lines(&self) -> Result<crate::fsck::FsckReport, CoreError> {
-        let (lines, tags, tombstones) = self.reachability_inputs()?;
+        let (lines, tags, tombstones, pins) = self.reachability_inputs()?;
         let start = profile::stamp();
         let report = crate::fsck::run_all(
             &self.store,
@@ -2814,6 +3000,7 @@ impl Repository {
             &lines,
             &tags,
             &tombstones,
+            &pins,
             self.config.max_path_bytes,
         )?;
         let mut report = report;
@@ -2861,13 +3048,14 @@ impl Repository {
                 "gc refused: fsck reports errors".to_owned(),
             ));
         }
-        let (lines, tags, tombstones) = self.reachability_inputs()?;
+        let (lines, tags, tombstones, pins) = self.reachability_inputs()?;
         let analysis = crate::reachability::analyze(
             &self.store,
             &self.metro_dir,
             &lines,
             &tags,
             &tombstones,
+            &pins,
             self.config.max_path_bytes,
         );
         if !analysis.ok() {
@@ -5176,13 +5364,14 @@ mod tests {
     }
 
     fn analyze_repo(repo: &Repository) -> crate::reachability::Reachability {
-        let (lines, tags, tombstones) = repo.reachability_inputs().unwrap();
+        let (lines, tags, tombstones, pins) = repo.reachability_inputs().unwrap();
         crate::reachability::analyze(
             repo.store(),
             repo.metro_dir(),
             &lines,
             &tags,
             &tombstones,
+            &pins,
             repo.config().max_path_bytes,
         )
     }
@@ -5541,6 +5730,139 @@ mod tests {
         let error = repo.reset_hard("HEAD").unwrap_err();
         assert!(format!("{error}").contains("merge in progress"));
         repo.merge_abort().unwrap();
+    }
+
+    #[test]
+    fn view_apply_materializes_and_status_ignores_outside_paths() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "docs/a.txt", "a\n");
+        write(&dir, "src/b.txt", "b\n");
+        commit_files(&repo, "base");
+        let head = repo.head().unwrap();
+        let entries = repo.read_index().unwrap().entries().len();
+
+        repo.save_view("docs", &["docs".to_owned()]).unwrap();
+        repo.apply_view("docs").unwrap();
+        assert_eq!(repo.head().unwrap(), head);
+        assert_eq!(repo.read_index().unwrap().entries().len(), entries);
+
+        // Simulate an unmaterialized out-of-view file.
+        fs::remove_file(dir.0.join("src/b.txt")).unwrap();
+        write(&dir, "top.txt", "outside\n");
+        write(&dir, "docs/untracked.txt", "inside\n");
+        let status = repo.status().unwrap();
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+        assert_eq!(status.untracked, vec!["docs/untracked.txt".to_owned()]);
+        assert!(status.staged.is_empty());
+
+        // In-view deletions are still reported.
+        fs::remove_file(dir.0.join("docs/a.txt")).unwrap();
+        let status = repo.status().unwrap();
+        assert!(status
+            .unstaged
+            .iter()
+            .any(|entry| entry.path == "docs/a.txt"));
+
+        // Applying the view materializes the missing in-view file only.
+        let written = repo.apply_view("docs").unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(fs::read_to_string(dir.0.join("docs/a.txt")).unwrap(), "a\n");
+        assert!(!dir.0.join("src/b.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.0.join("top.txt")).unwrap(),
+            "outside\n"
+        );
+        assert!(repo.status().unwrap().unstaged.is_empty());
+
+        // Clearing the view restores the full worktree without touching files.
+        repo.clear_view().unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("src/b.txt")).unwrap(), "b\n");
+        assert!(dir.0.join("top.txt").exists());
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn checkout_honors_the_active_view() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "docs/a.txt", "a\n");
+        write(&dir, "src/b.txt", "b\n");
+        commit_files(&repo, "base");
+        repo.save_view("docs", &["docs".to_owned()]).unwrap();
+        repo.apply_view("docs").unwrap();
+        fs::remove_file(dir.0.join("src/b.txt")).unwrap();
+
+        repo.checkout_force("HEAD").unwrap();
+        assert!(!dir.0.join("src/b.txt").exists());
+        assert!(dir.0.join("docs/a.txt").exists());
+        assert_eq!(repo.read_index().unwrap().entries().len(), 2);
+        assert!(repo.status().unwrap().unstaged.is_empty());
+    }
+
+    #[test]
+    fn add_all_tracked_does_not_delete_out_of_view_entries() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "docs/a.txt", "a\n");
+        write(&dir, "src/b.txt", "b\n");
+        commit_files(&repo, "base");
+        repo.save_view("docs", &["docs".to_owned()]).unwrap();
+        repo.apply_view("docs").unwrap();
+        fs::remove_file(dir.0.join("src/b.txt")).unwrap();
+
+        repo.add_all_tracked().unwrap();
+        let index = repo.read_index().unwrap();
+        assert!(index
+            .entries()
+            .iter()
+            .any(|entry| entry.path == "src/b.txt"));
+        assert!(repo.status().unwrap().staged.is_empty());
+    }
+
+    #[test]
+    fn pinned_object_survives_gc_until_removed() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let identity = Identity::new("Test", "test@example.com", 1, 0);
+        let tree = repo.read_commit(repo.head().unwrap()).unwrap().tree();
+        let orphan = Commit::new(
+            Vec::new(),
+            tree,
+            identity.clone(),
+            identity,
+            "orphan".to_owned(),
+            repo.line_id(),
+        )
+        .unwrap();
+        let orphan_id = repo.store().write(&Object::Commit(orphan)).unwrap();
+
+        repo.pin_add("keep", &orphan_id.to_hex()).unwrap();
+        repo.gc(false).unwrap();
+        assert!(repo.store().exists(orphan_id));
+        assert!(repo.fsck_all_lines().unwrap().ok());
+
+        repo.pin_remove("keep").unwrap();
+        repo.gc(false).unwrap();
+        assert!(!repo.store().exists(orphan_id));
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn a_missing_pinned_object_fails_gc_closed() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let head = repo.head().unwrap();
+        repo.pin_add("head", &head.to_hex()).unwrap();
+        fs::remove_file(repo.store().object_path(head)).unwrap();
+
+        assert!(repo.gc(false).is_err());
+        let check = repo.fsck_all_lines().unwrap();
+        assert!(!check.ok());
     }
 
     #[test]

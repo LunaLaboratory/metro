@@ -196,6 +196,7 @@ pub fn run_all(
     lines: &[(LineId, String)],
     tags: &[(String, ObjectId)],
     tombstones: &[(String, ObjectId)],
+    pins: &[(String, ObjectId)],
     max_path_bytes: usize,
 ) -> Result<FsckReport, CoreError> {
     let mut merged = FsckReport::default();
@@ -241,7 +242,7 @@ pub fn run_all(
             }),
         }
     }
-    let meta = reachability::meta_roots(tags, tombstones);
+    let meta = reachability::meta_roots(tags, tombstones, pins);
     roots.entries.extend(meta.entries);
     roots.errors.extend(meta.errors);
 
