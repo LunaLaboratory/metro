@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use metro_domain::{
     Blob, Commit, CommitSignature, FileMode, Identity, LineId, Object, ObjectId, ObjectType,
     TreeEntryKind,
@@ -76,6 +78,37 @@ type ReachabilityInputs = (
     Vec<(String, ObjectId)>,
     Vec<(String, ObjectId)>,
 );
+
+/// How a merge finished (D11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeOutcome {
+    UpToDate,
+    FastForward,
+    Clean,
+    Conflicts,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeReport {
+    pub outcome: MergeOutcome,
+    pub ours: ObjectId,
+    pub theirs: ObjectId,
+    pub base: ObjectId,
+    pub commit: Option<ObjectId>,
+    pub conflicts: Vec<String>,
+}
+
+/// Persisted merge state for `merge --abort` and the final merge commit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MergeState {
+    pub ours: String,
+    pub theirs: String,
+    pub base: String,
+    pub target: String,
+    pub generation: u64,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+}
 
 /// Result of `gc --pack` (D14). Loose objects are kept; only a pack and its
 /// index are added.
@@ -1392,6 +1425,350 @@ impl Repository {
         self.commit_internal(message, &[], false, Some(secret))
     }
 
+    // ----------------------------------------------------------------- merge
+
+    fn merge_state_path(&self) -> PathBuf {
+        self.metro_dir.join("merge.toml")
+    }
+
+    /// Pending merge state, if a merge stopped with conflicts.
+    pub fn merge_state(&self) -> Result<Option<MergeState>, CoreError> {
+        let path = self.merge_state_path();
+        match fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text)
+                .map(Some)
+                .map_err(|error| CoreError::Config(format!("merge.toml: {error}"))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn save_merge_state(&self, state: &MergeState) -> Result<(), CoreError> {
+        let text =
+            toml::to_string_pretty(state).map_err(|error| CoreError::Config(error.to_string()))?;
+        atomic_write(&self.merge_state_path(), text.as_bytes())?;
+        Ok(())
+    }
+
+    fn clear_merge_state(&self) -> Result<(), CoreError> {
+        match fs::remove_file(self.merge_state_path()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn ancestor_depths(&self, start: ObjectId) -> Result<BTreeMap<ObjectId, usize>, CoreError> {
+        let mut depths = BTreeMap::new();
+        let mut stack = vec![(start, 0usize)];
+        while let Some((id, distance)) = stack.pop() {
+            if id.is_zero() {
+                continue;
+            }
+            if let Some(existing) = depths.get(&id) {
+                if *existing <= distance {
+                    continue;
+                }
+            }
+            depths.insert(id, distance);
+            let commit = self.read_commit(id)?;
+            for parent in commit.parents() {
+                stack.push((*parent, distance + 1));
+            }
+        }
+        Ok(depths)
+    }
+
+    /// True when `ancestor` is reachable from `descendant` through parents.
+    pub fn is_ancestor(&self, ancestor: ObjectId, descendant: ObjectId) -> Result<bool, CoreError> {
+        if ancestor == descendant {
+            return Ok(true);
+        }
+        if ancestor.is_zero() || descendant.is_zero() {
+            return Ok(false);
+        }
+        Ok(self.ancestor_depths(descendant)?.contains_key(&ancestor))
+    }
+
+    /// Merge targets are revisions (`HEAD`, tags, ids) or line names.
+    fn resolve_merge_target(&self, spec: &str) -> Result<ObjectId, CoreError> {
+        if let Ok(id) = self.resolve_revision(spec) {
+            return Ok(id);
+        }
+        let line = self.resolve_line(spec)?;
+        let head = self.line_head(line)?;
+        if head.is_zero() {
+            return Err(CoreError::Config(format!(
+                "line {spec} has no commits to merge"
+            )));
+        }
+        Ok(head)
+    }
+
+    /// Lowest common ancestor. Multiple equally-good bases (criss-cross) are
+    /// rejected instead of producing a virtual merge base (D11).
+    pub fn merge_base(&self, ours: ObjectId, theirs: ObjectId) -> Result<ObjectId, CoreError> {
+        let ours_depths = self.ancestor_depths(ours)?;
+        let theirs_depths = self.ancestor_depths(theirs)?;
+        let mut best: Option<(usize, ObjectId)> = None;
+        let mut ties = 0usize;
+        for (id, ours_distance) in &ours_depths {
+            let Some(theirs_distance) = theirs_depths.get(id) else {
+                continue;
+            };
+            let score = ours_distance + theirs_distance;
+            match best {
+                None => {
+                    best = Some((score, *id));
+                    ties = 1;
+                }
+                Some((best_score, _)) if score < best_score => {
+                    best = Some((score, *id));
+                    ties = 1;
+                }
+                Some((best_score, _)) if score == best_score => ties += 1,
+                _ => {}
+            }
+        }
+        match best {
+            None => Ok(ObjectId::ZERO),
+            Some((_, _)) if ties > 1 => Err(CoreError::Config(format!(
+                "multiple merge bases ({ties}) are not supported; merge the branches manually"
+            ))),
+            Some((_, id)) => Ok(id),
+        }
+    }
+
+    /// 3-way merge `revision` into the current line (D11).
+    pub fn merge(
+        &self,
+        revision: &str,
+        signer: Option<&[u8; 32]>,
+        message: Option<&str>,
+    ) -> Result<MergeReport, CoreError> {
+        let _repo = self.repo_lock()?;
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        if self.merge_state()?.is_some() {
+            return Err(CoreError::Config(
+                "merge already in progress; run `metro merge --abort` or commit".to_owned(),
+            ));
+        }
+        let reference = self.ref_state()?;
+        let ours = reference.head;
+        if ours.is_zero() {
+            return Err(CoreError::Config(
+                "cannot merge into a line without commits".to_owned(),
+            ));
+        }
+        let theirs = self.resolve_merge_target(revision)?;
+        if theirs == ours {
+            return Ok(MergeReport {
+                outcome: MergeOutcome::UpToDate,
+                ours,
+                theirs,
+                base: ours,
+                commit: None,
+                conflicts: Vec::new(),
+            });
+        }
+        let status = self.status()?;
+        if !status.staged.is_empty() || !status.unstaged.is_empty() {
+            return Err(CoreError::Config(
+                "working tree has changes; commit or reset before merging".to_owned(),
+            ));
+        }
+        if self.is_ancestor(ours, theirs)? {
+            let (entries, mounts) = self.tree_entries_and_mounts_at(theirs)?;
+            let generation = reference
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
+            let index = self.checkout_entries(&entries, self.line_id, theirs, generation, false)?;
+            self.checkout_mounts(&mounts, false)?;
+            index.write(&self.index_path())?;
+            self.store.flush_pending_dirs()?;
+            self.refs().write(
+                Some(reference),
+                Ref {
+                    head: theirs,
+                    generation,
+                },
+            )?;
+            let _ = crate::audit::record(&self.metro_dir, "merge.fast-forward", theirs);
+            return Ok(MergeReport {
+                outcome: MergeOutcome::FastForward,
+                ours,
+                theirs,
+                base: ours,
+                commit: Some(theirs),
+                conflicts: Vec::new(),
+            });
+        }
+        if self.is_ancestor(theirs, ours)? {
+            return Ok(MergeReport {
+                outcome: MergeOutcome::UpToDate,
+                ours,
+                theirs,
+                base: theirs,
+                commit: None,
+                conflicts: Vec::new(),
+            });
+        }
+        let base = self.merge_base(ours, theirs)?;
+        if base.is_zero() {
+            return Err(CoreError::Config(
+                "the two histories have no common ancestor".to_owned(),
+            ));
+        }
+        let base_tree = self.read_commit(base)?.tree();
+        let ours_tree = self.read_commit(ours)?.tree();
+        let theirs_tree = self.read_commit(theirs)?.tree();
+        let theirs_short = theirs.to_hex();
+        let label = &theirs_short[..8];
+        let merged = crate::merge::merge_trees(
+            &self.store,
+            Some(base_tree),
+            ours_tree,
+            theirs_tree,
+            "HEAD",
+            label,
+        )?;
+        let entries = crate::merge::merged_entries(&self.store, &merged)?;
+        let mounts = crate::merge::merged_mounts(&merged);
+        let index =
+            self.checkout_entries(&entries, self.line_id, ours, reference.generation, false)?;
+        self.checkout_mounts(&mounts, false)?;
+        index.write(&self.index_path())?;
+        if merged.has_conflicts() {
+            let conflicts: Vec<String> = merged
+                .conflicts
+                .iter()
+                .map(|conflict| conflict.path.clone())
+                .collect();
+            self.save_merge_state(&MergeState {
+                ours: ours.to_hex(),
+                theirs: theirs.to_hex(),
+                base: base.to_hex(),
+                target: revision.to_owned(),
+                generation: reference.generation,
+                conflicts: conflicts.clone(),
+            })?;
+            self.store.flush_pending_dirs()?;
+            let _ = crate::audit::record(&self.metro_dir, "merge.conflict", theirs);
+            return Ok(MergeReport {
+                outcome: MergeOutcome::Conflicts,
+                ours,
+                theirs,
+                base,
+                commit: None,
+                conflicts,
+            });
+        }
+        let tree_id =
+            write_tree_with_limits(&self.store, &entries, &mounts, self.config.max_path_bytes)?;
+        let identity = Identity::new(
+            self.config.user.name.clone(),
+            self.config.user.email.clone(),
+            now_ns(),
+            0,
+        );
+        let text = message
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Merge {revision}"));
+        let commit = Commit::new(
+            vec![ours, theirs],
+            tree_id,
+            identity.clone(),
+            identity,
+            text,
+            self.line_id,
+        )?;
+        let commit = match signer {
+            Some(secret) => {
+                let payload = metro_format::commit_signing_payload(&commit);
+                let signed = metro_sign::commit_message(&payload);
+                let signature = metro_sign::sign(secret, &signed)
+                    .map_err(|error| CoreError::Config(error.to_string()))?;
+                commit.with_signature(CommitSignature::ed25519(signature))?
+            }
+            None => commit,
+        };
+        let commit_id = self.store.write_deferred(&Object::Commit(commit))?;
+        self.verify_new_commit(commit_id, tree_id)?;
+        self.store.flush_pending_dirs()?;
+        let generation = reference
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
+        let mut index = index;
+        index.head = commit_id;
+        index.index_generation = generation;
+        index.written_at_ns = now_ns();
+        index.write(&self.index_path())?;
+        self.refs().write(
+            Some(reference),
+            Ref {
+                head: commit_id,
+                generation,
+            },
+        )?;
+        let _ = crate::audit::record(&self.metro_dir, "merge", commit_id);
+        Ok(MergeReport {
+            outcome: MergeOutcome::Clean,
+            ours,
+            theirs,
+            base,
+            commit: Some(commit_id),
+            conflicts: Vec::new(),
+        })
+    }
+
+    /// Restore HEAD, index and worktree to the state before the merge started.
+    pub fn merge_abort(&self) -> Result<(), CoreError> {
+        let _repo = self.repo_lock()?;
+        let _lock = self.lock()?;
+        let state = self
+            .merge_state()?
+            .ok_or_else(|| CoreError::Config("no merge in progress".to_owned()))?;
+        let ours = ObjectId::from_hex(&state.ours)
+            .map_err(|_| CoreError::CorruptRef("invalid merge ours id".to_owned()))?;
+        let reference = self.ref_state()?;
+        if reference.head != ours {
+            return Err(CoreError::Config(
+                "HEAD moved during the merge; refusing to abort".to_owned(),
+            ));
+        }
+        let (ours_entries, ours_mounts) = self.tree_entries_and_mounts_at(ours)?;
+        let ours_paths: BTreeSet<&str> = ours_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        // Paths added by the merge are tracked in the current index; remove the
+        // files so the worktree matches the pre-merge state. Untracked files are
+        // not in the index and are left alone.
+        let current = self.read_index()?;
+        for entry in current.entries() {
+            if ours_paths.contains(entry.path.as_str()) {
+                continue;
+            }
+            let path = worktree::safe_worktree_path(&self.root, &entry.path)?;
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let index =
+            self.checkout_entries(&ours_entries, self.line_id, ours, state.generation, true)?;
+        self.checkout_mounts(&ours_mounts, true)?;
+        index.write(&self.index_path())?;
+        self.store.flush_pending_dirs()?;
+        self.clear_merge_state()?;
+        let _ = crate::audit::record(&self.metro_dir, "merge.abort", ours);
+        Ok(())
+    }
+
     /// Create a commit even when the tree is empty (used to seed an empty
     /// sideline so its Mount has a valid head).
     pub fn commit_empty(&self, message: &str) -> Result<ObjectId, CoreError> {
@@ -1450,7 +1827,19 @@ impl Repository {
         )?;
         profile::since(profile::TREE_BUILD, tree_start);
 
-        let parents = if ref_state.head.is_zero() {
+        let merge_state = self.merge_state()?;
+        let parents = if let Some(state) = &merge_state {
+            let ours = ObjectId::from_hex(&state.ours)
+                .map_err(|_| CoreError::CorruptRef("invalid merge ours id".to_owned()))?;
+            let theirs = ObjectId::from_hex(&state.theirs)
+                .map_err(|_| CoreError::CorruptRef("invalid merge theirs id".to_owned()))?;
+            if ref_state.head != ours {
+                return Err(CoreError::Config(
+                    "HEAD moved during the merge; refusing to commit".to_owned(),
+                ));
+            }
+            vec![ours, theirs]
+        } else if ref_state.head.is_zero() {
             Vec::new()
         } else {
             let parent = self.read_commit(ref_state.head)?;
@@ -1514,6 +1903,9 @@ impl Repository {
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterIndexApply)?;
         let _ = crate::audit::record(&self.metro_dir, "commit", commit_id);
+        if merge_state.is_some() {
+            self.clear_merge_state()?;
+        }
         Ok(commit_id)
     }
 
@@ -4851,6 +5243,151 @@ mod tests {
         assert_eq!(report.repacked_objects, 0);
         assert_eq!(report.retired_packs, 0);
         assert!(!repo.store().exists(orphan));
+    }
+
+    fn merge_setup(dir: &TestDir) -> (Repository, ObjectId, ObjectId, ObjectId) {
+        let repo = init(dir);
+        write(dir, "a.txt", "base-a\n");
+        write(dir, "b.txt", "base-b\n");
+        let base = commit_files(&repo, "base");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature = Repository::open(dir.0.as_path())
+            .unwrap()
+            .select_line(LineId::from_hex(&meta.id).unwrap())
+            .unwrap();
+        write(dir, "a.txt", "feature-a\n");
+        let feature_head = commit_files(&feature, "feature change");
+        repo.change_line("central", true).unwrap();
+        write(dir, "b.txt", "central-b\n");
+        let central_head = commit_files(&repo, "central change");
+        (repo, base, central_head, feature_head)
+    }
+
+    #[test]
+    fn merge_creates_a_two_parent_commit() {
+        let dir = TestDir::new();
+        let (repo, base, central_head, feature_head) = merge_setup(&dir);
+        let report = repo.merge("feature", None, None).unwrap();
+        assert_eq!(report.outcome, MergeOutcome::Clean, "{report:?}");
+        assert_eq!(report.base, base);
+        let commit_id = report.commit.unwrap();
+        let commit = repo.read_commit(commit_id).unwrap();
+        assert_eq!(commit.parents(), &[central_head, feature_head]);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("a.txt")).unwrap(),
+            "feature-a\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("b.txt")).unwrap(),
+            "central-b\n"
+        );
+        assert!(repo.merge_state().unwrap().is_none());
+        assert!(repo.fsck_all_lines().unwrap().ok());
+        assert!(repo.status().unwrap().staged.is_empty());
+    }
+
+    #[test]
+    fn merge_fast_forwards_when_ours_did_not_move() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature = Repository::open(dir.0.as_path())
+            .unwrap()
+            .select_line(LineId::from_hex(&meta.id).unwrap())
+            .unwrap();
+        write(&dir, "b.txt", "two\n");
+        let feature_head = commit_files(&feature, "feature");
+        repo.change_line("central", true).unwrap();
+
+        let report = repo.merge("feature", None, None).unwrap();
+        assert_eq!(report.outcome, MergeOutcome::FastForward);
+        assert_eq!(repo.head().unwrap(), feature_head);
+        assert_eq!(fs::read_to_string(dir.0.join("b.txt")).unwrap(), "two\n");
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn merge_conflict_then_abort_restores_the_pre_merge_state() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature = Repository::open(dir.0.as_path())
+            .unwrap()
+            .select_line(LineId::from_hex(&meta.id).unwrap())
+            .unwrap();
+        write(&dir, "a.txt", "feature\n");
+        write(&dir, "added.txt", "from feature\n");
+        let feature_head = commit_files(&feature, "feature");
+        repo.change_line("central", true).unwrap();
+        fs::remove_file(dir.0.join("added.txt")).unwrap();
+        write(&dir, "a.txt", "central\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+        repo.commit("central").unwrap();
+
+        let report = repo.merge("feature", None, None).unwrap();
+        assert_eq!(report.outcome, MergeOutcome::Conflicts);
+        assert!(report.conflicts.iter().any(|path| path == "a.txt"));
+        let merged = fs::read_to_string(dir.0.join("a.txt")).unwrap();
+        assert!(merged.contains("<<<<<<< HEAD\n"), "{merged}");
+        assert!(merged.contains(">>>>>>> "), "{merged}");
+        assert!(dir.0.join("added.txt").is_file());
+        assert!(repo.merge_state().unwrap().is_some());
+
+        repo.merge_abort().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.0.join("a.txt")).unwrap(),
+            "central\n"
+        );
+        assert!(
+            !dir.0.join("added.txt").exists(),
+            "abort must remove files added by the merge"
+        );
+        assert!(repo.merge_state().unwrap().is_none());
+        assert_eq!(repo.head().unwrap(), report.ours);
+        assert!(repo.status().unwrap().staged.is_empty());
+        assert!(repo.fsck_all_lines().unwrap().ok());
+        let _ = feature_head;
+    }
+
+    #[test]
+    fn merge_refuses_a_dirty_worktree() {
+        let dir = TestDir::new();
+        let (repo, _base, _central, _feature) = merge_setup(&dir);
+        write(&dir, "a.txt", "uncommitted\n");
+        let error = repo.merge("feature", None, None).unwrap_err();
+        assert!(format!("{error}").contains("working tree"));
+    }
+
+    #[test]
+    fn merge_base_rejects_multiple_bases() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let identity = Identity::new("Test", "test@example.com", 1, 0);
+        let tree = repo.read_commit(repo.head().unwrap()).unwrap().tree();
+        let make = |parents: Vec<ObjectId>, message: &str| {
+            let commit = Commit::new(
+                parents,
+                tree,
+                identity.clone(),
+                identity.clone(),
+                message.to_owned(),
+                repo.line_id(),
+            )
+            .unwrap();
+            repo.store().write(&Object::Commit(commit)).unwrap()
+        };
+        let first = make(Vec::new(), "first");
+        let second = make(Vec::new(), "second");
+        let left = make(vec![first, second], "left");
+        let right = make(vec![first, second], "right");
+        let error = repo.merge_base(left, right).unwrap_err();
+        assert!(format!("{error}").contains("multiple merge bases"));
     }
 
     #[test]

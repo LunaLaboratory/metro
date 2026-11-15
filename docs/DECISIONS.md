@@ -129,14 +129,24 @@
 
 ## 4. v0.3 の決議（D13 / D14 決定済み、D11 / D12 待ち）
 
-### D11. merge の範囲
+### D11. merge の範囲（決定済み 2026-11-16）
 
 - 選択肢:
   - (a) 3-way、テキストのみ、rename detection なし、conflict marker は Git 互換
   - (b) 3-way + rename detection + binary merge
-- 推奨: **(a)**。v1.0 まで rename detection は非ゴール。
-
-### D12. remote / 認証
+- **決定: (a)**。
+  - merge-base を使う 3-way merge。対象はテキストのみ。バイナリは自動 merge せず conflict。
+  - rename detection なし。octopus なし。merge commit は **2 parent**（ours / theirs）。
+  - conflict marker は Git 互換: `<<<<<<< HEAD` / `=======` / `>>>>>>> <rev>`。
+  - fast-forward 対応。ours が theirs の祖先なら HEAD を theirs に進める（merge commit を作らない）。
+  - **複数 merge-base は明示的に拒否**（仮想 merge-base は作らない）。共通祖先がない場合も拒否。
+  - 削除/変更: delete/modify は conflict（存在する側を残す）、delete/delete は削除。
+  - add/add: 同一内容は採用、異なる内容は conflict。
+  - `merge --abort` は merge 開始前の HEAD / index / worktree を復元する。merge が追加した
+    tracked file は削除し、元からあった untracked file には触らない。
+  - 署名: merge commit も commit v2 の署名対象（`merge --sign`）、policy は `verify` が適用する。
+- 実装: `crates/metro-core/src/merge.rs`（独立 engine）、`Repository::merge` / `merge_abort`、
+  CLI `merge <rev> [--abort] [--sign] [-m]`。D12 の pull でも同じ engine を使う。### D12. remote / 認証
 
 - 選択肢:
   - (a) 独自 protocol、transport は SSH のみ、push は署名必須
@@ -298,7 +308,7 @@
 | v0.1.x 完了前 | D5, D6（**2026-11-07 決定済み**） |
 | v0.2 設計前 | D7, D9, D10（**2026-11-07 決定済み**） |
 | 追加 | D8（**2026-11-07 決定済み**。v0.1.x は固定 + 非既定値拒否、v0.2.3 で貫通） |
-| v0.3 設計前 | D11, D12 |
+| v0.3 設計前 | D11（**2026-11-16 決定済み**）, D12 |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 | v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |

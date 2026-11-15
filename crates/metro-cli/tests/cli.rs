@@ -589,6 +589,117 @@ fn sideline_merge_up_to_date_succeeds() {
 }
 
 #[test]
+fn merge_fast_forwards_and_clean_three_way() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"base\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "base"]);
+    metro(&dir, &["line", "add", "feature"]);
+    metro(&dir, &["change", "feature"]);
+
+    fs::write(dir.path().join("a.txt"), b"feature\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "feature"]);
+    metro(&dir, &["change", "central", "--force"]);
+
+    fs::write(dir.path().join("b.txt"), b"central\n").unwrap();
+    metro(&dir, &["add", "b.txt"]);
+    metro(&dir, &["commit", "-m", "central"]);
+
+    let merge = metro(&dir, &["merge", "feature"]);
+    assert!(merge.status.success(), "{}", stderr(&merge));
+    assert!(stdout(&merge).contains("merged"), "{}", stdout(&merge));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "feature\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "central\n"
+    );
+    let fsck = metro(&dir, &["fsck"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
+
+    // Fast-forward in a fresh repository: central has not moved since the base.
+    let ff = TestDir::new();
+    metro(&ff, &["init"]);
+    fs::write(ff.path().join("a.txt"), b"base\n").unwrap();
+    metro(&ff, &["add", "a.txt"]);
+    metro(&ff, &["commit", "-m", "base"]);
+    metro(&ff, &["line", "add", "feature"]);
+    metro(&ff, &["change", "feature"]);
+    fs::write(ff.path().join("c.txt"), b"feature two\n").unwrap();
+    metro(&ff, &["add", "c.txt"]);
+    metro(&ff, &["commit", "-m", "feature two"]);
+    metro(&ff, &["change", "central", "--force"]);
+    let fast = metro(&ff, &["merge", "feature"]);
+    assert!(fast.status.success(), "{}", stderr(&fast));
+    assert!(stdout(&fast).contains("fast-forward"), "{}", stdout(&fast));
+    assert_eq!(
+        fs::read_to_string(ff.path().join("c.txt")).unwrap(),
+        "feature two\n"
+    );
+}
+
+#[test]
+fn merge_conflict_then_abort() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"base\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "base"]);
+    metro(&dir, &["line", "add", "feature"]);
+    metro(&dir, &["change", "feature"]);
+    fs::write(dir.path().join("a.txt"), b"feature\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "feature"]);
+    metro(&dir, &["change", "central", "--force"]);
+    fs::write(dir.path().join("a.txt"), b"central\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "central"]);
+
+    let merge = metro(&dir, &["merge", "feature"]);
+    assert!(!merge.status.success(), "conflict must exit non-zero");
+    assert!(stdout(&merge).contains("conflict"), "{}", stdout(&merge));
+    let merged = fs::read_to_string(dir.path().join("a.txt")).unwrap();
+    assert!(merged.contains("<<<<<<< HEAD"), "{merged}");
+
+    let abort = metro(&dir, &["merge", "--abort"]);
+    assert!(abort.status.success(), "{}", stderr(&abort));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "central\n"
+    );
+    let fsck = metro(&dir, &["fsck"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
+}
+
+#[test]
+fn merge_refuses_a_dirty_worktree() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"base\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "base"]);
+    metro(&dir, &["line", "add", "feature"]);
+    metro(&dir, &["change", "feature"]);
+    fs::write(dir.path().join("b.txt"), b"feature\n").unwrap();
+    metro(&dir, &["add", "b.txt"]);
+    metro(&dir, &["commit", "-m", "feature"]);
+    metro(&dir, &["change", "central", "--force"]);
+    fs::write(dir.path().join("a.txt"), b"dirty\n").unwrap();
+
+    let merge = metro(&dir, &["merge", "feature"]);
+    assert!(!merge.status.success());
+    assert!(
+        stderr(&merge).contains("working tree"),
+        "{}",
+        stderr(&merge)
+    );
+}
+
+#[test]
 fn signed_commit_and_verify() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

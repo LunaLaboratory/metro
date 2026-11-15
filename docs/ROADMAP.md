@@ -167,7 +167,10 @@
 
 ### v0.3 — Collaboration
 
-- merge（3-way、conflict marker、`merge --abort`）
+- merge（3-way、conflict marker、`merge --abort`）。**実装済み（2026-11-16、D11）**
+  - テキストのみ、rename detection なし、複数 merge-base は拒否、fast-forward 対応
+  - 独立 engine `crates/metro-core/src/merge.rs`、CLI `merge <rev> [--abort] [--sign]`
+  - 検証: `verify/specs/v0_3_merge.py`（37 チェック）
 - remote / clone / push / pull（metro 独自 wire、Git 非互換）
 - view / pinned
 - `reset --hard`（明示的な危険操作として）

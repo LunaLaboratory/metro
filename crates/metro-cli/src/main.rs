@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use metro_core::{
     unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, KeyRecord, LineMeta,
-    LogEntry, Repository, Status, StatusEntry,
+    LogEntry, MergeOutcome, Repository, Status, StatusEntry,
 };
 use metro_domain::{Commit, LineId, Object, ObjectId};
 
@@ -56,6 +56,7 @@ commands:
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
   gc [--dry-run] [--pack | --prune-packed | --compact]
+  merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
   key generate | key list | key trust <id> --owner <name> | key revoke <id>
   verify [<rev>] [--all]
   migrate";
@@ -249,6 +250,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "gc" => cmd_gc(&global, rest),
         "key" => cmd_key(&global, rest),
         "verify" => cmd_verify(&global, rest),
+        "merge" => cmd_merge(&global, rest),
         "migrate" => cmd_migrate(&global, rest),
         other => Err(usage(format!("unknown command: {other}"))),
     }
@@ -1297,6 +1299,133 @@ fn cmd_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
     } else {
         Ok(EXIT_GENERAL)
     }
+}
+
+fn cmd_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut abort = false;
+    let mut sign: Option<String> = None;
+    let mut message: Option<String> = None;
+    let mut revision: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--abort" => abort = true,
+            "--sign" => {
+                index += 1;
+                sign = args.get(index).cloned();
+                if sign.is_none() {
+                    return Err(usage("--sign requires a key id or secret path"));
+                }
+            }
+            "-m" | "--message" => {
+                index += 1;
+                message = args.get(index).cloned();
+                if message.is_none() {
+                    return Err(usage("-m requires a message"));
+                }
+            }
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown merge option: {value}")))
+            }
+            value => {
+                if revision.is_some() {
+                    return Err(usage("merge takes exactly one revision"));
+                }
+                revision = Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let repo = global.open()?;
+    if abort {
+        if revision.is_some() || sign.is_some() || message.is_some() {
+            return Err(usage("merge --abort takes no other arguments"));
+        }
+        repo.merge_abort()?;
+        if json {
+            println!("{{\"merge\":{{\"aborted\":true}}}}");
+        } else {
+            println!("merge aborted; HEAD, index and worktree restored");
+        }
+        return Ok(EXIT_OK);
+    }
+    let revision = revision.ok_or_else(|| usage("merge requires <rev> or --abort"))?;
+    let mut signer: Option<[u8; 32]> = None;
+    let mut sign_id: Option<String> = None;
+    if let Some(spec) = sign {
+        let store = repo.key_store();
+        let path = Path::new(&spec);
+        if path.is_file() {
+            sign_id = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned());
+            signer = Some(store.load_secret_file(path)?);
+        } else {
+            signer = Some(store.load_secret(&spec)?);
+            sign_id = Some(spec);
+        }
+    }
+    let report = repo.merge(&revision, signer.as_ref(), message.as_deref())?;
+    let kind = match report.outcome {
+        MergeOutcome::UpToDate => "up-to-date",
+        MergeOutcome::FastForward => "fast-forward",
+        MergeOutcome::Clean => "clean",
+        MergeOutcome::Conflicts => "conflicts",
+    };
+    if json {
+        let commit = report
+            .commit
+            .map(|id| json_string(&id.to_string()))
+            .unwrap_or_else(|| "null".to_owned());
+        let conflicts: Vec<String> = report
+            .conflicts
+            .iter()
+            .map(|path| json_string(path))
+            .collect();
+        println!(
+            "{{\"merge\":{{\"outcome\":{},\"ours\":{},\"theirs\":{},\"base\":{},\"commit\":{},\"conflicts\":[{}]}}}}",
+            json_string(kind),
+            json_string(&report.ours.to_string()),
+            json_string(&report.theirs.to_string()),
+            json_string(&report.base.to_string()),
+            commit,
+            conflicts.join(",")
+        );
+    } else {
+        match report.outcome {
+            MergeOutcome::UpToDate => println!("already up to date"),
+            MergeOutcome::FastForward => {
+                println!("fast-forward to {}", short_id(report.theirs))
+            }
+            MergeOutcome::Clean => {
+                let suffix = sign_id
+                    .as_deref()
+                    .map(|id| format!(" (signed {id})"))
+                    .unwrap_or_default();
+                println!(
+                    "merged {revision} into HEAD: commit {}{suffix}",
+                    report
+                        .commit
+                        .map(short_id)
+                        .unwrap_or_else(|| "-".to_owned())
+                );
+            }
+            MergeOutcome::Conflicts => {
+                println!("merge stopped with {} conflict(s):", report.conflicts.len());
+                for path in &report.conflicts {
+                    println!("  {path}");
+                }
+                println!("resolve the files, `metro add` them, then `metro commit`; or run `metro merge --abort`");
+            }
+        }
+    }
+    Ok(if report.outcome == MergeOutcome::Conflicts {
+        EXIT_GENERAL
+    } else {
+        EXIT_OK
+    })
 }
 
 fn cmd_migrate(global: &Global, args: &[String]) -> Result<u8, CliError> {

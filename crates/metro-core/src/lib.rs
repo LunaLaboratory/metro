@@ -13,6 +13,7 @@ pub mod error;
 pub mod fsck;
 pub mod index;
 pub mod line;
+pub mod merge;
 pub mod reachability;
 pub mod recovery;
 pub mod refs;
@@ -31,6 +32,9 @@ pub use line::{LineMeta, LineStore};
 pub use metro_storage::profile;
 pub use reachability::{Reachability, ReachabilityError, Root, RootKind, Roots};
 pub use refs::Ref;
-pub use repository::{ChangeKind, GcReport, LogEntry, Repository, Status, StatusEntry};
+pub use repository::{
+    ChangeKind, GcReport, LogEntry, MergeOutcome, MergeReport, MergeState, Repository, Status,
+    StatusEntry,
+};
 pub use sideline::{PackMeta, SidelineEntry, Sidelines};
 pub use signing::{CommitVerification, GeneratedKey, KeyRecord, KeyStore};

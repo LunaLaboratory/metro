@@ -21,8 +21,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use metro_domain::ObjectId;
+use metro_storage::WriterLock;
 
 pub const AUDIT_FILE: &str = "audit/log.jsonl";
 /// `prev` of the first chained record.
@@ -54,6 +56,15 @@ pub fn record(metro_dir: &Path, action: &str, head: ObjectId) -> std::io::Result
     let directory = metro_dir.join("audit");
     fs::create_dir_all(&directory)?;
     let path = directory.join("log.jsonl");
+    // Concurrent commands (different lines) append to the same log. The chain
+    // is only meaningful if read-tail + append is serialized; audit is
+    // best-effort, so a busy lock skips the record instead of failing the
+    // command.
+    let _lock = match WriterLock::acquire_file(&directory.join("log.lock"), Duration::from_secs(2))
+    {
+        Ok(lock) => lock,
+        Err(_) => return Ok(()),
+    };
     // A previously interrupted append would become an unterminated line in the
     // middle of the log. Drop it before linking the new record.
     repair_incomplete_tail(&path)?;
@@ -410,6 +421,29 @@ mod tests {
         assert!(report.ok(), "{report:?}");
         assert!(report.incomplete_tail);
         assert_eq!(report.chained, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_appends_keep_the_chain_valid() {
+        let dir = temp_dir();
+        let head = ObjectId::from_bytes([8; 32]);
+        let mut handles = Vec::new();
+        for thread in 0..4 {
+            let directory = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for index in 0..25 {
+                    record(&directory, &format!("t{thread}-{index}"), head).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let report = verify(&dir);
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.records, 100);
+        assert_eq!(report.chained, 100);
         let _ = fs::remove_dir_all(dir);
     }
 }
