@@ -216,7 +216,7 @@ retire old packs (exclusive lock 保持中に削除、packs/ を fsync)
 - 新 pack の公開前に旧 pack を削除しない。
 - reader が旧 pack を使用中に削除しない（exclusive lock が保証する）。
 - 公開と削除の間で落ちると pack が重複するが、読み込みは id で dedupe するため無害。再実行で解消する。
-- 到達不能 object の削除は、この「新 pack を作り直して旧 pack を退役させる」経路に除外フィルタを足す形で行う（未実装）。
+- 到達不能 object の削除は、この「新 pack を作り直して旧 pack を退役させる」経路に除外フィルタを足す形で行う（未実装）。仕様は `docs/GC.md`（D19 決議待ち）。
 
 ---
 
