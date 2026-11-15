@@ -2624,6 +2624,40 @@ impl Repository {
         self.reset(revision, true)
     }
 
+    /// `reset --hard`: move HEAD, index and tracked worktree to `revision`.
+    ///
+    /// Untracked and ignored files are never touched. Tracked files that are
+    /// dirty are overwritten (the mode is explicitly destructive). A merge in
+    /// progress must be aborted first. A crash between the index write and the
+    /// ref update leaves the old HEAD with a new worktree/index; `recover`
+    /// discards the uncommitted index.next and a rerun completes the reset.
+    pub fn reset_hard(&self, revision: &str) -> Result<(), CoreError> {
+        let _lock = self.lock()?;
+        self.ensure_line_open()?;
+        self.recover_locked()?;
+        if self.merge_state()?.is_some() {
+            return Err(CoreError::Config(
+                "merge in progress; run `metro merge --abort` before reset --hard".to_owned(),
+            ));
+        }
+        let target = self.resolve_revision(revision)?;
+        let commit = self.read_commit(target)?;
+        let (entries, mounts) = flatten_tree_with_mounts(&self.store, commit.tree())?;
+        let ref_state = self.ref_state()?;
+        let next_generation = ref_state
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
+        let next_index =
+            self.checkout_entries(&entries, self.line_id, target, next_generation, true)?;
+        next_index.write(&self.index_next_path())?;
+        self.checkout_mounts(&mounts, true)?;
+        self.refs.update(ref_state.generation, target)?;
+        atomic_replace(&self.index_next_path(), &self.index_path())?;
+        let _ = crate::audit::record(&self.metro_dir, "reset.hard", target);
+        Ok(())
+    }
+
     fn reset(&self, revision: &str, rebuild: bool) -> Result<(), CoreError> {
         let _lock = self.lock()?;
         self.ensure_line_open()?;
@@ -5442,6 +5476,71 @@ mod tests {
         let right = make(vec![first, second], "right");
         let error = repo.merge_base(left, right).unwrap_err();
         assert!(format!("{error}").contains("multiple merge bases"));
+    }
+
+    #[test]
+    fn reset_hard_moves_head_index_and_worktree() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "b\n");
+        let v1 = commit_files(&repo, "v1");
+
+        fs::remove_file(dir.0.join("b.txt")).unwrap();
+        write(&dir, "a.txt", "two\n");
+        write(&dir, "c.txt", "c\n");
+        repo.add_paths(&[".".to_owned()]).unwrap();
+        repo.add_all_tracked().unwrap();
+        let v2 = repo.commit("v2").unwrap();
+
+        write(&dir, "a.txt", "dirty\n");
+        write(&dir, "untracked.txt", "keep\n");
+        repo.reset_hard(&v1.to_string()).unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(dir.0.join("b.txt")).unwrap(), "b\n");
+        assert!(!dir.0.join("c.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.0.join("untracked.txt")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(repo.head().unwrap(), v1);
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty());
+        assert!(status.unstaged.is_empty());
+        assert_eq!(status.untracked, vec!["untracked.txt".to_owned()]);
+        assert!(repo.fsck_all_lines().unwrap().ok());
+
+        repo.reset_hard(&v2.to_string()).unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "two\n");
+        assert!(!dir.0.join("b.txt").exists());
+        assert_eq!(fs::read_to_string(dir.0.join("c.txt")).unwrap(), "c\n");
+        assert!(dir.0.join("untracked.txt").exists());
+        assert_eq!(repo.head().unwrap(), v2);
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn reset_hard_refuses_during_a_merge() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "base\n");
+        commit_files(&repo, "base");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature = Repository::open(dir.0.as_path())
+            .unwrap()
+            .select_line(LineId::from_hex(&meta.id).unwrap())
+            .unwrap();
+        write(&dir, "a.txt", "feature\n");
+        commit_files(&feature, "feature");
+        repo.change_line("central", true).unwrap();
+        write(&dir, "a.txt", "central\n");
+        commit_files(&repo, "central");
+
+        let report = repo.merge("feature", None, None).unwrap();
+        assert_eq!(report.outcome, MergeOutcome::Conflicts);
+        let error = repo.reset_hard("HEAD").unwrap_err();
+        assert!(format!("{error}").contains("merge in progress"));
+        repo.merge_abort().unwrap();
     }
 
     #[test]

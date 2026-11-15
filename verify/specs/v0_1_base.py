@@ -87,7 +87,6 @@ def v01_errors(ctx):
         ("checkout.two", ["checkout", "a", "b"]),
         ("reset.none", ["reset"]),
         ("reset.mode_missing", ["reset", "HEAD"]),
-        ("reset.hard", ["reset", "--hard", "HEAD"]),
         ("fsck.option", ["fsck", "--nope"]),
         ("recover.arg", ["recover", "x"]),
         ("unknown", ["nope"]),

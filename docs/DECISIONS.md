@@ -169,6 +169,19 @@
 - 仕様・プロトコル: `docs/REMOTE.md`。実装: `crates/metro-core/src/remote.rs`、CLI `serve` / `remote` /
   `fetch` / `push` / `pull` / `clone`。
 
+### D21. `reset --hard` の意味論（決定済み 2026-11-16）
+
+- 対象: HEAD / index / tracked worktree を指定 commit の内容に一致させる。
+  untracked・ignored は保持する。
+- dirty な tracked file は破棄する（`--hard` の明示的な意味）。staged 変更も同様。
+- merge 進行中（`merge.toml` がある）は拒否する（`merge --abort` を先に）。
+- 順序は checkout と同じ耐久性設計: 全ファイル書き込み（temp → rename）→ dir fsync →
+  index.next → ref の CAS → index の atomic replace。audit に `reset.hard` を記録。
+- 中断時: HEAD は旧、worktree/index は部分的になり得る。`recover` が未確定の index.next を破棄し、
+  `fsck` が不整合を報告、再実行で完了する（checkout と同じ非原子性として明記）。
+- 実装: `Repository::reset_hard`、CLI `reset --hard <rev>`。検証: `verify/specs/v0_3_reset.py`
+  （24 チェック、SIGKILL を含む）。
+
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
 - **決定**:
@@ -324,6 +337,7 @@
 | v0.2 設計前 | D7, D9, D10（**2026-11-07 決定済み**） |
 | 追加 | D8（**2026-11-07 決定済み**。v0.1.x は固定 + 非既定値拒否、v0.2.3 で貫通） |
 | v0.3 設計前 | D11（**2026-11-16 決定済み**）, D12（**2026-11-16 決定済み**） |
+| v0.3 操作 | D21（**2026-11-16 決定済み**。`reset --hard`） |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 | v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |

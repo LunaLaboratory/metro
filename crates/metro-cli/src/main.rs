@@ -40,7 +40,7 @@ commands:
   diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
   show <rev>
   checkout [--force] <rev>
-  reset --soft|--mixed <rev>
+  reset --soft|--mixed|--hard <rev>
   fsck [--rebuild-index] [--prune-temp]
   recover
   line add <name> [--from <rev>]
@@ -2667,7 +2667,7 @@ fn cmd_reset(global: &Global, args: &[String]) -> Result<u8, CliError> {
         match arg.as_str() {
             "--soft" => mode = Some("soft"),
             "--mixed" => mode = Some("mixed"),
-            "--hard" => return Err(usage("--hard is not supported in v0.1")),
+            "--hard" => mode = Some("hard"),
             value if value.starts_with('-') => {
                 return Err(usage(format!("unknown reset option: {value}")))
             }
@@ -2679,11 +2679,12 @@ fn cmd_reset(global: &Global, args: &[String]) -> Result<u8, CliError> {
             }
         }
     }
-    let mode = mode.ok_or_else(|| usage("reset requires --soft or --mixed"))?;
+    let mode = mode.ok_or_else(|| usage("reset requires --soft, --mixed or --hard"))?;
     let revision = revision.ok_or_else(|| usage("reset requires a revision"))?;
     let repo = global.open()?;
     match mode {
         "soft" => repo.reset_soft(&revision)?,
+        "hard" => repo.reset_hard(&revision)?,
         _ => repo.reset_mixed(&revision)?,
     }
     if global.json {

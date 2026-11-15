@@ -26,6 +26,7 @@ if command -v python3 >/dev/null 2>&1; then
     VERIFY_STRICT=1 sh scripts/verify.sh v0.3-storage "$VERIFY_ROOT/verify-v0.3-storage"
     VERIFY_STRICT=1 sh scripts/verify.sh v0.3-merge "$VERIFY_ROOT/verify-v0.3-merge"
     VERIFY_STRICT=1 sh scripts/verify.sh v0.3-remote "$VERIFY_ROOT/verify-v0.3-remote"
+    VERIFY_STRICT=1 sh scripts/verify.sh v0.3-reset "$VERIFY_ROOT/verify-v0.3-reset"
 else
     echo "python3 not installed; verification specs skipped"
 fi

@@ -190,7 +190,7 @@ fn checkout_force_overwrites_staged_changes() {
 fn usage_errors_exit_two() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);
-    let output = metro(&dir, &["reset", "--hard", "HEAD"]);
+    let output = metro(&dir, &["reset", "--bogus", "HEAD"]);
     assert_eq!(output.status.code(), Some(2));
     let output = metro(&dir, &["nonesuch"]);
     assert_eq!(output.status.code(), Some(2));
@@ -697,6 +697,41 @@ fn merge_refuses_a_dirty_worktree() {
         "{}",
         stderr(&merge)
     );
+}
+
+#[test]
+fn reset_hard_restores_worktree_and_keeps_untracked() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "v1"]);
+    fs::write(dir.path().join("a.txt"), b"two\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "v2"]);
+    let log = metro(&dir, &["log", "--oneline"]);
+    let v1 = stdout(&log)
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    fs::write(dir.path().join("a.txt"), b"dirty\n").unwrap();
+    fs::write(dir.path().join("untracked.txt"), b"keep\n").unwrap();
+
+    let reset = metro(&dir, &["reset", "--hard", &v1]);
+    assert!(reset.status.success(), "{}", stderr(&reset));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(dir.path().join("untracked.txt").is_file());
+    assert_eq!(metro(&dir, &["status", "--short"]).status.code(), Some(0));
+    assert!(stdout(&metro(&dir, &["status", "--short"])).contains("?? untracked.txt"));
+    let fsck = metro(&dir, &["fsck"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
 }
 
 #[test]

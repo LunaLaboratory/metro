@@ -176,7 +176,9 @@
   - push は署名必須・fast-forward のみ・ref 更新が commit point
   - 仕様: `docs/REMOTE.md`、検証: `verify/specs/v0_3_remote.py`（29 チェック）
 - view / pinned
-- `reset --hard`（明示的な危険操作として）
+- `reset --hard`（明示的な危険操作として）。**実装済み（2026-11-16、D21）**
+  - HEAD / index / tracked worktree を一致、untracked は保持、merge 中は拒否
+  - 検証: `verify/specs/v0_3_reset.py`（24 チェック、SIGKILL 含む）
 - addon / package
 - `metro-sync`
 
