@@ -171,7 +171,10 @@
   - テキストのみ、rename detection なし、複数 merge-base は拒否、fast-forward 対応
   - 独立 engine `crates/metro-core/src/merge.rs`、CLI `merge <rev> [--abort] [--sign]`
   - 検証: `verify/specs/v0_3_merge.py`（37 チェック）
-- remote / clone / push / pull（metro 独自 wire、Git 非互換）
+- remote / clone / push / pull（metro 独自 wire、Git 非互換）。**実装済み（2026-11-16、D12）**
+  - SSH transport（`metro serve --stdio`）と `file://`、fetch / push / pull / clone
+  - push は署名必須・fast-forward のみ・ref 更新が commit point
+  - 仕様: `docs/REMOTE.md`、検証: `verify/specs/v0_3_remote.py`（29 チェック）
 - view / pinned
 - `reset --hard`（明示的な危険操作として）
 - addon / package

@@ -21,6 +21,7 @@ SPEC_MODULES = {
     "v0.2.5-signing": "specs.v0_2_5_signing",
     "v0.3-storage": "specs.v0_3_storage",
     "v0.3-merge": "specs.v0_3_merge",
+    "v0.3-remote": "specs.v0_3_remote",
 }
 
 

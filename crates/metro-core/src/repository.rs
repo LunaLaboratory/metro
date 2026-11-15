@@ -987,6 +987,52 @@ impl Repository {
         Ok(self.store.read(id)?)
     }
 
+    /// Ingest a remotely received object. Returns `true` when it was written.
+    /// The object id and encoding are verified independently of the sender.
+    pub fn ingest_object(&self, id: ObjectId, bytes: &[u8]) -> Result<bool, CoreError> {
+        if self.store.exists(id) {
+            return Ok(false);
+        }
+        let actual = metro_format::object_id(bytes);
+        if actual != id {
+            return Err(CoreError::CorruptRef(format!(
+                "remote object id mismatch: announced {id}, computed {actual}"
+            )));
+        }
+        let object = metro_format::decode_object(bytes, self.store.max_object_size())
+            .map_err(|error| CoreError::Config(format!("remote object {id}: {error}")))?;
+        let written = self.store.write(&object)?;
+        if written != id {
+            return Err(CoreError::CorruptRef(format!(
+                "remote object {id} re-encoded as {written}"
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Set the current line's ref (used by clone after fetch).
+    pub fn write_current_head(&self, head: ObjectId, generation: u64) -> Result<(), CoreError> {
+        if head.is_zero() != (generation == 0) {
+            return Err(CoreError::CorruptRef(
+                "head and generation disagree".to_owned(),
+            ));
+        }
+        let store = self.refs();
+        let expected = store.read()?;
+        store.write(expected, Ref { head, generation })?;
+        Ok(())
+    }
+
+    /// Remote-tracking ref for `remote` / `line`.
+    pub fn write_tracking_ref(
+        &self,
+        remote: &str,
+        line: &str,
+        head: ObjectId,
+    ) -> Result<(), CoreError> {
+        crate::remote::write_tracking_ref(self, remote, line, head)
+    }
+
     pub fn blob_bytes(&self, id: ObjectId) -> Result<Vec<u8>, CoreError> {
         match self.store.read(id)? {
             Object::Blob(blob) => Ok(blob.into_bytes()),
@@ -2702,8 +2748,16 @@ impl Repository {
         };
         if let Some(error) = &verdict.error {
             report.error("signature", format!("commit {}: {error}", verdict.commit));
+        } else if verdict.unknown_key {
+            report.warn(format!(
+                "commit {}: signature key is not known locally",
+                verdict.commit
+            ));
         }
         for violation in &verdict.violations {
+            if verdict.unknown_key {
+                continue;
+            }
             if policy.is_strict() {
                 report.error("policy", format!("commit {}: {violation}", verdict.commit));
             } else {

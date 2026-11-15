@@ -152,7 +152,22 @@
   - (a) 独自 protocol、transport は SSH のみ、push は署名必須
   - (b) HTTPS + token、署名は任意
   - (c) v0.3 では read-only clone のみ
-- 推奨: **(a)**。transport を SSH に限定すると認証を自前実装しなくて済む。
+- **決定: (a)**。transport を SSH に限定すると認証を自前実装しなくて済む。
+- **追加決定（2026-11-16）**:
+  - transport は SSH（公開鍵認証は SSH に委譲）またはローカルの `file://`（テスト用）。
+    リモートでは `metro serve --stdio <path>` を実行する。
+  - push は **全 commit の署名が必須**（transport の独立条件）。受信側で署名、trust、revoke、
+    policy を独立に検証する。policy は strict なら違反を拒否、warn なら許可（push の署名必須条件は別）。
+  - 通常 push は **fast-forward のみ**。force push は実装しない。
+  - 転送は object 単位。受信側は object id を再計算して検証し、既存 object は省略する。
+  - **ref 更新が push の commit point**。object 転送・検証がすべて成功した後に
+    `RefStore` の CAS で原子的に更新する。途中で切断された場合、ref は動かない（未参照 object は残ってよい）。
+  - pull は fetch（remote-tracking ref のみ更新）→ 取得 head の署名・policy 検証 →
+    既存 MergeEngine で fast-forward または 3-way merge の順。
+  - clone は init + fetch + 初期 ref / checkout。**remote の trust 情報は取り込まない**。
+    公開鍵は手動で `key trust` する。未知の署名鍵は fsck warning、pull は拒否、push は拒否。
+- 仕様・プロトコル: `docs/REMOTE.md`。実装: `crates/metro-core/src/remote.rs`、CLI `serve` / `remote` /
+  `fetch` / `push` / `pull` / `clone`。
 
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
@@ -308,7 +323,7 @@
 | v0.1.x 完了前 | D5, D6（**2026-11-07 決定済み**） |
 | v0.2 設計前 | D7, D9, D10（**2026-11-07 決定済み**） |
 | 追加 | D8（**2026-11-07 決定済み**。v0.1.x は固定 + 非既定値拒否、v0.2.3 で貫通） |
-| v0.3 設計前 | D11（**2026-11-16 決定済み**）, D12 |
+| v0.3 設計前 | D11（**2026-11-16 決定済み**）, D12（**2026-11-16 決定済み**） |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 | v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |

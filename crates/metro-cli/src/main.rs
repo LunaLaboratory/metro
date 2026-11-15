@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::Duration;
 
+use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
     unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, KeyRecord, LineMeta,
     LogEntry, MergeOutcome, Repository, Status, StatusEntry,
@@ -57,6 +59,12 @@ commands:
   tag [<name>] [<rev>] | tag -d <name>
   gc [--dry-run] [--pack | --prune-packed | --compact]
   merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
+  remote add <name> <url> | remote list
+  fetch [<remote>] [<line>]
+  push [<remote>] [<line>]
+  pull [<remote>] [<line>]
+  clone <url> <dir> [--line <name>]
+  serve --stdio <path> (remote helper; used over SSH)
   key generate | key list | key trust <id> --owner <name> | key revoke <id>
   verify [<rev>] [--all]
   migrate";
@@ -251,6 +259,12 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "key" => cmd_key(&global, rest),
         "verify" => cmd_verify(&global, rest),
         "merge" => cmd_merge(&global, rest),
+        "serve" => cmd_serve(&global, rest),
+        "remote" => cmd_remote(&global, rest),
+        "fetch" => cmd_fetch(&global, rest),
+        "push" => cmd_push(&global, rest),
+        "pull" => cmd_pull(&global, rest),
+        "clone" => cmd_clone(&global, rest),
         "migrate" => cmd_migrate(&global, rest),
         other => Err(usage(format!("unknown command: {other}"))),
     }
@@ -1426,6 +1440,439 @@ fn cmd_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
     } else {
         EXIT_OK
     })
+}
+
+fn cmd_serve(_global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut stdio = false;
+    let mut path: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--stdio" => stdio = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown serve option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("serve takes one repository path"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("serve requires --stdio <path>"))?;
+    if !stdio {
+        return Err(usage("serve requires --stdio <path>"));
+    }
+    let repo = Repository::open(Path::new(&path))?;
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    remote::serve(&repo, &mut stdin.lock(), &mut stdout.lock())?;
+    Ok(EXIT_OK)
+}
+
+struct Connection {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+    writer: BufWriter<ChildStdin>,
+}
+
+impl Connection {
+    fn open(url: &str) -> Result<Self, CliError> {
+        let target = remote::parse_url(url)?;
+        let mut command = match target {
+            RemoteTarget::Local { path } => {
+                let exe = std::env::current_exe().map_err(CoreError::from)?;
+                let mut command = Command::new(exe);
+                command.arg("serve").arg("--stdio").arg(path);
+                command
+            }
+            RemoteTarget::Ssh { host, path } => {
+                let mut command = Command::new("ssh");
+                command
+                    .arg(host)
+                    .arg("metro")
+                    .arg("serve")
+                    .arg("--stdio")
+                    .arg(path);
+                command
+            }
+        };
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = command.spawn().map_err(CoreError::from)?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        Ok(Self {
+            child,
+            reader: BufReader::new(stdout),
+            writer: BufWriter::new(stdin),
+        })
+    }
+
+    fn finish(mut self) -> Result<(), CliError> {
+        drop(self.writer);
+        let status = self.child.wait().map_err(CoreError::from)?;
+        if !status.success() {
+            return Err(CliError::Core(CoreError::Config(format!(
+                "remote server exited with {status}"
+            ))));
+        }
+        Ok(())
+    }
+}
+
+fn cmd_remote(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let json = global.json;
+    let repo = global.open()?;
+    let mut remotes = Remotes::read(repo.metro_dir())?;
+    match args.first().map(String::as_str) {
+        None | Some("list") => {
+            if json {
+                let mut out = String::from("{\"remotes\":[");
+                for (position, (name, entry)) in remotes.remotes.iter().enumerate() {
+                    if position > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "{{\"name\":{},\"url\":{}}}",
+                        json_string(name),
+                        json_string(&entry.url)
+                    ));
+                }
+                out.push_str("]}");
+                println!("{out}");
+            } else if remotes.remotes.is_empty() {
+                println!("no remotes");
+            } else {
+                for (name, entry) in &remotes.remotes {
+                    println!("{name}\t{}", entry.url);
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        Some("add") => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| usage("remote add <name> <url>"))?;
+            let url = args
+                .get(2)
+                .ok_or_else(|| usage("remote add <name> <url>"))?;
+            remotes.add(name, url)?;
+            remotes.write(repo.metro_dir())?;
+            if !global.quiet && !json {
+                println!("added remote {name} {url}");
+            }
+            if json {
+                println!(
+                    "{{\"remote\":{{\"name\":{},\"url\":{}}}}}",
+                    json_string(name),
+                    json_string(url)
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        Some(other) => Err(usage(format!("unknown remote action: {other}"))),
+    }
+}
+
+fn cmd_fetch(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown fetch option: {value}")))
+            }
+            value => positional.push(value.to_owned()),
+        }
+    }
+    let remote_name = positional
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "origin".to_owned());
+    let line = positional
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "central".to_owned());
+    if positional.len() > 2 {
+        return Err(usage("fetch takes [<remote>] [<line>]"));
+    }
+    let repo = global.open()?;
+    let remotes = Remotes::read(repo.metro_dir())?;
+    let url = remotes.get(&remote_name)?.url.clone();
+    let mut connection = Connection::open(&url)?;
+    let report = remote::fetch_into(
+        &repo,
+        &remote_name,
+        &line,
+        &mut connection.reader,
+        &mut connection.writer,
+    )?;
+    connection.finish()?;
+    if json {
+        println!(
+            "{{\"fetch\":{{\"remote\":{},\"line\":{},\"head\":{},\"objects\":{},\"written\":{}}}}}",
+            json_string(&report.remote),
+            json_string(&report.line),
+            json_string(&report.head.to_string()),
+            report.objects,
+            report.written
+        );
+    } else {
+        println!(
+            "{}/{}: {} ({} objects, {} new) at {}",
+            report.remote,
+            report.line,
+            short_id(report.head),
+            report.objects,
+            report.written,
+            remote_name
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_push(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let json = global.json;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {}
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown push option: {value}")))
+            }
+            value => positional.push(value.to_owned()),
+        }
+    }
+    if positional.len() > 2 {
+        return Err(usage("push takes [<remote>] [<line>]"));
+    }
+    let remote_name = positional
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "origin".to_owned());
+    let line = positional
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "central".to_owned());
+    let repo = global.open()?;
+    let remotes = Remotes::read(repo.metro_dir())?;
+    let url = remotes.get(&remote_name)?.url.clone();
+    let mut connection = Connection::open(&url)?;
+    let report = remote::push_to(
+        &repo,
+        &remote_name,
+        &line,
+        &mut connection.reader,
+        &mut connection.writer,
+    )?;
+    connection.finish()?;
+    if json {
+        println!(
+            "{{\"push\":{{\"remote\":{},\"line\":{},\"head\":{},\"objects\":{}}}}}",
+            json_string(&report.remote),
+            json_string(&report.line),
+            json_string(&report.head.to_string()),
+            report.objects
+        );
+    } else {
+        println!(
+            "pushed {} to {}/{} ({} objects)",
+            short_id(report.head),
+            report.remote,
+            report.line,
+            report.objects
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_pull(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let json = global.json;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {}
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown pull option: {value}")))
+            }
+            value => positional.push(value.to_owned()),
+        }
+    }
+    if positional.len() > 2 {
+        return Err(usage("pull takes [<remote>] [<line>]"));
+    }
+    let remote_name = positional
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "origin".to_owned());
+    let line = positional
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "central".to_owned());
+    let repo = global.open()?;
+    let remotes = Remotes::read(repo.metro_dir())?;
+    let url = remotes.get(&remote_name)?.url.clone();
+    let mut connection = Connection::open(&url)?;
+    let fetched = remote::fetch_into(
+        &repo,
+        &remote_name,
+        &line,
+        &mut connection.reader,
+        &mut connection.writer,
+    )?;
+    connection.finish()?;
+
+    // The remote is not trusted: verify the fetched head independently before
+    // merging it into the working line (D12).
+    let verdict = repo.verify_commit(&fetched.head.to_string())?;
+    if let Some(error) = &verdict.error {
+        return Err(CliError::Core(CoreError::Config(format!(
+            "pull rejected: {}: {error}",
+            fetched.head
+        ))));
+    }
+    if verdict.unknown_key {
+        return Err(CliError::Core(CoreError::Config(format!(
+            "pull rejected: {}: signature key is not known locally; add it with `metro key trust`",
+            fetched.head
+        ))));
+    }
+    if repo.policy()?.is_strict() && !verdict.violations.is_empty() {
+        return Err(CliError::Core(CoreError::Config(format!(
+            "pull rejected: {}: {}",
+            fetched.head,
+            verdict.violations.join("; ")
+        ))));
+    }
+    let report = repo.merge(&fetched.head.to_string(), None, None)?;
+    let kind = match report.outcome {
+        MergeOutcome::UpToDate => "up-to-date",
+        MergeOutcome::FastForward => "fast-forward",
+        MergeOutcome::Clean => "clean",
+        MergeOutcome::Conflicts => "conflicts",
+    };
+    if json {
+        let commit = report
+            .commit
+            .map(|id| json_string(&id.to_string()))
+            .unwrap_or_else(|| "null".to_owned());
+        let conflicts: Vec<String> = report
+            .conflicts
+            .iter()
+            .map(|path| json_string(path))
+            .collect();
+        println!(
+            "{{\"pull\":{{\"remote\":{},\"line\":{},\"outcome\":{},\"head\":{},\"commit\":{},\"objects\":{},\"conflicts\":[{}]}}}}",
+            json_string(&remote_name),
+            json_string(&line),
+            json_string(kind),
+            json_string(&fetched.head.to_string()),
+            commit,
+            fetched.objects,
+            conflicts.join(",")
+        );
+    } else {
+        match report.outcome {
+            MergeOutcome::UpToDate => println!("already up to date"),
+            MergeOutcome::FastForward => {
+                println!("fast-forward to {}", short_id(report.theirs))
+            }
+            MergeOutcome::Clean => println!(
+                "pulled {}/{}: merge commit {}",
+                remote_name,
+                line,
+                report
+                    .commit
+                    .map(short_id)
+                    .unwrap_or_else(|| "-".to_owned())
+            ),
+            MergeOutcome::Conflicts => {
+                println!("pull stopped with {} conflict(s):", report.conflicts.len());
+                for path in &report.conflicts {
+                    println!("  {path}");
+                }
+                println!("resolve, `metro add`, then `metro commit`; or `metro merge --abort`");
+            }
+        }
+    }
+    Ok(if report.outcome == MergeOutcome::Conflicts {
+        EXIT_GENERAL
+    } else {
+        EXIT_OK
+    })
+}
+
+fn cmd_clone(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let json = global.json;
+    let mut positional = Vec::new();
+    let mut line = "central".to_owned();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => {}
+            "--line" => {
+                index += 1;
+                line = args
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| usage("--line requires a name"))?;
+            }
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown clone option: {value}")))
+            }
+            value => positional.push(value.to_owned()),
+        }
+        index += 1;
+    }
+    if positional.len() != 2 {
+        return Err(usage("clone <url> <dir>"));
+    }
+    let (url, directory) = (&positional[0], Path::new(&positional[1]));
+    if directory.exists() {
+        let empty = std::fs::read_dir(directory)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            return Err(usage(format!(
+                "clone target exists and is not empty: {}",
+                directory.display()
+            )));
+        }
+    }
+    let mut connection = Connection::open(url)?;
+    let (repo, report) = remote::clone_into(
+        directory,
+        "origin",
+        &line,
+        &mut connection.reader,
+        &mut connection.writer,
+    )?;
+    connection.finish()?;
+    let mut remotes = Remotes::read(repo.metro_dir())?;
+    remotes.add("origin", url)?;
+    remotes.write(repo.metro_dir())?;
+    if json {
+        println!(
+            "{{\"clone\":{{\"path\":{},\"line\":{},\"head\":{},\"objects\":{}}}}}",
+            json_string(&directory.display().to_string()),
+            json_string(&report.line),
+            json_string(&report.head.to_string()),
+            report.objects
+        );
+    } else if !global.quiet {
+        println!(
+            "cloned {} into {} (line {}, {} objects)",
+            url,
+            directory.display(),
+            report.line,
+            report.objects
+        );
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_migrate(global: &Global, args: &[String]) -> Result<u8, CliError> {

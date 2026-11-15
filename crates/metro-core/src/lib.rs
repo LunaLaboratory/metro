@@ -17,6 +17,7 @@ pub mod merge;
 pub mod reachability;
 pub mod recovery;
 pub mod refs;
+pub mod remote;
 pub mod repository;
 pub mod sideline;
 pub mod signing;

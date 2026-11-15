@@ -404,6 +404,10 @@ pub struct CommitVerification {
     pub owner: Option<String>,
     pub trusted: bool,
     pub revoked: bool,
+    /// The signature is well-formed but no public key in this repository
+    /// matches it. `fsck` warns; `verify` treats it as a policy warning
+    /// (strict: error); push rejects it.
+    pub unknown_key: bool,
     pub violations: Vec<String>,
     pub error: Option<String>,
 }
@@ -449,6 +453,7 @@ pub fn verify_commit(
         owner: None,
         trusted: false,
         revoked: false,
+        unknown_key: false,
         violations: Vec::new(),
         error: None,
     };
@@ -474,7 +479,10 @@ pub fn verify_commit(
                 }
             }
             None => {
-                verdict.error = Some("signature does not match any known key".to_owned());
+                verdict.unknown_key = true;
+                verdict
+                    .violations
+                    .push("signature does not match any key known to this repository".to_owned());
             }
         }
     } else if policy.require_signature {
@@ -744,7 +752,8 @@ mod tests {
 
         let verdict = repo.verify_commit("HEAD").unwrap();
         assert!(!verdict.is_clean());
-        assert!(verdict.error.is_some());
+        assert!(verdict.unknown_key);
+        assert!(verdict.error.is_none());
     }
 
     #[test]
