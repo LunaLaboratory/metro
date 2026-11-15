@@ -243,21 +243,25 @@
 - 検証: `process_crash` の checkout 断、`v0.2-line` の crash 検査、
   `prune_temp_files_removes_checkout_temps_but_not_user_tmp`。
 
-### D19. 到達可能性 GC と pack の削除（決議待ち、2026-11-15 起票）
+### D19. 到達可能性 GC と pack の削除（決定済み 2026-11-15）
 
 - 背景: `gc` は loose の到達不能しか削除できず、pack 化が進むと実質何もしない。
   root 集合も `gc` と `fsck` で別実装で、`add` 直後の `fsck --all-lines` が staged blob を
-  unreachable と誤報告する（実測: fsck 1 件 / `gc --dry-run` 0 件）。
-- 仕様草案: `docs/GC.md`（root 集合・走査・削除手順・中断・テスト計画）。
-- 選択肢:
-  - (a) `gc` は loose のみ、packed の削除は `gc --repack` として分離する
-  - (b) `gc` 1 回で loose と packed の両方を削除する（packed 候補がある時だけ repack）
-- 推奨: **(b)**。`gc` は「到達不能を消す」の 1 つの意味に保ち、内部で loose → pack の順に処理する。
-- 付随して決める項目:
-  - packed は「到達可能 packed のみの新 pack を作り、旧 pack を退役」で削除する（pack の部分書換はしない）。
-  - 到達可能 packed が 0 件なら空 pack を作らず、旧 pack を退役する。
-  - `index.next` を root に含める（中断した add の staged blob を失わない）。
-  - `.metro/sidelines/` の中央バックアップは対象外とし、将来 `gc --sidelines` に分ける。
+  unreachable と誤報告する（BUG-0012）。
+- 仕様: `docs/GC.md`（root 集合・走査・削除手順・中断・報告・テスト計画）。
+- **決定**:
+  - `gc` 1 回で loose と packed の両方を削除する（packed 候補がある時だけ repack）。
+  - packed は「到達可能 packed のみの新 pack を作り、旧 pack を退役」で削除する。
+    部分書換はしない。新 pack の検証・publish・読み取り確認が終わるまで旧 pack を削除しない。
+  - 到達可能 packed が 0 件なら空 pack を作らず全 pack を退役する。到達可能な loose は保持する。
+  - `index.next` を root に含める。解析できるものは採用、解析不能なら GC を中断する。
+  - `.metro/sidelines/` と sideline 本体は今回の対象外。sideline は central の object を参照しない
+    ため、central GC は sideline のデータを削除し得ない（境界は `docs/GC.md` §3.3）。
+  - 到達可能性は `collect_roots` / `walk_objects` / `ReachabilityResult` の共通基盤に集約し、
+    fsck と gc が同じ結果を使う（BUG-0012 の修正）。
+- 報告: `reachable_loose` / `reachable_packed` / `removed_loose` / `removed_packed` /
+  `retired_packs` / `removed_total` を区別する。
+- 実装順: `docs/GC.md` §10（G7-1〜G8-5）。
 
 ---
 
@@ -271,7 +275,7 @@
 | 追加 | D8（**2026-11-07 決定済み**。v0.1.x は固定 + 非既定値拒否、v0.2.3 で貫通） |
 | v0.3 設計前 | D11, D12 |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
-| D14-G7/G8 着手前 | D19（2026-11-15 起票、`docs/GC.md`。承認待ち） |
+| D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 
 ---
 

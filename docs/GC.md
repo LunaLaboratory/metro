@@ -1,16 +1,16 @@
-# metro GC / 到達可能性仕様（草案 v0.1）
+# metro GC / 到達可能性仕様（v1.0）
 
-- 状態: **提案（承認待ち）**。決定後に `docs/DECISIONS.md` の D19 へ反映する
-- 日付: 2026-11-15
+- 状態: **D19 で承認済み（2026-11-15、条件付き）**。条件は本文に反映済み
 - 対象: D14-G7（到達可能性判定）/ D14-G8（到達不能 object の削除）
-- 関連: `PACK.md` §8（GC）/ `DECISIONS.md` D9（GC の安全規則）/ `ROADMAP.md` D14-G
+- 関連: `PACK.md` §8（GC）/ `DECISIONS.md` D9・D19 / `ROADMAP.md` D14-G / `BUGS.md` BUG-0012
 
 ---
 
 ## 1. 目的
 
 `gc` を「loose object の掃除」から「**到達不能 object を loose / pack の両方から削除する**」操作に
-引き上げる。あわせて、root 集合を 1 か所に定義し、`fsck` と `gc` が同じ判定を使うようにする。
+引き上げる。あわせて、**「何を保持すべきか」の判断を fsck と gc の共通基盤に集約する**。
+削除アルゴリズムそのものより、この集約を G7 の主目的とする。
 
 現状の分離:
 
@@ -30,48 +30,103 @@
 - **unreachable**: ストアに存在するが reachable でない object。
 - **loose**: `.metro/objects/<2桁>/<残り>` のファイル。
 - **packed**: `.metro/packs/pack-<id>.idx` に載っている object。
+- **index.next**: 次の index の完全な内容。`add` / `checkout` が書き、ref 確定後に index へ
+  atomic replace される。**一時ファイルではなく、復旧のための第 2 の index 版**。
 
 ## 3. root 集合（G7 の中心）
 
 root は次のすべて。**1 つでも欠けるとデータ消失につながる**ため、追加時はこの表を更新する。
 
-| # | 源 | 場所 | 現在 | 提案 |
+| # | 源 | 場所 | 現在 | 決定 |
 |---|---|---|---|---|
 | 1 | 全 line の ref | `.metro/lines/<id>/ref`（central は `.metro/refs` 相当） | 取得済み | 維持 |
 | 2 | 全 line の index の blob | `.metro/lines/<id>/index` | 取得済み（BUG-0003） | 維持 |
-| 3 | 全 line の `index.next` | `.metro/lines/<id>/index.next` | **未取得** | **root に含める**（中断した add の回収余地を残す） |
+| 3 | 全 line の `index.next` | `.metro/lines/<id>/index.next` | **未取得** | **root に含める**（§3.2） |
 | 4 | tag | `.metro/refs/tags/*` | 取得済み | 維持 |
 | 5 | tombstone（end 済み line の head） | `.metro/lines/tombstones.toml` | 取得済み | 維持 |
-| 6 | branchline | 別 worktree、object は central と共有。line ref は 1 に含まれる | 取得済み（1 経由） | 維持 |
-| 7 | sideline 本体 | `<path>/.metro_sideline/objects`（別ストア） | 対象外 | **対象外を明記**。central gc は触らない |
-| 8 | sideline の中央バックアップ | `.metro/sidelines/<id>/objects` | 対象外（`objects/` の外） | 対象外。掃除は将来 `gc --sidelines` |
-| 9 | audit ログ | `.metro/audit` | 対象外 | **root にしない**（履歴であり復元には不要。gc 後に id が dangling になり得る） |
-
-- `index.next` を含める理由: ref 更新前に落ちた場合、`recover` は「ref に無ければ捨てる」判定をするが、
-  **捨てる前の状態で gc が走ると staged blob が消え、`status` が壊れる**。含めれば保守側に倒れる。
-- sideline を root にしない理由: object が central の `objects/` に存在しないため、含めても判定に影響しない。
-  Mount の head は tree の entry として現れるが、`walk_tree` は Mount を辿らない（`fsck` と同じ扱い）。
+| 6 | branchline | 別 worktree。object は central と共有。line ref は 1 に含まれる | 取得済み（1 経由） | 維持 |
+| 7 | sideline 本体 | `<path>/.metro_sideline/objects`（別ストア） | 対象外 | **対象外を明記**（§3.3） |
+| 8 | sideline の中央バックアップ | `.metro/sidelines/<id>/objects` | 対象外（`objects/` の外） | 対象外。将来 `gc --sidelines` |
+| 9 | audit ログ | `.metro/audit` | 対象外 | root にしない（履歴であり復元に不要） |
 
 ### 3.1 root 集合の単一実装
 
 現在は `Repository::gc_roots`（gc 用）と `fsck::fsck_all_lines` 内の走査（fsck 用）が**別実装**で、
 fsck 側は index の blob を見ていない。このため `add` 直後の `fsck --all-lines` は staged blob を
 `unreachable` と誤報告する（実測: `0 error(s), 0 warning(s), 1 unreachable object(s)`、同じ repo で
-`gc --dry-run` は `unreachable 0`）。→ **単一の root 収集関数を fsck と gc で共有する**。
+`gc --dry-run` は `unreachable 0`。BUG-0012）。
+
+**決定**: 到達可能性を次の共通基盤に集約し、fsck / gc / dry-run は同じ結果だけを使う。
+
+```text
+Reachability
+├── collect_roots()
+│   ├── line refs
+│   ├── indexes
+│   ├── index.next（解析できるものだけ。破損は error）
+│   ├── tags
+│   └── tombstones
+├── walk_objects()
+│   ├── commit → tree + parents（反復）
+│   ├── tree → entries（Mount は辿らない）
+│   ├── blob → leaf
+│   └── chunklist → chunks
+└── ReachabilityResult
+    ├── reachable: BTreeSet<ObjectId>
+    ├── unreachable: 全 object − reachable（loose / packed に分類）
+    ├── roots: Vec<ObjectId>（監査・診断用）
+    └── errors: Vec<ReachabilityError>（破損 root など）
+```
+
+- `fsck`: 参照整合性・破損・unreachable を**報告**する（削除しない）。
+- `gc --dry-run`: 削除候補を**報告**する。
+- `gc`: 削除候補を**処理**する。`ReachabilityResult.errors` が空でない場合は中断する。
+- root の種類を増やしても、保持判断が 2 か所に分岐しない構造にする。
+
+### 3.2 `index.next` の扱い
+
+`index.next` は「次の index の完全な内容」であり、`index` と同格の保持根拠として扱う。
+
+| 状態 | 扱い |
+|---|---|
+| 存在しない | 無視する |
+| 解析・検証できる | その blob を root に含める（通常 index と統合する） |
+| 破損・解析不能 | **GC を中断する**。何も削除しない |
+
+- 無視して続行すると、復旧に必要な object を削除する恐れがあるため、破損は必ず中断する。
+- `index.next` は「次版」なので、`index` より古いとは限らない。両方を root に含めて和集合を取る
+  （どちらが新しいかを判定する必要はない）。
+- `fsck` 側も同じ扱いにし、`index.next` の blob を unreachable と言わない。
+
+### 3.3 ストア境界（sideline）
+
+- sideline は `<path>/.metro_sideline/` の**独立ストア**を持ち、object を必要に応じてコピーして保持する。
+  **sideline → central ストアへの object 参照はない**（central の object を指さない）。
+- central は tree の Mount entry に sideline の head を記録するが、その head は central の `objects/` に
+  存在しない。したがって central GC の削除対象にもならない。
+- 以上から、**central GC は sideline が利用する object を削除し得ない**。sideline のデータは
+  central GC の前後で変化しない。
+- `.metro/sidelines/<id>/objects`（`pack_sideline` が作る中央バックアップ）は `objects/` の外なので
+  central GC は触らない。掃除は将来 `gc --sidelines` で行う（sideline が登録されている間は残す）。
+- 将来、ストア間参照（sideline が central の object を指す等）を導入する場合は、
+  **central GC に保護情報を渡す設計を同時に決める**。決めずに参照を追加してはならない。
 
 ## 4. 到達可能性の走査
 
-`fsck::reachable_from` を唯一の実装とする（BUG-0003 で型分岐を導入済み）。
+`walk_objects` を唯一の実装とする（BUG-0003 で型分岐を導入済み）。
 
 | object 型 | 辿る先 |
 |---|---|
 | Commit | tree、および全 parent（反復 DFS。再帰は使わない） |
-| Tree | 各 entry の blob / tree。Mount entry は辿らない |
+| Tree | 各 entry の blob / tree。**Mount entry は辿らない** |
 | Blob | なし |
 | ChunkList | 各 chunk |
 
-- 読み込み失敗（欠損）は走査を止めない。`gc` は事前の `fsck --all-lines` が error 0 であることを条件に
-  しているため、欠損があればそもそも実行されない。
+- **Mount を辿らない理由**: Mount は「別ストア（sideline）の head を指すポインタ」であり、
+  central の object graph の node ではない。central のストアに該当 object は存在せず、存在検査も
+  できない。外部ストアのライフサイクルは central GC の責任範囲外とする（§3.3）。
+- 読み込み失敗（欠損）は走査を止めない。`gc` は事前の `fsck --all-lines` が error 0 であることを
+  条件にしているため、欠損があればそもそも実行されない。
 - 未知の型は辿らない（format 拡張時にここを更新する）。
 
 ## 5. 削除候補と dry-run
@@ -80,7 +135,7 @@ fsck 側は index の blob を見ていない。このため `add` 直後の `fs
 all      = store.list_object_ids()        # loose ∪ packed
 loose    = store.list_loose_object_ids()
 packed   = all - loose
-R        = reachable_from(roots)
+R        = reachable(roots)
 loose_unreachable  = loose  - R
 packed_unreachable = packed - R
 ```
@@ -90,26 +145,27 @@ packed_unreachable = packed - R
 
 ## 6. 削除手順（G8）
 
-順序は「pack から消す → loose を消す」。どの中間状態でも**reachable の唯一のコピーを失わない**。
+順序は「pack から消す → loose を消す」。**新 pack が完全に利用可能になるまで旧 pack を削除しない**。
 
 ```text
 1. locks: repo-wide exclusive + 全 line lock + packs.lock exclusive
 2. fsck --all-lines が error 0（warning は許容）でなければ拒否
-3. roots / R を計算
+3. ReachabilityResult を計算（§3.1）。errors があれば中断
 4. loose_unreachable, packed_unreachable を求める
 5. dry-run なら報告して終了
 6. packed_unreachable が 1 件以上あれば repack:
    a. 既存 pack をすべて end-to-end 検証（1 つでも壊れていれば中断）
    b. 新しい pack に「packed ∩ R」を書く（複数 pack の重複は id で dedupe）
-   c. 新 pack を publish（検証 → rename → fsync）
-   d. 新 pack がすべての packed ∩ R を含むことを件数で確認
-   e. 旧 pack を retire（exclusive lock 保持中に削除、packs/ を fsync）
+   c. 新 pack の全 object を検証（書き込み時 hash + publish 時 checksum）
+   d. pack と index の整合性を検証（件数・offset・checksum）
+   e. publish を完了（pack → index の順に rename、両ファイルと packs/ を fsync）
+   f. publish 済み pack が読めることを確認（index 経由で全 object を読む）
+   g. 旧 pack を retire（exclusive lock 保持中に削除、packs/ を fsync）
 7. loose_unreachable を unlink（`NotFound` は無視、busy は残す）
 8. 影響ディレクトリを fsync、audit に `gc` を記録
 ```
 
-- 6 で「packed ∩ R が空」になる場合は pack を書かず、旧 pack を retire して終わる
-  （空 pack は作らない。`packs/` が空になるのは正常）。
+- 6c〜6f は「新 pack が完全に利用可能になるまで」の条件。1 つでも欠ければ 6g に進まない。
 - `METRO_PACK_WORKERS` は repack でも使う（既存 builder を流用）。
 - 1 つの pack だけを部分的に書き換えることはしない（pack は不変・publish 単位）。
 - `gc` が repack を行うのは **packed_unreachable > 0 のときだけ**。到達不能が loose にしか無い場合、
@@ -117,21 +173,31 @@ packed_unreachable = packed - R
 
 ### 6.1 安全条件（削除してよい条件）
 
-1. 事前 `fsck --all-lines` が error 0。
+1. 事前 `fsck --all-lines` が error 0、`ReachabilityResult.errors` が空。
 2. root 集合が §3 の全項目を満たす（実装は単一関数）。
-3. repack では、旧 pack 退役前に「新 pack が packed ∩ R をすべて含む」ことを確認済み。
+3. repack では、旧 pack 退役前に §6 の 6c〜6f を完了している。
 4. 破損 pack がある場合は repack を中断し、何も削除しない。
-5. loose 削除は `gc --prune-packed` の既存安全条件（§8.2）を流用しない。こちらは**到達性**が根拠で、
-   pack 側のコピー有無を問わず削除してよい（unreachable の定義そのもの）。
+5. loose 削除は到達性が根拠であり、pack 側のコピー有無を問わない（unreachable の定義そのもの）。
 6. Windows で unlink が busy の object は残し、`busy` として報告する（既存と同じ）。
+
+### 6.2 到達可能 packed が 0 件の場合
+
+- 到達可能な packed object が存在しない場合、**新規 pack は生成しない**。
+- 既存 pack はすべて退役対象とする（`packs/` が空になるのは正常）。
+- ただし **到達可能な loose object は通常の loose object として保持する**（削除しない）。
+
+例: 到達可能 packed 0 / 到達可能 loose 100 / 到達不能が大量、のとき、
+全 pack を退役させたうえで loose の 100 個は残し、到達不能だけを削除する。
+「pack を全退役させる」ことと「loose を消す」ことを混同しない。
 
 ## 7. 中断・再実行
 
 | 中断位置 | 状態 | 再実行 |
 |---|---|---|
 | 6b の前後 | 旧 pack は無傷、新 pack は未 publish | 何も失われない。やり直す |
-| 6c と 6e の間 | 新 pack と旧 pack が併存 | 読み込みは id で dedupe。再実行で retire が完了する（G6 と同じ） |
-| 6e と 7 の間 | loose の重複が残る | 再実行で削除される |
+| 6c〜6f の途中 | 旧 pack は無傷。新 pack は未 publish または不完全 | publish 前に落ちた pack は孤立として無視される。やり直す |
+| 6g の前後 | 新 pack と旧 pack が併存 | 読み込みは id で dedupe。再実行で retire が完了する（G6 と同じ） |
+| 6g と 7 の間 | loose の重複が残る | 再実行で削除される |
 | 7 の途中 | 一部だけ削除 | 冪等（`NotFound` 無視） |
 
 - どの時点で落ちても `fsck --all-lines` は error 0 を維持する。
@@ -139,16 +205,26 @@ packed_unreachable = packed - R
 
 ## 8. 報告形式
 
-`GcReport` を拡張する（既存フィールドは残す）。
+`GcReport` を拡張する（既存フィールドは残す）。報告は監査・検証のため、状態と削除を区別する。
 
 ```json
-{"gc":{"scanned":100102,"reachable":100100,"unreachable":["..."],
-       "loose_unreachable":2,"packed_unreachable":0,
-       "removed":2,"repacked_objects":0,"retired_packs":0,"dry_run":false}}
+{"gc":{"scanned":100102,"reachable":100100,
+       "reachable_loose":100,   "reachable_packed":100000,
+       "unreachable":["..."],
+       "loose_unreachable":2,   "packed_unreachable":0,
+       "removed_loose":2,       "removed_packed":0,
+       "retired_packs":0,       "removed_total":2,
+       "repacked_objects":0,    "dry_run":false}}
 ```
 
-- `unreachable` は後方互換のため loose + packed の和集合。
-- 人間向け表示は `scanned / reachable / unreachable (loose X, packed Y) / removed / repacked / retired`。
+| フィールド | 意味 |
+|---|---|
+| `reachable_loose` / `reachable_packed` | 保持対象の内訳 |
+| `removed_loose` / `removed_packed` | 削除した object の内訳 |
+| `retired_packs` | 退役した pack 数 |
+| `removed_total` | 削除した object の総数 |
+| `repacked_objects` | 新 pack に書き直した object 数 |
+| `unreachable` | 後方互換のため loose + packed の和集合 |
 
 ## 9. 回帰テスト計画
 
@@ -160,29 +236,33 @@ packed_unreachable = packed - R
 4. `gc --dry-run` が packed 候補を報告し、何も消さない。
 5. 破損 pack があると `gc` が中断し、loose / pack とも削除しない。
 6. pack 退役と loose 削除の間で SIGKILL → `fsck` 0、再実行で完了（crash 検査の追加）。
-7. 全 object が unreachable のとき、空 pack を作らず `packs/` が空になる。
+7. 到達可能 packed が 0 件のとき、空 pack を作らず全 pack を退役し、到達可能 loose は残る（§6.2）。
 8. `index.next` にのみ存在する blob が root として残る。
-9. `fsck --all-lines` の `unreachable` と `gc --dry-run` の `unreachable` が一致する（§3.1 の回帰）。
+9. `index.next` が破損しているとき、`gc` が削除処理へ進まない（§3.2）。
+10. `fsck --all-lines` の `unreachable` と `gc --dry-run` の候補が一致する（BUG-0012）。
+11. sideline のデータが central GC の前後で変化しない（§3.3）。
 
-## 10. 実装順（G7 → G8）
+## 10. 実装順
 
-1. **G7-a**: root 収集を `Repository::reachability_roots()` に一本化し、`fsck_all_lines` から使う。
-   `index.next` を追加。§9-9 のテスト。
-2. **G7-b**: `fsck` の `unreachable` 報告を新しい root 集合に合わせる（誤報告の解消）。
-3. **G8-a**: `GcReport` に `packed_unreachable` / `repacked_objects` / `retired_packs` を追加。
-   dry-run の報告のみ先に実装（削除はまだ）。
-4. **G8-b**: pack の除外フィルタ付き repack（compaction の経路を流用）と旧 pack 退役。
-5. **G8-c**: loose 削除を repack 後に移動。crash 検査を追加。
-6. spec 拡張と CI green を確認して完了。
-
-## 11. 承認が必要な決定（D19 候補）
-
-| # | 論点 | 推奨 |
+| 段階 | 内容 | 完了条件 |
 |---|---|---|
-| D19-1 | `gc` が loose と packed の両方を削除するか、`--repack` などで分けるか | **統合**（`gc` 1 回で両方。repack は packed 候補がある時だけ） |
-| D19-2 | packed の削除方法 | **到達可能 packed のみの新 pack を作り旧 pack を退役**（pack 単位の部分削除はしない） |
-| D19-3 | 到達可能 packed が 0 件のとき | **空 pack を作らず全 pack を退役** |
-| D19-4 | `index.next` を root に含めるか | **含める**（保守側。`recover` 前でも失わない） |
-| D19-5 | sideline の中央バックアップ（`.metro/sidelines/`）の掃除 | **今回の対象外**。将来 `gc --sidelines` で、sideline が現存する間は残す |
+| G7-1 | Root Set Specification | §3 の全 root を定義（本稿） |
+| G7-2 | 共通 Reachability 実装 | `collect_roots` / `walk_objects` / `ReachabilityResult` を fsck と gc が共用 |
+| G7-3 | 回帰テスト | staged blob・`index.next`・sideline を含む全ケースで fsck と gc が一致 |
+| G8-1 | `gc --dry-run` | 削除候補（loose / packed / 内訳）を正確に表示 |
+| G8-2 | 新 pack 構築 | 到達可能 object のみを格納 |
+| G8-3 | atomic publish / retire | 中断時にデータを失わない（§6 の 6c〜6g） |
+| G8-4 | loose 削除 | 冪等性・fsync を検証 |
+| G8-5 | 障害試験 | SIGKILL 後の再実行で正常復旧 |
+
+## 11. 決定事項（D19、2026-11-15 承認）
+
+| # | 論点 | 決定 |
+|---|---|---|
+| D19-1 | `gc` が loose と packed の両方を削除するか | **統合**（`gc` 1 回。repack は packed 候補がある時だけ）。報告は §8 の内訳付き |
+| D19-2 | packed の削除方法 | **到達可能 packed のみの新 pack を作り旧 pack を退役**。§6 の 6c〜6g を条件とする |
+| D19-3 | 到達可能 packed が 0 件のとき | **空 pack を作らず全 pack を退役。到達可能 loose は保持**（§6.2） |
+| D19-4 | `index.next` を root に含めるか | **含める**。解析不能なら GC 中断（§3.2） |
+| D19-5 | sideline を対象に含めるか | **今回の対象外**。ストア境界を §3.3 に明記。将来 `gc --sidelines` |
 
 未決のまま残すもの: pack 内 delta（無関係）、`gc` の既定 worker 数（既存 `METRO_PACK_WORKERS` に従う）。

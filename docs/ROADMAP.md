@@ -258,8 +258,8 @@
 | D14-G4 | Compaction 設計 | 複数 pack 統合仕様 | **完了（`PACK.md` §8.4）** |
 | D14-G5 | `gc --compact` | 重複除去・atomic publish | **実装済み** |
 | D14-G6 | 旧 pack retirement | reader 保護・クラッシュ復旧 | **実装済み（exclusive lock 保持中に削除、再実行で解消）** |
-| D14-G7 | 到達可能性判定 | root 集合の完全性 | 仕様草案 `docs/GC.md`（D19 決議待ち） |
-| D14-G8 | Prune 統合 | 到達不能 object の安全な削除 | 未着手（compaction に除外フィルタを足す。仕様は `docs/GC.md`） |
+| D14-G7 | 到達可能性判定 | root 集合の完全性 | D19 決定済み。`docs/GC.md` の G7-1〜G7-3 を実装中 |
+| D14-G8 | Prune 統合 | 到達不能 object の安全な削除 | D19 決定済み。`docs/GC.md` の G8-1〜G8-5（compaction に除外フィルタ） |
 
 並列削除: `gc --prune-packed` は fanout directory 単位で並列に unlink する（同じ排他ロックの内側）。
 
