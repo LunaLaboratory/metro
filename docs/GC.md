@@ -275,8 +275,9 @@ packed_unreachable = packed - R
   同じ状態で 2 回実行すると `Reachability` は完全一致する（テストあり）。
 - 検証: `cargo test` 142（metro-core。新規 6 件:
   staged blob / index.next / 破損 index.next / 参照先欠損 / 重複 parent と決定性 / Mount 非追跡）、
-  `v0.3-storage` は 135 → **144 チェック**（fsck と gc の一致、破損 index.next の拒否を追加）。
-  CI は 4 spec strict green（264 / 734 / 526 / 144）。
+  `v0.3-storage` は 135 → **150 チェック**（fsck と gc の一致、破損 index.next の拒否、
+  `gc` の SIGKILL 中断と再実行を追加）。
+  CI は 4 spec strict green（264 / 734 / 526 / 150）。
 
 ## 11. 決定事項（D19、2026-11-15 承認）
 

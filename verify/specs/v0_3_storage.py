@@ -544,6 +544,28 @@ def crash_gc(ctx):
         check_kill(f"prune-{when}", repo, ["gc", "--prune-packed"], f"unlink:signal=KILL:when={when}")
         ctx.ok(f"xgc.prune-{when}.retry", repo.run("gc", "--prune-packed"))
 
+    # Plain `gc` (reachability deletion) is idempotent across SIGKILL: a
+    # missing object is `NotFound`, and the keep-set is re-derived on retry.
+    for when in (1,):
+        repo = ctx.repo(f"xgc-plain-{when}")
+        repo.commit_file("a.txt", "one\n", "one")
+        repo.write("orphan.txt", "orphan\n")
+        repo.ok("add", "orphan.txt")
+        repo.ok("reset", "--mixed", "HEAD")
+        check_kill(f"plain-{when}", repo, ["gc"], f"unlink:signal=KILL:when={when}")
+        ctx.ok(f"xgc.plain-{when}.retry", repo.run("gc"))
+        ctx.contains(
+            f"xgc.plain-{when}.clean",
+            repo.run("gc", "--dry-run").out,
+            "unreachable 0",
+        )
+        ctx.eq(
+            f"xgc.plain-{when}.fsck_all",
+            repo.run("fsck", "--all-lines").code,
+            0,
+            critical=True,
+        )
+
     for when in (1, 2):
         repo = ctx.repo(f"xgc-compact-{when}")
         repo.commit_file("a.txt", "one\n", "one")
