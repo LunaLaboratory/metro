@@ -101,7 +101,7 @@ def cmd_kit(args: argparse.Namespace) -> int:
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 bin=${{1:-}}
-out=${{2:-$here/results}}
+out=${{2:-${{TMPDIR:-/tmp}}/metro-results}}
 if [ -z "$bin" ] || [ ! -x "$bin" ]; then
     echo "usage: sh grade.sh <path-to-metro-binary> [output-dir]" >&2
     exit 2
