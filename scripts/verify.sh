@@ -7,7 +7,7 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SPEC=${1:-v0.2-line}
-OUT=${2:-"$ROOT/target/verify-$SPEC"}
+OUT=${2:-"${TMPDIR:-/tmp}/metro-verify-$SPEC"}
 BIN=${METRO_BIN:-"${CARGO_TARGET_DIR:-$ROOT/target}/release/metro"}
 
 if [ ! -x "$BIN" ]; then
