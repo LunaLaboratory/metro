@@ -56,6 +56,14 @@ pub struct GcReport {
     pub removed: usize,
 }
 
+/// Lines, tags and tombstones: the inputs shared by `fsck --all-lines` and
+/// `gc` (D19 / BUG-0012).
+type ReachabilityInputs = (
+    Vec<(LineId, String)>,
+    Vec<(String, ObjectId)>,
+    Vec<(String, ObjectId)>,
+);
+
 /// Result of `gc --pack` (D14). Loose objects are kept; only a pack and its
 /// index are added.
 #[derive(Clone, Debug)]
@@ -2183,10 +2191,7 @@ impl Repository {
         let start = profile::stamp();
         let mut report = crate::fsck::run(
             &self.store,
-            &self.refs,
             &self.metro_dir,
-            &self.index_path(),
-            &self.index_next_path(),
             self.line_id,
             self.config.max_path_bytes,
         )?;
@@ -2195,8 +2200,10 @@ impl Repository {
         Ok(report)
     }
 
-    /// Check every line, tag and tombstone in the repository.
-    pub fn fsck_all_lines(&self) -> Result<crate::fsck::FsckReport, CoreError> {
+    /// The inputs of the shared reachability analysis: every line, tag and
+    /// tombstone. Both `fsck --all-lines` and `gc` build their keep-set from
+    /// this (D19, BUG-0012).
+    pub(crate) fn reachability_inputs(&self) -> Result<ReachabilityInputs, CoreError> {
         let mut lines = Vec::new();
         for meta in self.list_lines()? {
             let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
@@ -2209,6 +2216,12 @@ impl Repository {
                 .map_err(|_| CoreError::CorruptRef(format!("invalid tombstone head for {id}")))?;
             tombstones.push((id, head));
         }
+        Ok((lines, tags, tombstones))
+    }
+
+    /// Check every line, tag and tombstone in the repository.
+    pub fn fsck_all_lines(&self) -> Result<crate::fsck::FsckReport, CoreError> {
+        let (lines, tags, tombstones) = self.reachability_inputs()?;
         let start = profile::stamp();
         let report = crate::fsck::run_all(
             &self.store,
@@ -2236,7 +2249,8 @@ impl Repository {
     }
 
     /// Delete objects that are not reachable from any line, tag or tombstone.
-    /// `dry_run` only reports them. Refuses to run when `fsck` finds errors.
+    /// `dry_run` only reports them. Refuses to run when `fsck` finds errors or
+    /// when the shared reachability analysis cannot read a root (D19).
     pub fn gc(&self, dry_run: bool) -> Result<GcReport, CoreError> {
         let _repo = self.repo_lock()?;
         let _locks = self.lock_all_lines()?;
@@ -2246,9 +2260,26 @@ impl Repository {
                 "gc refused: fsck reports errors".to_owned(),
             ));
         }
-        let roots = self.gc_roots()?;
-        let reachable =
-            crate::fsck::reachable_from(&self.store, &roots, self.config.max_path_bytes);
+        let (lines, tags, tombstones) = self.reachability_inputs()?;
+        let analysis = crate::reachability::analyze(
+            &self.store,
+            &self.metro_dir,
+            &lines,
+            &tags,
+            &tombstones,
+            self.config.max_path_bytes,
+        );
+        if !analysis.ok() {
+            let first = analysis
+                .errors
+                .first()
+                .map(|issue| issue.message.clone())
+                .unwrap_or_default();
+            return Err(CoreError::Config(format!(
+                "gc refused: reachability is incomplete: {first}"
+            )));
+        }
+        let reachable = analysis.reachable;
         let all = self.store.list_object_ids()?;
         let scanned = all.len();
         let unreachable: Vec<ObjectId> = all
@@ -2587,33 +2618,6 @@ impl Repository {
             let _ = crate::audit::record(&self.metro_dir, "prune-packed", ObjectId::ZERO);
         }
         Ok(report)
-    }
-
-    fn gc_roots(&self) -> Result<Vec<ObjectId>, CoreError> {
-        let mut roots = Vec::new();
-        for meta in self.list_lines()? {
-            let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
-            if let Some(reference) = RefStore::new(&self.metro_dir, id).read()? {
-                if !reference.head.is_zero() {
-                    roots.push(reference.head);
-                }
-            }
-            let index = Index::read(&self.lines.line_dir(id).join("index"), id)?;
-            for entry in index.entries() {
-                roots.push(entry.blob_id);
-            }
-        }
-        for (_, head) in self.list_tags()? {
-            roots.push(head);
-        }
-        for (_, tombstone) in self.lines.read_tombstones()?.lines {
-            let head = ObjectId::from_hex(&tombstone.head)
-                .map_err(|_| CoreError::CorruptRef("invalid tombstone head".to_owned()))?;
-            if !head.is_zero() {
-                roots.push(head);
-            }
-        }
-        Ok(roots)
     }
 
     /// Rebuild the index from the current ref head. Staged changes are lost.

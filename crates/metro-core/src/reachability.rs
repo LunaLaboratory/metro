@@ -1,0 +1,706 @@
+//! Shared reachability for `fsck` and `gc` (D19, BUG-0012).
+//!
+//! The rule "which objects must be kept" lives here and nowhere else:
+//!
+//! ```text
+//! collect_roots()  → line refs / indexes / index.next / tags / tombstones
+//! walk()           → commit, tree, blob, chunk list
+//! Reachability     → reachable set + errors (fail-closed)
+//! ```
+//!
+//! `fsck`, `gc --dry-run` and `gc` all consume this module, so a root added
+//! here is protected by every caller at once. Mount entries are deliberately
+//! not followed: they point into a sideline's own object store, which central
+//! GC neither owns nor may delete (see `docs/GC.md` §3.3, §4).
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+
+use metro_domain::{LineId, Object, ObjectId, ObjectType, TreeEntryKind, MAX_TREE_DEPTH};
+use metro_storage::ObjectStore;
+
+use crate::index::Index;
+use crate::refs::RefStore;
+
+/// Why an object is a root. Kept small; used for diagnostics and test asserts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RootKind {
+    LineRef,
+    Index,
+    IndexNext,
+    Tag,
+    Tombstone,
+}
+
+/// A root object and where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root {
+    pub id: ObjectId,
+    pub kind: RootKind,
+    pub source: String,
+}
+
+/// A failure while deciding what to keep. Any error makes `gc` fail closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReachabilityError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// Collected roots plus the problems found while reading their sources.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Roots {
+    pub entries: Vec<Root>,
+    pub errors: Vec<ReachabilityError>,
+}
+
+impl Roots {
+    pub fn push(&mut self, id: ObjectId, kind: RootKind, source: impl Into<String>) {
+        if id.is_zero() {
+            return;
+        }
+        self.entries.push(Root {
+            id,
+            kind,
+            source: source.into(),
+        });
+    }
+
+    pub fn error(&mut self, code: &'static str, message: impl Into<String>) {
+        self.errors.push(ReachabilityError {
+            code,
+            message: message.into(),
+        });
+    }
+}
+
+/// Result of a reachability analysis: deterministic and independent of the
+/// caller.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reachability {
+    pub roots: Vec<Root>,
+    pub reachable: BTreeSet<ObjectId>,
+    pub errors: Vec<ReachabilityError>,
+}
+
+impl Reachability {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Everything needed to describe one line's keep-set.
+#[derive(Clone, Debug, Default)]
+pub struct LineSnapshot {
+    pub roots: Roots,
+    /// `None` when the ref file is missing or unreadable (already an error).
+    pub head: Option<ObjectId>,
+    pub head_generation: Option<u64>,
+    pub index_head: Option<ObjectId>,
+    pub index_generation: Option<u64>,
+    pub index_missing: bool,
+    pub index_next_pending: bool,
+}
+
+/// Read one line's ref, index and `index.next`, and turn them into roots.
+///
+/// Errors are recorded, not returned: `gc` must refuse to delete anything when
+/// a root cannot be read, while `fsck` reports the same problems.
+pub fn snapshot_line(
+    store: &ObjectStore,
+    metro_dir: &Path,
+    line_id: LineId,
+    label: &str,
+) -> LineSnapshot {
+    let mut snapshot = LineSnapshot::default();
+
+    let reference = match RefStore::new(metro_dir, line_id).read() {
+        Ok(Some(reference)) => Some(reference),
+        Ok(None) => {
+            snapshot
+                .roots
+                .error("ref", format!("{label}: ref file is missing"));
+            None
+        }
+        Err(error) => {
+            snapshot.roots.error("ref", format!("{label}: {error}"));
+            None
+        }
+    };
+    if let Some(reference) = &reference {
+        snapshot.head = Some(reference.head);
+        snapshot.head_generation = Some(reference.generation);
+        snapshot
+            .roots
+            .push(reference.head, RootKind::LineRef, format!("{label} head"));
+    }
+
+    let index_path = metro_dir.join("lines").join(line_id.to_hex()).join("index");
+    snapshot.index_missing = !index_path.is_file();
+    let index = match Index::read(&index_path, line_id) {
+        Ok(index) => index,
+        Err(error) => {
+            snapshot.roots.error("index", format!("{label}: {error}"));
+            Index::empty(line_id)
+        }
+    };
+    if !snapshot.index_missing {
+        snapshot.index_head = Some(index.head);
+        snapshot.index_generation = Some(index.index_generation);
+    }
+    add_index_roots(
+        store,
+        &index,
+        RootKind::Index,
+        &format!("{label} index"),
+        &mut snapshot.roots,
+    );
+
+    let index_next_path = metro_dir
+        .join("lines")
+        .join(line_id.to_hex())
+        .join("index.next");
+    if index_next_path.is_file() {
+        match Index::read(&index_next_path, line_id) {
+            Ok(next) => {
+                snapshot.index_next_pending = true;
+                add_index_roots(
+                    store,
+                    &next,
+                    RootKind::IndexNext,
+                    &format!("{label} index.next"),
+                    &mut snapshot.roots,
+                );
+            }
+            Err(error) => {
+                // A pending index that cannot be parsed may still be the only
+                // reference to staged objects: never guess, refuse to delete.
+                snapshot.roots.error(
+                    "index_next",
+                    format!("{label}: index.next is unreadable: {error}"),
+                );
+            }
+        }
+    }
+
+    snapshot
+}
+
+/// Validate index entries and add them as roots.
+///
+/// An index entry must point at a blob or a chunk list. Anything else is a
+/// corrupt index that must not be trusted as a keep-set.
+fn add_index_roots(
+    store: &ObjectStore,
+    index: &Index,
+    kind: RootKind,
+    source: &str,
+    roots: &mut Roots,
+) {
+    for entry in index.entries() {
+        match store.object_type(entry.blob_id) {
+            Ok(ObjectType::Blob) | Ok(ObjectType::ChunkList) => {
+                roots.push(entry.blob_id, kind, format!("{source}: {}", entry.path));
+            }
+            Ok(other) => roots.error(
+                "index_entry_type",
+                format!(
+                    "{source}: entry {} points to {other:?}, expected blob or chunk list",
+                    entry.path
+                ),
+            ),
+            Err(error) => roots.error(
+                "index_missing_blob",
+                format!(
+                    "{source}: entry {} points to missing {}: {error}",
+                    entry.path, entry.blob_id
+                ),
+            ),
+        }
+    }
+}
+
+/// Tags and tombstones are roots regardless of their object type. `fsck`
+/// additionally enforces that they point at commits; `gc` must stay
+/// conservative even when that check fails.
+pub fn meta_roots(tags: &[(String, ObjectId)], tombstones: &[(String, ObjectId)]) -> Roots {
+    let mut roots = Roots::default();
+    for (name, head) in tags {
+        roots.push(*head, RootKind::Tag, format!("tag {name}"));
+    }
+    for (name, head) in tombstones {
+        roots.push(*head, RootKind::Tombstone, format!("tombstone {name}"));
+    }
+    roots
+}
+
+/// Collect every root for a whole repository and walk it once.
+pub fn analyze(
+    store: &ObjectStore,
+    metro_dir: &Path,
+    lines: &[(LineId, String)],
+    tags: &[(String, ObjectId)],
+    tombstones: &[(String, ObjectId)],
+    max_path_bytes: usize,
+) -> Reachability {
+    let mut roots = Roots::default();
+    for (id, name) in lines {
+        let snapshot = snapshot_line(store, metro_dir, *id, name);
+        roots.entries.extend(snapshot.roots.entries);
+        roots.errors.extend(snapshot.roots.errors);
+    }
+    let meta = meta_roots(tags, tombstones);
+    roots.entries.extend(meta.entries);
+    roots.errors.extend(meta.errors);
+    walk(store, &roots, max_path_bytes)
+}
+
+/// Walk every root and return the reachable set.
+///
+/// Deterministic: roots are visited in the order given, the reachable set is a
+/// `BTreeSet`, and errors are appended in traversal order. Duplicate and cyclic
+/// references are handled by `visited`.
+pub fn walk(store: &ObjectStore, roots: &Roots, max_path_bytes: usize) -> Reachability {
+    let mut state = WalkState {
+        max_path_bytes,
+        visited: HashSet::new(),
+        reachable: BTreeSet::new(),
+        errors: Vec::new(),
+    };
+    for root in &roots.entries {
+        state.walk_root(store, root);
+    }
+    let mut errors = roots.errors.clone();
+    errors.extend(state.errors);
+    Reachability {
+        roots: roots.entries.clone(),
+        reachable: state.reachable,
+        errors,
+    }
+}
+
+struct WalkState {
+    max_path_bytes: usize,
+    visited: HashSet<ObjectId>,
+    reachable: BTreeSet<ObjectId>,
+    errors: Vec<ReachabilityError>,
+}
+
+impl WalkState {
+    fn error(&mut self, code: &'static str, message: impl Into<String>) {
+        self.errors.push(ReachabilityError {
+            code,
+            message: message.into(),
+        });
+    }
+
+    fn walk_root(&mut self, store: &ObjectStore, root: &Root) {
+        let object_type = match store.object_type(root.id) {
+            Ok(object_type) => object_type,
+            Err(error) => {
+                self.error("object", format!("{}: {error}", root.source));
+                return;
+            }
+        };
+        // A ref must point at a commit. Index roots carry blobs / chunk lists,
+        // and tag / tombstone heads are validated by `fsck` separately; those
+        // are followed by their actual type so that a corrupt ref can never
+        // make a reachable object look deletable.
+        if root.kind == RootKind::LineRef && object_type != ObjectType::Commit {
+            self.error(
+                "ref_not_commit",
+                format!("{} is {object_type:?}, expected commit", root.id),
+            );
+            return;
+        }
+        match object_type {
+            ObjectType::Commit => self.walk_commit(store, root.id),
+            ObjectType::Tree => self.walk_tree(store, root.id, "", 0),
+            ObjectType::Blob => {
+                self.reachable.insert(root.id);
+            }
+            ObjectType::ChunkList => self.walk_chunklist_root(store, root.id),
+        }
+    }
+
+    /// Commit history can be long (the VM power-loss run reached ~11k commits),
+    /// so parents are walked with an explicit stack, never recursion.
+    fn walk_commit(&mut self, store: &ObjectStore, root: ObjectId) {
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if !self.visited.insert(id) {
+                continue;
+            }
+            match store.read(id) {
+                Ok(Object::Commit(commit)) => {
+                    self.reachable.insert(id);
+                    self.walk_tree(store, commit.tree(), "", 0);
+                    for parent in commit.parents() {
+                        if !self.visited.contains(parent) {
+                            pending.push(*parent);
+                        }
+                    }
+                }
+                Ok(other) => self.error(
+                    "ref_not_commit",
+                    format!("{id} is {:?}, expected commit", other.object_type()),
+                ),
+                Err(error) => self.error("object", format!("{id}: {error}")),
+            }
+        }
+    }
+
+    fn walk_tree(&mut self, store: &ObjectStore, id: ObjectId, prefix: &str, depth: usize) {
+        if depth > MAX_TREE_DEPTH {
+            self.error("tree_depth", format!("tree depth exceeds {MAX_TREE_DEPTH}"));
+            return;
+        }
+        if !self.visited.insert(id) {
+            return;
+        }
+        match store.read(id) {
+            Ok(Object::Tree(tree)) => {
+                self.reachable.insert(id);
+                for entry in tree.entries() {
+                    let path = if prefix.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{prefix}/{}", entry.name)
+                    };
+                    if path.len() > self.max_path_bytes {
+                        self.error("path_too_long", format!("{path}: {} bytes", path.len()));
+                        continue;
+                    }
+                    match entry.kind {
+                        TreeEntryKind::Tree => self.walk_tree(store, entry.id, &path, depth + 1),
+                        TreeEntryKind::Blob => match store.object_type(entry.id) {
+                            // The header is enough; every object's content hash
+                            // is verified separately by `fsck`.
+                            Ok(ObjectType::Blob) => {
+                                self.reachable.insert(entry.id);
+                            }
+                            Ok(other) => self.error(
+                                "tree_entry_type",
+                                format!("{path}: expected blob, got {other:?}"),
+                            ),
+                            Err(error) => self.error("object", format!("{path}: {error}")),
+                        },
+                        TreeEntryKind::ChunkList => match store.read(entry.id) {
+                            Ok(Object::ChunkList(list)) => {
+                                self.reachable.insert(entry.id);
+                                self.walk_chunks(store, &list, &path);
+                            }
+                            Ok(other) => self.error(
+                                "tree_entry_type",
+                                format!(
+                                    "{path}: expected chunk list, got {:?}",
+                                    other.object_type()
+                                ),
+                            ),
+                            Err(error) => self.error("object", format!("{path}: {error}")),
+                        },
+                        TreeEntryKind::Mount => {
+                            // A Mount points into a sideline's own object store.
+                            // It is not a central object: do not read it, do not
+                            // mark it reachable, and never delete through it
+                            // (docs/GC.md §3.3).
+                        }
+                    }
+                }
+            }
+            Ok(other) => self.error(
+                "expected_tree",
+                format!("{id} is {:?}, expected tree", other.object_type()),
+            ),
+            Err(error) => self.error("object", format!("{id}: {error}")),
+        }
+    }
+
+    fn walk_chunklist_root(&mut self, store: &ObjectStore, id: ObjectId) {
+        match store.read(id) {
+            Ok(Object::ChunkList(list)) => {
+                self.reachable.insert(id);
+                self.walk_chunks(store, &list, "");
+            }
+            Ok(other) => self.error(
+                "root_type",
+                format!("{id} is {:?}, expected chunk list", other.object_type()),
+            ),
+            Err(error) => self.error("object", format!("{id}: {error}")),
+        }
+    }
+
+    fn walk_chunks(&mut self, store: &ObjectStore, list: &metro_domain::ChunkList, path: &str) {
+        for chunk in list.chunks() {
+            match store.read(chunk.id) {
+                Ok(Object::Blob(blob)) => {
+                    if blob.bytes().len() as u64 != chunk.len {
+                        self.error(
+                            "chunk_length",
+                            format!("{path}: chunk {} has an unexpected length", chunk.id),
+                        );
+                    } else {
+                        self.reachable.insert(chunk.id);
+                    }
+                }
+                Ok(other) => self.error(
+                    "chunk_type",
+                    format!("{path}: chunk {} is {:?}", chunk.id, other.object_type()),
+                ),
+                Err(error) => self.error("object", format!("{path}: {error}")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repository::Repository;
+    use metro_domain::{Blob, Commit, FileMode, Identity, Object, Tree, TreeEntry, TreeEntryKind};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "metro-reachability-test-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn init(dir: &TestDir) -> Repository {
+        Repository::init(dir.path(), "Test", "test@example.com").unwrap()
+    }
+
+    fn write_file(dir: &TestDir, name: &str, text: &str) {
+        fs::write(dir.path().join(name), text.as_bytes()).unwrap();
+    }
+
+    fn commit_file(repo: &Repository, dir: &TestDir, name: &str) -> ObjectId {
+        write_file(dir, name, "one\n");
+        repo.stage_file(name).unwrap();
+        repo.commit(name).unwrap()
+    }
+
+    fn analyze_repo(repo: &Repository) -> Reachability {
+        let (lines, tags, tombstones) = repo.reachability_inputs().unwrap();
+        analyze(
+            repo.store(),
+            repo.metro_dir(),
+            &lines,
+            &tags,
+            &tombstones,
+            repo.config().max_path_bytes,
+        )
+    }
+
+    fn identity() -> Identity {
+        Identity::new("Test", "test@example.com", 1, 0)
+    }
+
+    #[test]
+    fn staged_blob_is_a_root_for_fsck_and_gc() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        commit_file(&repo, &dir, "a.txt");
+        write_file(&dir, "staged.txt", "staged\n");
+        repo.stage_file("staged.txt").unwrap();
+        let staged = repo
+            .read_index()
+            .unwrap()
+            .entries()
+            .iter()
+            .find(|entry| entry.path == "staged.txt")
+            .unwrap()
+            .blob_id;
+
+        let analysis = analyze_repo(&repo);
+        assert!(analysis.ok(), "errors: {:?}", analysis.errors);
+        assert!(
+            analysis.reachable.contains(&staged),
+            "staged blob is not a root"
+        );
+
+        let fsck = repo.fsck_all_lines().unwrap();
+        assert!(fsck.ok(), "errors: {:?}", fsck.errors);
+        assert!(!fsck.unreachable.contains(&staged));
+        let gc = repo.gc(true).unwrap();
+        assert_eq!(
+            fsck.unreachable, gc.unreachable,
+            "fsck and gc disagree about unreachable objects"
+        );
+    }
+
+    #[test]
+    fn index_next_blob_is_a_root() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        commit_file(&repo, &dir, "a.txt");
+        let committed_index = fs::read(repo.index_path()).unwrap();
+
+        write_file(&dir, "staged.txt", "staged\n");
+        repo.stage_file("staged.txt").unwrap();
+        let staged = repo
+            .read_index()
+            .unwrap()
+            .entries()
+            .iter()
+            .find(|entry| entry.path == "staged.txt")
+            .unwrap()
+            .blob_id;
+        fs::copy(repo.index_path(), repo.index_next_path()).unwrap();
+        fs::write(repo.index_path(), &committed_index).unwrap();
+
+        let analysis = analyze_repo(&repo);
+        assert!(analysis.ok(), "errors: {:?}", analysis.errors);
+        assert!(
+            analysis.reachable.contains(&staged),
+            "index.next blob is not a root"
+        );
+
+        let fsck = repo.fsck_all_lines().unwrap();
+        assert!(fsck.ok(), "errors: {:?}", fsck.errors);
+        assert!(!fsck.unreachable.contains(&staged));
+        assert!(fsck.warnings.iter().any(|w| w.contains("index.next")));
+
+        repo.gc(false).unwrap();
+        assert!(
+            repo.store().exists(staged),
+            "gc removed an object referenced by index.next"
+        );
+    }
+
+    #[test]
+    fn corrupt_index_next_fails_closed() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        commit_file(&repo, &dir, "a.txt");
+        fs::write(repo.index_next_path(), b"not an index file").unwrap();
+
+        let fsck = repo.fsck_all_lines().unwrap();
+        assert!(
+            fsck.errors.iter().any(|issue| issue.code == "index_next"),
+            "errors: {:?}",
+            fsck.errors
+        );
+        let error = repo.gc(false).unwrap_err();
+        assert!(
+            format!("{error}").contains("fsck"),
+            "gc should refuse: {error}"
+        );
+    }
+
+    #[test]
+    fn missing_referenced_object_fails_closed() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        commit_file(&repo, &dir, "a.txt");
+        let blob = repo.read_index().unwrap().entries()[0].blob_id;
+        fs::remove_file(repo.store().object_path(blob)).unwrap();
+
+        assert!(repo.gc(false).is_err());
+        let fsck = repo.fsck_all_lines().unwrap();
+        assert!(!fsck.ok());
+    }
+
+    #[test]
+    fn duplicate_references_are_walked_once_and_deterministic() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        let head = commit_file(&repo, &dir, "a.txt");
+        let tree = repo.head_commit().unwrap().unwrap().tree();
+        let duplicated = Commit::new(
+            vec![head, head],
+            tree,
+            identity(),
+            identity(),
+            "duplicate parents",
+            repo.line_id(),
+        )
+        .unwrap();
+        let duplicated_id = repo.store().write(&Object::Commit(duplicated)).unwrap();
+        let reference = repo.ref_state().unwrap();
+        repo.refs()
+            .write(
+                Some(reference),
+                crate::refs::Ref {
+                    head: duplicated_id,
+                    generation: reference.generation + 1,
+                },
+            )
+            .unwrap();
+
+        let first = analyze_repo(&repo);
+        let second = analyze_repo(&repo);
+        assert!(first.ok(), "errors: {:?}", first.errors);
+        assert_eq!(first, second, "analysis is not deterministic");
+        assert!(first.reachable.contains(&head));
+        assert!(first.reachable.contains(&duplicated_id));
+    }
+
+    #[test]
+    fn mount_entries_are_not_followed() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        let blob = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"hello\n".to_vec())))
+            .unwrap();
+        let mount_head = ObjectId::from_bytes([7u8; 32]);
+        let tree = Tree::new(vec![
+            TreeEntry::new("a.txt", FileMode::Regular, TreeEntryKind::Blob, blob).unwrap(),
+            TreeEntry::new("mnt", FileMode::Directory, TreeEntryKind::Mount, mount_head).unwrap(),
+        ])
+        .unwrap();
+        let tree_id = repo.store().write(&Object::Tree(tree)).unwrap();
+        let commit = Commit::new(
+            vec![],
+            tree_id,
+            identity(),
+            identity(),
+            "mount",
+            repo.line_id(),
+        )
+        .unwrap();
+        let commit_id = repo.store().write(&Object::Commit(commit)).unwrap();
+        let unborn = repo.ref_state().unwrap();
+        repo.refs()
+            .write(
+                Some(unborn),
+                crate::refs::Ref {
+                    head: commit_id,
+                    generation: 1,
+                },
+            )
+            .unwrap();
+
+        let analysis = analyze_repo(&repo);
+        assert!(analysis.ok(), "errors: {:?}", analysis.errors);
+        assert!(analysis.reachable.contains(&blob));
+        assert!(
+            !analysis.reachable.contains(&mount_head),
+            "a Mount head must not enter the central keep-set"
+        );
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+}

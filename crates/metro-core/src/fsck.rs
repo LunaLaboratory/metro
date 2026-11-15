@@ -1,12 +1,11 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use metro_domain::{LineId, Object, ObjectId, ObjectType, TreeEntryKind, MAX_TREE_DEPTH};
+use metro_domain::{LineId, ObjectId};
 use metro_storage::ObjectStore;
 
 use crate::error::CoreError;
-use crate::index::Index;
-use crate::refs::RefStore;
+use crate::reachability::{self, LineSnapshot, ReachabilityError, Roots};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsckIssue {
@@ -37,6 +36,103 @@ impl FsckReport {
     }
 }
 
+fn add_analysis_errors(report: &mut FsckReport, errors: &[ReachabilityError]) {
+    for issue in errors {
+        report.error(issue.code, issue.message.clone());
+    }
+}
+
+/// Warnings that describe a line's local state (not its object graph).
+fn line_warnings(snapshot: &LineSnapshot, label: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if snapshot.index_missing {
+        warnings.push(format!("{label}: index file is missing"));
+    }
+    if snapshot.index_next_pending {
+        warnings.push(format!("{label}: index.next is pending; run metro recover"));
+    }
+    if let (Some(head), Some(index_head)) = (snapshot.head, snapshot.index_head) {
+        if !head.is_zero() && index_head != head {
+            warnings.push(format!(
+                "{label}: index head {index_head} does not match ref head {head}"
+            ));
+        }
+    }
+    if let (Some(generation), Some(index_generation)) =
+        (snapshot.head_generation, snapshot.index_generation)
+    {
+        if generation != index_generation {
+            warnings.push(format!(
+                "{label}: index generation {index_generation} does not match ref generation {generation}"
+            ));
+        }
+    }
+    warnings
+}
+
+/// Verify every object's content hash. `fsck` is the only place that pays this
+/// cost; `commit` relies on D15 (existence + type only).
+fn verify_objects(store: &ObjectStore, report: &mut FsckReport) -> Result<(), CoreError> {
+    for id in store.list_object_ids()? {
+        if let Err(error) = store.verify(id) {
+            report.error("corrupt_object", format!("{id}: {error}"));
+        }
+    }
+    Ok(())
+}
+
+/// Report every object that a keep-set does not reach. Deterministic because
+/// `list_object_ids` is sorted.
+fn mark_unreachable(
+    store: &ObjectStore,
+    reachable: &BTreeSet<ObjectId>,
+    report: &mut FsckReport,
+) -> Result<(), CoreError> {
+    for id in store.list_object_ids()? {
+        if !reachable.contains(&id) {
+            report.unreachable.push(id);
+        }
+    }
+    Ok(())
+}
+
+fn add_file_warnings(metro_dir: &Path, report: &mut FsckReport) -> Result<(), CoreError> {
+    for path in crate::worktree::list_temp_files(metro_dir)? {
+        report.warn(format!("leftover temp file: {}", path.display()));
+    }
+    if crate::audit::has_incomplete_tail(metro_dir) {
+        report.warn("audit log has an incomplete trailing record");
+    }
+    Ok(())
+}
+
+/// Check a single line (the current line of a repository handle).
+pub fn run(
+    store: &ObjectStore,
+    metro_dir: &Path,
+    line_id: LineId,
+    max_path_bytes: usize,
+) -> Result<FsckReport, CoreError> {
+    let label = line_id.to_hex();
+    let snapshot = reachability::snapshot_line(store, metro_dir, line_id, &label);
+    let mut report = FsckReport::default();
+    for warning in line_warnings(&snapshot, &label) {
+        report.warn(warning);
+    }
+
+    let analysis = reachability::walk(store, &snapshot.roots, max_path_bytes);
+    add_analysis_errors(&mut report, &analysis.errors);
+
+    verify_objects(store, &mut report)?;
+    // An unreadable ref means "we do not know what is reachable"; reporting an
+    // unreachable list then would be misleading (and gc would refuse anyway).
+    if snapshot.head.is_some() {
+        mark_unreachable(store, &analysis.reachable, &mut report)?;
+    }
+    add_file_warnings(metro_dir, &mut report)?;
+    Ok(report)
+}
+
 /// Add pack/index problems to a report. Called once per `fsck`, since
 /// verifying a pack reads it end to end.
 pub fn add_pack_problems(report: &mut FsckReport, store: &ObjectStore) -> Result<(), CoreError> {
@@ -62,292 +158,11 @@ pub fn add_pack_problems(report: &mut FsckReport, store: &ObjectStore) -> Result
     Ok(())
 }
 
-pub fn run(
-    store: &ObjectStore,
-    refs: &RefStore,
-    metro_dir: &Path,
-    index_path: &Path,
-    index_next_path: &Path,
-    line_id: LineId,
-    max_path_bytes: usize,
-) -> Result<FsckReport, CoreError> {
-    let mut report = FsckReport::default();
-
-    let mut ref_ok = true;
-    let reference = match refs.read() {
-        Ok(Some(reference)) => reference,
-        Ok(None) => {
-            report.error("ref", "ref file is missing");
-            ref_ok = false;
-            crate::refs::Ref::UNBORN
-        }
-        Err(error) => {
-            report.error("ref", error.to_string());
-            ref_ok = false;
-            crate::refs::Ref::UNBORN
-        }
-    };
-
-    let index = match Index::read(index_path, line_id) {
-        Ok(index) => index,
-        Err(error) => {
-            report.error("index", error.to_string());
-            Index::empty(line_id)
-        }
-    };
-    if !index_path.is_file() {
-        report.warn("index file is missing");
-    }
-    if index_next_path.is_file() {
-        match Index::read(index_next_path, line_id) {
-            Ok(_) => report.warn("index.next is pending; run metro recover"),
-            Err(error) => report.error("index_next", error.to_string()),
-        }
-    }
-
-    let mut reachable = BTreeSet::new();
-    let mut visited = HashSet::new();
-    if !reference.head.is_zero() && index.head != reference.head {
-        report.warn(format!(
-            "index head {} does not match ref head {}",
-            index.head, reference.head
-        ));
-    }
-    if index.index_generation != reference.generation {
-        report.warn(format!(
-            "index generation {} does not match ref generation {}",
-            index.index_generation, reference.generation
-        ));
-    }
-    if !reference.head.is_zero() {
-        walk_commit(
-            store,
-            reference.head,
-            max_path_bytes,
-            &mut report,
-            &mut reachable,
-            &mut visited,
-        );
-    }
-    for entry in index.entries() {
-        // The type check only needs the header; only chunk lists are decoded
-        // here (their chunk ids feed the reachability set).
-        match store.object_type(entry.blob_id) {
-            Ok(ObjectType::Blob) => {
-                reachable.insert(entry.blob_id);
-            }
-            Ok(ObjectType::ChunkList) => match store.read(entry.blob_id) {
-                Ok(Object::ChunkList(list)) => {
-                    reachable.insert(entry.blob_id);
-                    collect_chunklist(store, &list, &entry.path, &mut report, &mut reachable);
-                }
-                Ok(other) => report.error(
-                    "index_entry_type",
-                    format!(
-                        "index entry {} points to {:?}, expected chunk list",
-                        entry.path,
-                        other.object_type()
-                    ),
-                ),
-                Err(error) => report.error(
-                    "index_missing_blob",
-                    format!(
-                        "index entry {} points to missing {}: {error}",
-                        entry.path, entry.blob_id
-                    ),
-                ),
-            },
-            Ok(other) => report.error(
-                "index_entry_type",
-                format!(
-                    "index entry {} points to {:?}, expected blob or chunk list",
-                    entry.path, other
-                ),
-            ),
-            Err(error) => report.error(
-                "index_missing_blob",
-                format!(
-                    "index entry {} points to missing {}: {error}",
-                    entry.path, entry.blob_id
-                ),
-            ),
-        }
-    }
-
-    let all_objects = store.list_object_ids()?;
-    for id in all_objects {
-        if ref_ok && !reachable.contains(&id) {
-            report.unreachable.push(id);
-        }
-        if let Err(error) = store.verify(id) {
-            report.error("corrupt_object", format!("{id}: {error}"));
-        }
-    }
-
-    for path in crate::worktree::list_temp_files(metro_dir)? {
-        report.warn(format!("leftover temp file: {}", path.display()));
-    }
-
-    if crate::audit::has_incomplete_tail(metro_dir) {
-        report.warn("audit log has an incomplete trailing record");
-    }
-
-    Ok(report)
-}
-
-fn collect_chunklist(
-    store: &ObjectStore,
-    list: &metro_domain::ChunkList,
-    path: &str,
-    report: &mut FsckReport,
-    reachable: &mut BTreeSet<ObjectId>,
-) {
-    for chunk in list.chunks() {
-        match store.read(chunk.id) {
-            Ok(Object::Blob(blob)) => {
-                if blob.bytes().len() as u64 != chunk.len {
-                    report.error(
-                        "chunk_length",
-                        format!("{path}: chunk {} has an unexpected length", chunk.id),
-                    );
-                } else {
-                    reachable.insert(chunk.id);
-                }
-            }
-            Ok(other) => report.error(
-                "chunk_type",
-                format!("{path}: chunk {} is {:?}", chunk.id, other.object_type()),
-            ),
-            Err(error) => report.error("object", format!("{path}: {error}")),
-        }
-    }
-}
-
-fn walk_commit(
-    store: &ObjectStore,
-    root: ObjectId,
-    max_path_bytes: usize,
-    report: &mut FsckReport,
-    reachable: &mut BTreeSet<ObjectId>,
-    visited: &mut HashSet<ObjectId>,
-) {
-    // Commit history can be very long (the VM power-loss run reached ~11k
-    // commits), so walk it with an explicit stack instead of recursion.
-    let mut pending = vec![root];
-    while let Some(id) = pending.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        match store.read(id) {
-            Ok(Object::Commit(commit)) => {
-                reachable.insert(id);
-                walk_tree(
-                    store,
-                    commit.tree(),
-                    "",
-                    0,
-                    max_path_bytes,
-                    report,
-                    reachable,
-                    visited,
-                );
-                for parent in commit.parents() {
-                    if !visited.contains(parent) {
-                        pending.push(*parent);
-                    }
-                }
-            }
-            Ok(other) => report.error(
-                "ref_not_commit",
-                format!("{id} is {:?}, expected commit", other.object_type()),
-            ),
-            Err(error) => report.error("object", format!("{id}: {error}")),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_tree(
-    store: &ObjectStore,
-    id: ObjectId,
-    prefix: &str,
-    depth: usize,
-    max_path_bytes: usize,
-    report: &mut FsckReport,
-    reachable: &mut BTreeSet<ObjectId>,
-    visited: &mut HashSet<ObjectId>,
-) {
-    if depth > MAX_TREE_DEPTH {
-        report.error("tree_depth", format!("tree depth exceeds {MAX_TREE_DEPTH}"));
-        return;
-    }
-    if !visited.insert(id) {
-        return;
-    }
-    match store.read(id) {
-        Ok(Object::Tree(tree)) => {
-            reachable.insert(id);
-            for entry in tree.entries() {
-                let path = if prefix.is_empty() {
-                    entry.name.clone()
-                } else {
-                    format!("{prefix}/{}", entry.name)
-                };
-                if path.len() > max_path_bytes {
-                    report.error("path_too_long", format!("{path}: {} bytes", path.len()));
-                    continue;
-                }
-                match entry.kind {
-                    TreeEntryKind::Tree => walk_tree(
-                        store,
-                        entry.id,
-                        &path,
-                        depth + 1,
-                        max_path_bytes,
-                        report,
-                        reachable,
-                        visited,
-                    ),
-                    TreeEntryKind::Blob => match store.object_type(entry.id) {
-                        // The header is enough; every object's content hash is
-                        // verified separately in the `list_object_ids` pass.
-                        Ok(ObjectType::Blob) => {
-                            reachable.insert(entry.id);
-                        }
-                        Ok(other) => report.error(
-                            "tree_entry_type",
-                            format!("{path}: expected blob, got {other:?}"),
-                        ),
-                        Err(error) => report.error("object", format!("{path}: {error}")),
-                    },
-                    TreeEntryKind::Mount => {
-                        // The mounted repository may live in a separate object
-                        // store (v0.2.2). Central packs are verified by the
-                        // sideline merge, so only record the head here.
-                        reachable.insert(entry.id);
-                    }
-                    TreeEntryKind::ChunkList => match store.read(entry.id) {
-                        Ok(Object::ChunkList(list)) => {
-                            reachable.insert(entry.id);
-                            collect_chunklist(store, &list, &path, report, reachable);
-                        }
-                        Ok(other) => report.error(
-                            "tree_entry_type",
-                            format!("{path}: expected chunk list, got {:?}", other.object_type()),
-                        ),
-                        Err(error) => report.error("object", format!("{path}: {error}")),
-                    },
-                }
-            }
-        }
-        Ok(other) => report.error(
-            "expected_tree",
-            format!("{id} is {:?}, expected tree", other.object_type()),
-        ),
-        Err(error) => report.error("object", format!("{id}: {error}")),
-    }
-}
-
+/// Check every line, tag and tombstone in the repository.
+///
+/// Reachability comes from [`reachability::walk`] over the same root set that
+/// `gc` uses, so `fsck --all-lines` and `gc --dry-run` can never disagree
+/// (BUG-0012).
 pub fn run_all(
     store: &ObjectStore,
     metro_dir: &Path,
@@ -358,35 +173,24 @@ pub fn run_all(
 ) -> Result<FsckReport, CoreError> {
     let mut merged = FsckReport::default();
     let mut warnings = BTreeSet::new();
+    let mut roots = Roots::default();
+    let mut refs_readable = true;
 
-    for (id, label) in lines {
-        let refs = RefStore::new(metro_dir, *id);
-        let index_path = metro_dir.join("lines").join(id.to_hex()).join("index");
-        let index_next_path = metro_dir.join("lines").join(id.to_hex()).join("index.next");
-        let report = run(
-            store,
-            &refs,
-            metro_dir,
-            &index_path,
-            &index_next_path,
-            *id,
-            max_path_bytes,
-        )?;
-        for issue in report.errors {
-            merged.errors.push(FsckIssue {
-                code: issue.code,
-                message: format!("{label}: {}", issue.message),
-            });
-        }
-        for warning in report.warnings {
+    for (id, name) in lines {
+        let snapshot = reachability::snapshot_line(store, metro_dir, *id, name);
+        for warning in line_warnings(&snapshot, name) {
             warnings.insert(warning);
         }
+        roots.errors.extend(snapshot.roots.errors);
+        roots.entries.extend(snapshot.roots.entries);
+        refs_readable &= snapshot.head.is_some();
     }
 
-    // Tags and tombstones must point at commits.
+    // Tags and tombstones must point at commits. Their heads are roots either
+    // way, so a corrupt tag cannot make an object look deletable.
     for (name, head) in tags {
         match store.read(*head) {
-            Ok(Object::Commit(_)) => {}
+            Ok(metro_domain::Object::Commit(_)) => {}
             Ok(other) => merged.errors.push(FsckIssue {
                 code: "tag_not_commit".to_owned(),
                 message: format!("tag {name}: {head} is {:?}", other.object_type()),
@@ -399,7 +203,7 @@ pub fn run_all(
     }
     for (id, head) in tombstones {
         match store.read(*head) {
-            Ok(Object::Commit(_)) => {}
+            Ok(metro_domain::Object::Commit(_)) => {}
             Ok(other) => merged.errors.push(FsckIssue {
                 code: "tombstone_not_commit".to_owned(),
                 message: format!("tombstone {id}: {head} is {:?}", other.object_type()),
@@ -410,102 +214,29 @@ pub fn run_all(
             }),
         }
     }
+    let meta = reachability::meta_roots(tags, tombstones);
+    roots.entries.extend(meta.entries);
+    roots.errors.extend(meta.errors);
 
-    // Unreachable objects are relative to all lines, tags and tombstones.
-    let mut reachable = BTreeSet::new();
-    let mut visited = HashSet::new();
-    let mut ignored = FsckReport::default();
-    for (id, _) in lines {
-        if let Ok(Some(reference)) = RefStore::new(metro_dir, *id).read() {
-            if !reference.head.is_zero() {
-                walk_commit(
-                    store,
-                    reference.head,
-                    max_path_bytes,
-                    &mut ignored,
-                    &mut reachable,
-                    &mut visited,
-                );
-            }
-        }
-    }
-    for (_, head) in tags.iter().chain(tombstones.iter()) {
-        if !head.is_zero() {
-            walk_commit(
-                store,
-                *head,
-                max_path_bytes,
-                &mut ignored,
-                &mut reachable,
-                &mut visited,
-            );
-        }
-    }
-    for id in store.list_object_ids()? {
-        if !reachable.contains(&id) {
-            merged.unreachable.push(id);
-        }
-    }
+    let analysis = reachability::walk(store, &roots, max_path_bytes);
+    add_analysis_errors(&mut merged, &analysis.errors);
 
-    merged.warnings = warnings.into_iter().collect();
+    verify_objects(store, &mut merged)?;
+    if refs_readable {
+        mark_unreachable(store, &analysis.reachable, &mut merged)?;
+    }
+    add_file_warnings(metro_dir, &mut merged)?;
+
+    merged.warnings.extend(warnings);
     add_pack_problems(&mut merged, store)?;
     Ok(merged)
-}
-
-/// Collect every object reachable from `roots` (commits, trees, blobs).
-/// Missing objects are ignored; callers should run `fsck` first.
-pub fn reachable_from(
-    store: &ObjectStore,
-    roots: &[ObjectId],
-    max_path_bytes: usize,
-) -> BTreeSet<ObjectId> {
-    let mut report = FsckReport::default();
-    let mut reachable = BTreeSet::new();
-    let mut visited = HashSet::new();
-    for root in roots {
-        if root.is_zero() {
-            continue;
-        }
-        match store.object_type(*root) {
-            Ok(ObjectType::Commit) => walk_commit(
-                store,
-                *root,
-                max_path_bytes,
-                &mut report,
-                &mut reachable,
-                &mut visited,
-            ),
-            Ok(ObjectType::Tree) => walk_tree(
-                store,
-                *root,
-                "",
-                0,
-                max_path_bytes,
-                &mut report,
-                &mut reachable,
-                &mut visited,
-            ),
-            Ok(ObjectType::Blob) => {
-                reachable.insert(*root);
-            }
-            Ok(ObjectType::ChunkList) => {
-                reachable.insert(*root);
-                if let Ok(Object::ChunkList(list)) = store.read(*root) {
-                    for chunk in list.chunks() {
-                        reachable.insert(chunk.id);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    reachable
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::repository::Repository;
+    use metro_domain::Object;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};

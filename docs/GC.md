@@ -255,6 +255,29 @@ packed_unreachable = packed - R
 | G8-4 | loose 削除 | 冪等性・fsync を検証 |
 | G8-5 | 障害試験 | SIGKILL 後の再実行で正常復旧 |
 
+実装状況（2026-11-15）: **G7-1〜G7-3 完了**（G8-1〜G8-5 は未着手）。実装は §12。
+
+## 12. 実装メモ（G7、2026-11-15）
+
+- `crates/metro-core/src/reachability.rs`: root 収集（`snapshot_line` / `meta_roots` /
+  `analyze`）と走査（`walk` / `WalkState`）の唯一の実装。
+- `crates/metro-core/src/fsck.rs`: `run` / `run_all` はこのモジュールだけから reachable 集合を得る。
+  旧 `run_all` の独立した root 走査は削除した。`fsck --all-lines` は index / index.next の blob も
+  root として扱う（BUG-0012 の修正）。
+- `crates/metro-core/src/repository.rs`: `gc_roots` を削除し、`reachability::analyze` を使う。
+  `ReachabilityResult.errors` が空でなければ削除へ進まない（fail-closed）。
+- 失敗時の扱い:
+  - ref が commit 以外を指す → `ref_not_commit`（旧挙動を維持）。
+  - root の object が無い・壊れている → `object` / `index_missing_blob` / `index` / `index_next`。
+  - `index.next` が解析不能 → `index_next` で GC 中断（§3.2）。
+- ストア境界: `TreeEntryKind::Mount` は読まない・reachable に入れない（§3.3、§4）。
+- 決定性: roots は入力順、reachable は `BTreeSet`、`unreachable` は `list_object_ids` の並び。
+  同じ状態で 2 回実行すると `Reachability` は完全一致する（テストあり）。
+- 検証: `cargo test` 142（metro-core。新規 6 件:
+  staged blob / index.next / 破損 index.next / 参照先欠損 / 重複 parent と決定性 / Mount 非追跡）、
+  `v0.3-storage` は 135 → **144 チェック**（fsck と gc の一致、破損 index.next の拒否を追加）。
+  CI は 4 spec strict green（264 / 734 / 526 / 144）。
+
 ## 11. 決定事項（D19、2026-11-15 承認）
 
 | # | 論点 | 決定 |

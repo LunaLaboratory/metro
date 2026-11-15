@@ -262,6 +262,9 @@
 - 報告: `reachable_loose` / `reachable_packed` / `removed_loose` / `removed_packed` /
   `retired_packs` / `removed_total` を区別する。
 - 実装順: `docs/GC.md` §10（G7-1〜G8-5）。
+- **実施状況（2026-11-15）**: G7-1〜G7-3 完了。`crates/metro-core/src/reachability.rs` に
+  `collect_roots` / `walk` / `Reachability` を実装し、fsck と gc の独立した root 判定を撤去した
+  （BUG-0012 の修正）。G8（packed の削除）は未着手。
 
 ---
 

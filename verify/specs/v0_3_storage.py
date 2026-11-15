@@ -392,15 +392,45 @@ def gc_roots(ctx):
     dry = repo.run("gc", "--dry-run")
     ctx.ok("roots.staged.dry", dry)
     ctx.contains("roots.staged.kept", dry.out, "unreachable 0")
+    # `fsck --all-lines` must use the same keep-set as `gc` (BUG-0012): a
+    # staged blob is reachable for both.
+    staged_fsck = repo.run("fsck", "--all-lines")
+    ctx.ok("roots.staged.fsck.exit", staged_fsck)
+    ctx.contains("roots.staged.fsck_agrees", staged_fsck.out, "0 unreachable object(s)")
     repo.ok("reset", "--mixed", "HEAD")
     before = len(repo.metro_paths())
     dry = repo.run("gc", "--dry-run")
     ctx.ok("roots.orphan.dry", dry)
     ctx.check("roots.orphan.reported", "unreachable 1" in dry.out, dry.out[:200])
+    orphan_fsck = repo.run("fsck", "--all-lines")
+    ctx.ok("roots.orphan.fsck.exit", orphan_fsck)
+    ctx.contains("roots.orphan.fsck_agrees", orphan_fsck.out, "1 unreachable object(s)")
     ctx.ok("roots.orphan.gc", repo.run("gc"))
     after = len(repo.metro_paths())
     ctx.check("roots.orphan.removed", after < before, f"objects {before} -> {after}")
     ctx.eq("roots.orphan.fsck", repo.run("fsck", "--all-lines").code, 0)
+
+    # A pending index.next is a root, and an unreadable one stops GC: it may be
+    # the only reference to staged objects (D19).
+    line_id = repo.current_id()
+    pending = f".metro/lines/{line_id}/index.next"
+    repo.write(pending, b"not an index file\n")
+    before = len(repo.metro_paths())
+    refused = repo.run("gc")
+    ctx.check(
+        "roots.indexnext.corrupt.refused",
+        refused.code != 0,
+        f"gc exited {refused.code}: {refused.out[:200]}",
+    )
+    ctx.eq("roots.indexnext.corrupt.kept", len(repo.metro_paths()), before)
+    ctx.check(
+        "roots.indexnext.corrupt.fsck",
+        repo.run("fsck", "--all-lines").code != 0,
+        "fsck accepted a corrupt index.next",
+    )
+    repo.remove(pending)
+    ctx.eq("roots.indexnext.recovered", repo.run("gc").code, 0)
+    ctx.eq("roots.indexnext.recovered.fsck", repo.run("fsck", "--all-lines").code, 0)
 
 
 @SPEC.scenario(
