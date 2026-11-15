@@ -203,23 +203,53 @@
 - 実装: `crates/metro-core/src/view.rs` / `pin.rs`、CLI `view` / `pin`。
   仕様: `docs/VIEW.md`。検証: `verify/specs/v0_3_view.py`（39 チェック）。
 
-### D23. package / addon の範囲（決議待ち、2026-11-16 起票）
+### D23. package / addon の範囲（決定済み 2026-11-16）
 
 - 背景: v0.3 の残りは addon / package。外部コードを metro 内部にどう受け入れるか、
   権限・API 境界・互換性・信頼・配布形式を先に固定する必要がある。
-- 仕様草案: `docs/PACKAGE.md`。
-- 選択肢（推奨は草案 §10 のとおり）:
-  - 実行モデル: (a) **外部プロセス + stdio JSON RPC** / (b) 組み込みランタイム
-  - 初期権限: (a) **read-only**（repo.read / worktree.read） / (b) write API も提供
-  - 配布形式: (a) **`.mpkg`（決定的 tar + Ed25519 署名）** / (b) tar.zst / (c) ディレクトリ配布
-  - 信頼: (a) **署名必須・信頼は手動 `key trust`** / (b) 署名任意
-  - フック: (a) **初期実装なし（`addon run` のみ）** / (b) pre-commit 等を実装
-  - package と addon: (a) **分離（`[addon]` を持つ package が addon）** / (b) 同一視
-  - 依存: (a) **検査のみ（自動解決なし）** / (b) 自動 install
-- 推奨: すべて (a)。特に、addon には object store / ref / lock を直接渡さず、
-  metro の API を経由させる（整合性・lock・audit を中核に残す）。OS 権限を超える
-  サンドボックスは主張しない（信頼した配布物だけを実行する）。
-- 実装順（承認後）: v0.2 の `remove` / orphan 検出を片付けた後、P1〜P5。
+- 仕様: `docs/PACKAGE.md`（承認条件を反映済み）。
+- **決定**:
+  - package と addon を分離する（addon は `[addon]` を持つ package）。
+  - 実行は **外部子プロセス + stdio JSON RPC**。metro が唯一の writer で、object store /
+    ref / lock を addon に渡さない。
+  - 初期権限は **read-only**（`repo.read` / `worktree.read`）で default deny。
+    `.metro` 内部・秘密鍵・trust・audit・store の生ファイルは RPC で公開しない。
+  - 配布は **`.mpkg`**（決定的 tar + Ed25519 署名）。署名は tar digest とフッター
+    （version / alg / key id）を含む。展開前にパス安全性・重複・symlink/特殊ファイル・
+    上限を検査し、署名検証前に実行・展開しない。
+  - 署名は必須。**信頼は手動**（既存の `key trust` / `revoke`）。未知・失効鍵は拒否。
+  - RPC は 1 行 1 MiB、stdout は応答専用、リクエスト単位 timeout、自動再起動なし。
+  - 互換性は manifest 版・addon API 版（api=1 を凍結）・metro semver の三段階。
+    依存は検査のみ（存在・版・信頼・循環）。未解決は install / run を拒否。
+  - 自動フックは初期実装なし（`addon run` のみ）。
+- 実装順: v0.2 の `remove` / orphan 検出を片付けた後、P1（manifest と `.mpkg`）→ P5。
+
+### D24. branchline / sideline の remove と orphan 検出（決議待ち、2026-11-16 起票）
+
+- 背景: v0.2 の未完操作。削除はデータ喪失に直結するため、保持するものと削除するものを固定する。
+- **branchline remove（推奨）**:
+  - 削除するのは外部 checkout（`.metro/branches/<name>`）と registry エントリだけ。
+    line / ref / index / object は保持する（line として引き続き使える）。
+  - branchline の status が clean（staged / unstaged / untracked なし）でなければ拒否。
+    `--force` は untracked / dirty を破棄して削除する明示操作。
+  - repo-wide lock。dir 削除 → registry の atomic 更新。中断時も再実行で完了（冪等）。
+  - audit `branchline.remove`。
+- **sideline remove（推奨・保守的）**:
+  - 前提: nested repo が clean で、中央バックアップ（`line sideline pack`）が存在すること。
+    無ければ拒否し、`--force` のときだけ履歴破棄を明示して削除する。
+  - parent commit から Mount entry を除去する（そのパスは削除される）。registry から外し、
+    nested checkout（`.metro_sideline` を含む）を削除する。中央バックアップは残す。
+  - 「Mount を sideline の tree に置換して通常ファイルとして吸収する」案は将来の別操作。
+  - repo-wide lock + 対象 line lock。audit `sideline.remove`。
+- **orphan 検出（推奨）**:
+  - orphan = shared `Reachability` の unreachable。**検出と削除を分離**する。
+  - `fsck` に orphan の明示レポート（既存 `unreachable` を orphan として扱う。JSON も同じ）を追加し、
+    `gc --dry-run` の候補と一致することをテストする。
+  - ref / tag / tombstone / pin の参照先欠落は orphan ではなく **error**。
+  - 削除は `gc` のみ。orphan 検出は読み取り専用。
+- 実装順: branchline remove → sideline remove → orphan 検出。
+- 承認が必要な論点: sideline remove の「破棄」を許すか（推奨: pack 必須 + `--force` で破棄）、
+  branchline remove の `--force` を許すか（推奨: 許す）。
 
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
@@ -378,7 +408,8 @@
 | v0.3 設計前 | D11（**2026-11-16 決定済み**）, D12（**2026-11-16 決定済み**） |
 | v0.3 操作 | D21（**2026-11-16 決定済み**。`reset --hard`） |
 | v0.3 view / pinned | D22（**2026-11-16 決定済み**。`docs/VIEW.md`） |
-| addon / package 実装前 | D23（2026-11-16 起票、`docs/PACKAGE.md`。承認待ち） |
+| addon / package 実装前 | D23（**2026-11-16 決定済み**。`docs/PACKAGE.md`） |
+| v0.2 残課題 | D24（2026-11-16 起票。remove / orphan 検出。承認待ち） |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 | v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |

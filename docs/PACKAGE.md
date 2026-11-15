@@ -34,18 +34,28 @@
 
 ```text
 [tar bytes]
-sig_alg: u8      # 1 = Ed25519（0 は不可）
+footer_version: u8   # 1
+sig_alg: u8          # 1 = Ed25519
+key_id: [u8; 8]      # BLAKE3(public) の先頭 8 バイト
 sig_len: u16
 signature: [u8; sig_len]   # 64
 ```
 
-- 署名対象は **tar bytes の BLAKE3 digest**（`metro-sign` の domain prefix を使う:
-  `b"metro-package-v1\0" || digest`）。
-- 展開前に tar を安全に検査する:
-  - 絶対パス・`..`・シンボリックリンク・デバイス・ハードリンクを拒否
-  - `.metro/` への書込を拒否
-  - 合計サイズ・エントリ数の上限（実装時に決定、案: 256 MiB / 10,000）
-  - 重複パスを拒否
+- 署名対象は `b"metro-package-v1\0" || footer_version || sig_alg || key_id || BLAKE3(tar)`。
+  footer のメタデータも署名に含める（alg・鍵 ID のすり替えを防ぐ）。
+- key_id は既存の `key trust` / `key revoke` の key-id と同一。信頼判定は鍵ストアを使う。
+- 展開前に tar を安全に検査する。**署名検証と検査が終わるまで、内容を実行・展開しない**:
+
+| 検査 | 規則 |
+|---|---|
+| 絶対パス / `..` | 拒否 |
+| 重複エントリ | 拒否 |
+| 空・`.`・NUL・不正 UTF-8 のパス | 拒否 |
+| symlink / hardlink / デバイス / FIFO 等 | **初期版はすべて拒否**（通常ファイルとディレクトリのみ） |
+| `.metro/` への書込 | 拒否 |
+| エントリ数 / 合計サイズ | 上限（案: 10,000 entries / 256 MiB 展開後） |
+| manifest | 重複キー拒否、未知の必須フィールド拒否、`manifest` 版の未知は拒否 |
+| 展開先 | 専用の一時ディレクトリ。成功後にのみ `.metro/packages/` へ rename |
 
 ### 3.2 manifest
 
@@ -115,6 +125,34 @@ RPC は 1 行 1 JSON:
 - 初期版では書き込み API・ネットワーク・プロセス起動権限を提供しない。
 - method は addon API 版（`addon.api = 1`）で固定。未知 method はエラー。
 
+### 4.2 RPC の制約
+
+| 項目 | 仕様 |
+|---|---|
+| stdin | metro → addon の RPC（1 行 1 JSON） |
+| stdout | **RPC 応答専用**。ログ・進捗は出さない |
+| stderr | addon の診断ログ（metro が記録） |
+| メッセージ上限 | 1 行 1 MiB（応答・要求とも）。超過は protocol error |
+| 不正 JSON / 未知 id / 不正な応答形 | protocol error として addon を終了 |
+| timeout | リクエスト単位（案: 30 s）。超過は終了 |
+| 終了コード | 0 以外は失敗。stdout の残りは破棄 |
+| 再起動 | 初期版では自動再起動しない |
+| 作業ディレクトリ | 専用の空ディレクトリ（worktree / `.metro` ではない） |
+| 環境変数 | 最小限のみ。`PATH` は継承しない |
+| 継承 fd | stdin / stdout / stderr 以外は閉じる（実装で best effort） |
+| 並列 | 初期版は 1 addon 1 プロセス、リクエストは直列 |
+
+### 4.3 読み取り境界
+
+- `repo.read` は **RPC で公開したメタデータだけ**を返す:
+  `repo.head` / `repo.log` / `repo.show` / `repo.status` / `repo.diff` / `repo.tags` / `repo.lines`。
+  commit / tree / blob / tag / line の情報は API の応答としてのみ渡す。
+- `worktree.read` は **現在の view 内の通常ファイル**だけ。パスは正規化し、
+  symlink・reparse point・`.metro` 配下を拒否する。
+- `.metro` 内部ファイル、秘密鍵、`keys/trusted.toml`、audit、lock、object store の生ファイルは
+  **直接公開しない**。`repo.read` は `.metro` の読み取り許可ではない。
+- 応答サイズにも上限を設ける（案: 8 MiB / response）。
+
 ## 5. 互換性
 
 | 版 | 管理 |
@@ -125,8 +163,13 @@ RPC は 1 行 1 JSON:
 | package format | `.mpkg` version（フッターの前）を将来追加。v1 は tar + 署名 |
 
 - 互換性の判定は **install 時**と **addon run 時**の両方で行う。
-- dependency は初期実装では「存在と版の検査」のみ。自動解決・自動 install はしない。
-  未解決依存があれば install を拒否する（`--allow-missing-deps` は設けない）。
+- semver は標準規則（prerelease は release より前、build metadata は比較で無視）。
+  `0.x` の範囲解釈は semver の caret 規則に従う。
+- dependency は初期実装では「存在・版範囲・署名者の信頼」の検査のみ。自動解決・自動 install はしない。
+  未解決・版不一致・信頼できない依存があれば install と run を拒否する。
+- 依存グラフの**循環を拒否**する。自己依存も拒否。
+- addon API の互換性: **api = 1 は v0.3 で凍結**。method の追加・変更・削除は api 版を上げる。
+  metro は同時に 1 つの API 版だけを実装し、未知の api は run 時に拒否する。
 
 ## 6. 信頼・署名
 
@@ -189,4 +232,7 @@ metro addon run <name> [-- <args>...]
 | D23-4 | 信頼 | **署名必須・信頼は手動**（`key trust`）。未知鍵は install 拒否 |
 | D23-5 | フック | **初期実装では自動フックなし**、`addon run` のみ |
 | D23-6 | package と addon | **分離**（addon は `[addon]` を持つ package） |
-| D23-7 | 依存 | **検査のみ、自動解決・install なし**。未解決は拒否 |
+| D23-7 | 依存 | **検査のみ、自動解決・install なし**。未解決・循環は拒否 |
+| D23-8 | アーカイブ検証 | 署名・パス安全性・重複・symlink/特殊ファイル拒否・上限を展開前に検査（§3.1） |
+| D23-9 | RPC 制約 | 1 行 1 MiB、stdout は応答専用、timeout、再起動なし（§4.2） |
+| D23-10 | 読み取り境界 | RPC で公開したデータのみ。`.metro` 内部・鍵・audit・store は直接公開しない（§4.3） |
