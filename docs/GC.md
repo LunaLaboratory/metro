@@ -255,9 +255,11 @@ packed_unreachable = packed - R
 | G8-4 | loose 削除 | 冪等性・fsync を検証 |
 | G8-5 | 障害試験 | SIGKILL 後の再実行で正常復旧 |
 
-実装状況（2026-11-15）: **G7-1〜G7-3 完了**（G8-1〜G8-5 は未着手）。実装は §12。
+実装状況（2026-11-15）: **G7-1〜G7-3 と G8-1〜G8-5 完了**。実装は §12。
 
-## 12. 実装メモ（G7、2026-11-15）
+## 12. 実装メモ（G7/G8、2026-11-15）
+
+### 12.1 共通基盤（G7）
 
 - `crates/metro-core/src/reachability.rs`: root 収集（`snapshot_line` / `meta_roots` /
   `analyze`）と走査（`walk` / `WalkState`）の唯一の実装。
@@ -273,11 +275,29 @@ packed_unreachable = packed - R
 - ストア境界: `TreeEntryKind::Mount` は読まない・reachable に入れない（§3.3、§4）。
 - 決定性: roots は入力順、reachable は `BTreeSet`、`unreachable` は `list_object_ids` の並び。
   同じ状態で 2 回実行すると `Reachability` は完全一致する（テストあり）。
-- 検証: `cargo test` 142（metro-core。新規 6 件:
-  staged blob / index.next / 破損 index.next / 参照先欠損 / 重複 parent と決定性 / Mount 非追跡）、
-  `v0.3-storage` は 135 → **150 チェック**（fsck と gc の一致、破損 index.next の拒否、
-  `gc` の SIGKILL 中断と再実行を追加）。
-  CI は 4 spec strict green（264 / 734 / 526 / 150）。
+
+### 12.2 packed の削除（G8）
+
+- `Repository::gc` の手順は §6 のとおり。packed の到達不能があるときだけ exclusive pack lock を取り、
+  既存 pack を全検証 → `PackSetSource::from_ids`（到達可能のみ）で新 pack を構築
+  （`verify_entries` 有効）→ publish 済み pack から全 object を読み直して内容ハッシュ検証 →
+  旧 pack  retire、の順に進む。
+- 到達可能 packed が 0 件なら新 pack を書かずに全 pack を退役する（§6.2）。到達可能 loose は残す。
+- 到達不能が loose にしか無い場合は pack に触らない（`packs_before = retired_packs = 0`）。
+- `GcReport` は `reachable_loose` / `reachable_packed` / `loose_unreachable` / `packed_unreachable` /
+  `removed_loose` / `removed_packed` / `repacked_objects` / `packs_before` / `retired_packs` を返す。
+  `gc --json` も同じ内訳を出す。
+
+### 12.3 検証
+
+- `cargo test`: metro-core **145**（G7 の 6 件 + G8 の 4 件: packed 削除と keep-set 一致、
+  dry-run 内訳、全 pack 退役、loose のみ）。
+- `v0.3-storage`: **178 チェック**（`gc-packed` シナリオ、repack publish / retire の SIGKILL、
+  fsck と gc の一致、破損 index.next、plain gc の SIGKILL を含む）。
+- CI 4 spec strict green: **264 / 734 / 526 / 178**。
+- fsck 100k 再計測（warm、G7 の header read 増加分を含む）:
+  `docs/bench/2026-11-15-fsck-stats.md`。loose 4.55 s / packed 2.82 s、
+  header read 200,001、full hash 100,102。cold は root 権限が必要で未実施。
 
 ## 11. 決定事項（D19、2026-11-15 承認）
 

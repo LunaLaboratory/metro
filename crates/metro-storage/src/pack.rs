@@ -723,6 +723,12 @@ impl<'a> PackSetSource<'a> {
             ids: packs.ids().collect(),
         }
     }
+
+    /// Restrict the source to `ids` (used by reachability GC to drop
+    /// unreachable objects while repacking).
+    pub fn from_ids(packs: &'a PackSet, ids: Vec<ObjectId>) -> Self {
+        Self { packs, ids }
+    }
 }
 
 impl PackSource for PackSetSource<'_> {

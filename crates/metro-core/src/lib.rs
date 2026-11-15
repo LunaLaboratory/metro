@@ -24,7 +24,7 @@ pub mod worktree;
 pub use branchline::{BranchlineConfig, BranchlineEntry, Branchlines};
 pub use diff::{unified_diff, DiffOutput};
 pub use error::CoreError;
-pub use fsck::{FsckIssue, FsckReport};
+pub use fsck::{FsckIssue, FsckReport, FsckStats};
 pub use index::{Index, IndexEntry};
 pub use line::{LineMeta, LineStore};
 pub use metro_storage::profile;

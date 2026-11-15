@@ -81,6 +81,19 @@ pub struct Reachability {
     pub roots: Vec<Root>,
     pub reachable: BTreeSet<ObjectId>,
     pub errors: Vec<ReachabilityError>,
+    pub stats: ReachabilityStats,
+}
+
+/// Work performed while collecting the reachable set. `header_reads` counts
+/// `ObjectStore::object_type` calls (the fsck cost that G7 added).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReachabilityStats {
+    pub root_count: usize,
+    pub commits: usize,
+    pub trees: usize,
+    pub chunk_lists: usize,
+    pub blobs: usize,
+    pub header_reads: usize,
 }
 
 impl Reachability {
@@ -266,6 +279,10 @@ pub fn walk(store: &ObjectStore, roots: &Roots, max_path_bytes: usize) -> Reacha
         visited: HashSet::new(),
         reachable: BTreeSet::new(),
         errors: Vec::new(),
+        stats: ReachabilityStats {
+            root_count: roots.entries.len(),
+            ..Default::default()
+        },
     };
     for root in &roots.entries {
         state.walk_root(store, root);
@@ -276,6 +293,7 @@ pub fn walk(store: &ObjectStore, roots: &Roots, max_path_bytes: usize) -> Reacha
         roots: roots.entries.clone(),
         reachable: state.reachable,
         errors,
+        stats: state.stats,
     }
 }
 
@@ -284,6 +302,7 @@ struct WalkState {
     visited: HashSet<ObjectId>,
     reachable: BTreeSet<ObjectId>,
     errors: Vec<ReachabilityError>,
+    stats: ReachabilityStats,
 }
 
 impl WalkState {
@@ -295,6 +314,7 @@ impl WalkState {
     }
 
     fn walk_root(&mut self, store: &ObjectStore, root: &Root) {
+        self.stats.header_reads += 1;
         let object_type = match store.object_type(root.id) {
             Ok(object_type) => object_type,
             Err(error) => {
@@ -317,7 +337,9 @@ impl WalkState {
             ObjectType::Commit => self.walk_commit(store, root.id),
             ObjectType::Tree => self.walk_tree(store, root.id, "", 0),
             ObjectType::Blob => {
-                self.reachable.insert(root.id);
+                if self.reachable.insert(root.id) {
+                    self.stats.blobs += 1;
+                }
             }
             ObjectType::ChunkList => self.walk_chunklist_root(store, root.id),
         }
@@ -333,6 +355,7 @@ impl WalkState {
             }
             match store.read(id) {
                 Ok(Object::Commit(commit)) => {
+                    self.stats.commits += 1;
                     self.reachable.insert(id);
                     self.walk_tree(store, commit.tree(), "", 0);
                     for parent in commit.parents() {
@@ -360,6 +383,7 @@ impl WalkState {
         }
         match store.read(id) {
             Ok(Object::Tree(tree)) => {
+                self.stats.trees += 1;
                 self.reachable.insert(id);
                 for entry in tree.entries() {
                     let path = if prefix.is_empty() {
@@ -373,21 +397,28 @@ impl WalkState {
                     }
                     match entry.kind {
                         TreeEntryKind::Tree => self.walk_tree(store, entry.id, &path, depth + 1),
-                        TreeEntryKind::Blob => match store.object_type(entry.id) {
-                            // The header is enough; every object's content hash
-                            // is verified separately by `fsck`.
-                            Ok(ObjectType::Blob) => {
-                                self.reachable.insert(entry.id);
+                        TreeEntryKind::Blob => {
+                            self.stats.header_reads += 1;
+                            match store.object_type(entry.id) {
+                                // The header is enough; every object's content hash
+                                // is verified separately by `fsck`.
+                                Ok(ObjectType::Blob) => {
+                                    if self.reachable.insert(entry.id) {
+                                        self.stats.blobs += 1;
+                                    }
+                                }
+                                Ok(other) => self.error(
+                                    "tree_entry_type",
+                                    format!("{path}: expected blob, got {other:?}"),
+                                ),
+                                Err(error) => self.error("object", format!("{path}: {error}")),
                             }
-                            Ok(other) => self.error(
-                                "tree_entry_type",
-                                format!("{path}: expected blob, got {other:?}"),
-                            ),
-                            Err(error) => self.error("object", format!("{path}: {error}")),
-                        },
+                        }
                         TreeEntryKind::ChunkList => match store.read(entry.id) {
                             Ok(Object::ChunkList(list)) => {
-                                self.reachable.insert(entry.id);
+                                if self.reachable.insert(entry.id) {
+                                    self.stats.chunk_lists += 1;
+                                }
                                 self.walk_chunks(store, &list, &path);
                             }
                             Ok(other) => self.error(
@@ -419,7 +450,9 @@ impl WalkState {
     fn walk_chunklist_root(&mut self, store: &ObjectStore, id: ObjectId) {
         match store.read(id) {
             Ok(Object::ChunkList(list)) => {
-                self.reachable.insert(id);
+                if self.reachable.insert(id) {
+                    self.stats.chunk_lists += 1;
+                }
                 self.walk_chunks(store, &list, "");
             }
             Ok(other) => self.error(
@@ -439,8 +472,8 @@ impl WalkState {
                             "chunk_length",
                             format!("{path}: chunk {} has an unexpected length", chunk.id),
                         );
-                    } else {
-                        self.reachable.insert(chunk.id);
+                    } else if self.reachable.insert(chunk.id) {
+                        self.stats.blobs += 1;
                     }
                 }
                 Ok(other) => self.error(

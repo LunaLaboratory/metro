@@ -434,6 +434,53 @@ def gc_roots(ctx):
 
 
 @SPEC.scenario(
+    "gc-packed",
+    layer="L3",
+    weight=35,
+    description="Reachability GC drops unreachable packed objects and keeps the rest",
+)
+def gc_packed(ctx):
+    repo = ctx.repo("gc-packed")
+    repo.commit_file("a.txt", "one\n", "one")
+    # An object staged then unstaged is loose and unreachable; packing keeps a
+    # copy in a pack so the repack path (not just loose deletion) is exercised.
+    repo.write("orphan.txt", "orphan\n")
+    repo.ok("add", "orphan.txt")
+    repo.ok("reset", "--mixed", "HEAD")
+    ctx.ok("gcp.pack.exit", repo.run("gc", "--pack"))
+    packs_before = [path for path in pack_paths(repo) if path.endswith(".pack")]
+    ctx.check("gcp.pack.created", len(packs_before) == 1, f"packs {packs_before}")
+    loose_before = len(
+        [path for path in repo.metro_paths() if path.startswith("objects/")]
+    )
+
+    dry = repo.run("gc", "--dry-run")
+    ctx.ok("gcp.dry.exit", dry)
+    ctx.contains("gcp.dry.packed_candidate", dry.out, "unreachable 1 (loose 1, packed 1)")
+    ctx.eq(
+        "gcp.dry.no_delete",
+        len([path for path in repo.metro_paths() if path.startswith("objects/")]),
+        loose_before,
+    )
+
+    gc = repo.run("gc")
+    ctx.ok("gcp.gc.exit", gc)
+    ctx.eq("gcp.fsck", repo.run("fsck", "--all-lines").code, 0, critical=True)
+    ctx.eq("gcp.head.kept", repo.run("show", "HEAD").code, 0)
+    ctx.eq("gcp.log", repo.run("log", "--oneline").code, 0)
+    ctx.eq("gcp.status", repo.run("status", "--short").code, 0)
+    ctx.contains("gcp.clean", repo.run("gc", "--dry-run").out, "unreachable 0")
+    packs_after = [path for path in pack_paths(repo) if path.endswith(".pack")]
+    ctx.check(
+        "gcp.repacked",
+        len(packs_after) == 1 and packs_after != packs_before,
+        f"packs {packs_before} -> {packs_after}",
+    )
+    ctx.ok("gcp.idempotent", repo.run("gc"))
+    ctx.eq("gcp.fsck_after_rerun", repo.run("fsck", "--all-lines").code, 0)
+
+
+@SPEC.scenario(
     "corruption",
     layer="L2",
     weight=50,
@@ -565,6 +612,52 @@ def crash_gc(ctx):
             0,
             critical=True,
         )
+
+    # G8: repack publish / retire boundaries. A kill after the pack rename but
+    # before the index is published leaves an index-less pack; a kill during
+    # retirement leaves duplicate packs. Both must stay readable and fsck-clean,
+    # and a rerun must finish the job.
+    def packed_orphan_repo(name):
+        repo = ctx.repo(name)
+        repo.commit_file("a.txt", "one\n", "one")
+        repo.write("orphan.txt", "orphan\n")
+        repo.ok("add", "orphan.txt")
+        repo.ok("reset", "--mixed", "HEAD")
+        repo.ok("gc", "--pack")
+        repo.ok("gc", "--prune-packed")
+        return repo
+
+    repo = packed_orphan_repo("xgc-repack-publish")
+    check_kill("repack-publish", repo, ["gc"], "rename:signal=KILL:when=2")
+    ctx.eq("xgc.repack-publish.head", repo.run("show", "HEAD").code, 0)
+    ctx.ok("xgc.repack-publish.retry", repo.run("gc"))
+    ctx.contains(
+        "xgc.repack-publish.clean",
+        repo.run("gc", "--dry-run").out,
+        "unreachable 0",
+    )
+    ctx.eq(
+        "xgc.repack-publish.fsck_all",
+        repo.run("fsck", "--all-lines").code,
+        0,
+        critical=True,
+    )
+
+    repo = packed_orphan_repo("xgc-repack-retire")
+    check_kill("repack-retire", repo, ["gc"], "unlink:signal=KILL:when=1")
+    ctx.eq("xgc.repack-retire.head", repo.run("show", "HEAD").code, 0)
+    ctx.ok("xgc.repack-retire.retry", repo.run("gc"))
+    ctx.contains(
+        "xgc.repack-retire.clean",
+        repo.run("gc", "--dry-run").out,
+        "unreachable 0",
+    )
+    ctx.eq(
+        "xgc.repack-retire.fsck_all",
+        repo.run("fsck", "--all-lines").code,
+        0,
+        critical=True,
+    )
 
     for when in (1, 2):
         repo = ctx.repo(f"xgc-compact-{when}")

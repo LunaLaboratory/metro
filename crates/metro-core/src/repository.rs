@@ -52,8 +52,20 @@ pub struct Status {
 pub struct GcReport {
     pub scanned: usize,
     pub reachable: usize,
+    pub reachable_loose: usize,
+    pub reachable_packed: usize,
+    /// Union of loose and packed unreachable ids (compatibility field).
     pub unreachable: Vec<ObjectId>,
+    pub loose_unreachable: usize,
+    pub packed_unreachable: usize,
+    /// Loose objects removed (compatibility field for `removed_loose`).
     pub removed: usize,
+    pub removed_loose: usize,
+    pub removed_packed: usize,
+    pub repacked_objects: usize,
+    pub packs_before: usize,
+    pub retired_packs: usize,
+    pub dry_run: bool,
 }
 
 /// Lines, tags and tombstones: the inputs shared by `fsck --all-lines` and
@@ -2248,9 +2260,21 @@ impl Repository {
         Ok(self.config.format_version)
     }
 
-    /// Delete objects that are not reachable from any line, tag or tombstone.
-    /// `dry_run` only reports them. Refuses to run when `fsck` finds errors or
-    /// when the shared reachability analysis cannot read a root (D19).
+    /// Delete objects that are not reachable from any line, tag or tombstone
+    /// (D14-G8 / D19).
+    ///
+    /// 1. `fsck --all-lines` must be clean and the shared reachability analysis
+    ///    must have no errors (fail closed),
+    /// 2. loose unreachable objects are unlinked,
+    /// 3. if packed objects are unreachable, every pack is verified, a new pack
+    ///    with only reachable objects is published, its objects are re-read and
+    ///    hash-verified, and only then are the old packs retired,
+    /// 4. an empty reachable-packed set retires all packs without writing one,
+    /// 5. unreachable loose objects are removed last.
+    ///
+    /// A crash before publishing leaves the old state intact; a crash between
+    /// publish and retire leaves duplicate packs, which reads dedupe and a
+    /// rerun retires.
     pub fn gc(&self, dry_run: bool) -> Result<GcReport, CoreError> {
         let _repo = self.repo_lock()?;
         let _locks = self.lock_all_lines()?;
@@ -2280,30 +2304,161 @@ impl Repository {
             )));
         }
         let reachable = analysis.reachable;
+
         let all = self.store.list_object_ids()?;
-        let scanned = all.len();
+        let loose = self.store.list_loose_object_ids()?;
+        let packed = self.store.packed_ids()?;
+        let mut reachable_loose = 0;
+        let mut loose_unreachable = Vec::new();
+        for id in &loose {
+            if reachable.contains(id) {
+                reachable_loose += 1;
+            } else {
+                loose_unreachable.push(*id);
+            }
+        }
+        let mut reachable_packed = 0;
+        let mut packed_unreachable = Vec::new();
+        for id in &packed {
+            if reachable.contains(id) {
+                reachable_packed += 1;
+            } else {
+                packed_unreachable.push(*id);
+            }
+        }
         let unreachable: Vec<ObjectId> = all
             .into_iter()
             .filter(|id| !reachable.contains(id))
             .collect();
-        let mut removed = 0;
-        if !dry_run {
-            for id in &unreachable {
-                let path = self.store.object_path(*id);
-                match fs::remove_file(&path) {
-                    Ok(()) => removed += 1,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
+        let packs_before = self.store.pack_summary()?.0;
+
+        let mut report = GcReport {
+            scanned: unreachable.len() + reachable_loose + reachable_packed,
+            reachable: reachable.len(),
+            reachable_loose,
+            reachable_packed,
+            unreachable: unreachable.clone(),
+            loose_unreachable: loose_unreachable.len(),
+            packed_unreachable: packed_unreachable.len(),
+            removed: 0,
+            removed_loose: 0,
+            removed_packed: 0,
+            repacked_objects: 0,
+            packs_before,
+            // In a dry run this is the plan: repacking (or the empty case)
+            // retires every pack that exists now.
+            retired_packs: if !packed_unreachable.is_empty() {
+                packs_before
+            } else {
+                0
+            },
+            dry_run,
+        };
+        if dry_run {
+            return Ok(report);
+        }
+
+        // (3)/(4): drop unreachable objects from the packs by republishing the
+        // reachable subset. Never touch packs when nothing packed is
+        // unreachable.
+        if !packed_unreachable.is_empty() {
+            self.store.drop_packs();
+            let _maintenance = self.store.lock_packs_exclusive(self.lock_timeout)?;
+            let packs = self.store.load_packs_unlocked()?;
+            let problems = packs.verify();
+            if let Some(problem) = problems.first() {
+                return Err(CoreError::Config(format!(
+                    "gc refused: corrupt pack: {problem}"
+                )));
+            }
+            let old_files = packs.pack_files();
+            let expected: Vec<ObjectId> = packs.ids().filter(|id| reachable.contains(id)).collect();
+            let mut new_pack: Option<PathBuf> = None;
+            if !expected.is_empty() {
+                let written = {
+                    let source =
+                        metro_storage::pack::PackSetSource::from_ids(&packs, expected.clone());
+                    metro_storage::pack::write_pack_from(
+                        &self.store.packs_dir(),
+                        &source,
+                        metro_storage::pack::PackWriteOptions {
+                            workers: self.pack_workers(),
+                            // Re-read every entry after publishing: the new pack
+                            // must be provably readable before anything is
+                            // retired.
+                            verify_entries: true,
+                            ..Default::default()
+                        },
+                    )?
+                };
+                if written.objects != expected.len() {
+                    return Err(CoreError::Config(format!(
+                        "gc refused: repack wrote {} of {} objects",
+                        written.objects,
+                        expected.len()
+                    )));
+                }
+                // (6f) Read every expected object through the published pack
+                // and verify its content hash.
+                self.store.drop_packs();
+                let refreshed = self.store.load_packs_unlocked()?;
+                for id in &expected {
+                    let bytes = match refreshed.read(*id)? {
+                        Some(bytes) => bytes,
+                        None => {
+                            return Err(CoreError::Config(format!("gc refused: repack lost {id}")))
+                        }
+                    };
+                    self.store.verify_stored(*id, &bytes)?;
+                }
+                report.repacked_objects = written.objects;
+                new_pack = Some(written.pack_path.clone());
+            }
+
+            // (6g) Retire the old packs, keeping the one we just published.
+            let mut retired = 0;
+            let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
+            for (pack_path, index_path) in old_files {
+                if new_pack.as_ref() == Some(&pack_path) {
+                    continue;
+                }
+                for path in [&pack_path, &index_path] {
+                    match remove_file_with_retry(path)? {
+                        RemoveOutcome::Removed => {
+                            if let Some(parent) = path.parent() {
+                                dirs_to_sync.insert(parent.to_path_buf());
+                            }
+                        }
+                        RemoveOutcome::Missing | RemoveOutcome::Busy => {}
+                    }
+                }
+                if !pack_path.exists() {
+                    retired += 1;
                 }
             }
+            for dir in dirs_to_sync {
+                metro_storage::fsync_directory(&dir)?;
+            }
+            self.store.drop_packs();
+            report.removed_packed = packed_unreachable.len();
+            report.retired_packs = retired;
+        }
+
+        // (5) Loose unreachable objects are removed after the packs. Missing
+        // files are ignored, busy files stay for the next run.
+        for id in &loose_unreachable {
+            let path = self.store.object_path(*id);
+            match fs::remove_file(&path) {
+                Ok(()) => report.removed_loose += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        report.removed = report.removed_loose;
+        if report.removed_loose > 0 || report.removed_packed > 0 {
             let _ = crate::audit::record(&self.metro_dir, "gc", ObjectId::ZERO);
         }
-        Ok(GcReport {
-            scanned,
-            reachable: reachable.len(),
-            unreachable,
-            removed,
-        })
+        Ok(report)
     }
 
     /// Pack every loose object into one pack (D14, `gc --pack`).
@@ -4441,6 +4596,164 @@ mod tests {
 
         assert!(central.store().exists(feature_head));
         assert!(central.fsck_all_lines().unwrap().ok());
+    }
+
+    fn analyze_repo(repo: &Repository) -> crate::reachability::Reachability {
+        let (lines, tags, tombstones) = repo.reachability_inputs().unwrap();
+        crate::reachability::analyze(
+            repo.store(),
+            repo.metro_dir(),
+            &lines,
+            &tags,
+            &tombstones,
+            repo.config().max_path_bytes,
+        )
+    }
+
+    /// G8: unreachable *packed* objects are dropped by republishing the
+    /// reachable subset, and the reachable set is identical before and after.
+    #[test]
+    fn gc_removes_unreachable_packed_objects_and_preserves_the_keep_set() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let head = commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let orphan = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"orphan".to_vec())))
+            .unwrap();
+        repo.pack_all(false).unwrap();
+        assert!(repo.store().contains_packed(orphan).unwrap());
+
+        let before = analyze_repo(&repo);
+        assert!(before.ok(), "errors: {:?}", before.errors);
+        assert!(before.reachable.contains(&head));
+        assert!(!before.reachable.contains(&orphan));
+
+        let report = repo.gc(false).unwrap();
+        assert_eq!(report.packed_unreachable, 1);
+        assert_eq!(report.removed_packed, 1);
+        // `gc --pack` keeps loose copies, so the orphan's loose duplicate is
+        // removed too.
+        assert_eq!(report.removed_loose, 1);
+        assert!(report.repacked_objects >= 3, "{report:?}");
+        // The reachable subset is identical to the first pack, so publish is a
+        // no-op and only the orphan's pack is retired.
+        assert!(report.retired_packs >= 1, "{report:?}");
+        assert_eq!(repo.store().pack_summary().unwrap().0, 1);
+        assert!(!report.dry_run);
+
+        assert!(!repo.store().exists(orphan));
+        assert!(repo.store().exists(head));
+        let after = analyze_repo(&repo);
+        assert!(after.ok(), "errors: {:?}", after.errors);
+        assert_eq!(after.reachable, before.reachable);
+        for id in &after.reachable {
+            assert!(repo.store().exists(*id), "{id} disappeared");
+        }
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    /// G8-1: a dry run reports loose/packed candidates and the planned retire
+    /// count without changing anything.
+    #[test]
+    fn gc_dry_run_reports_packed_breakdown_without_deleting() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let orphan = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"orphan".to_vec())))
+            .unwrap();
+        repo.pack_all(false).unwrap();
+
+        let report = repo.gc(true).unwrap();
+        assert_eq!(report.packed_unreachable, 1);
+        assert_eq!(report.loose_unreachable, 1);
+        assert_eq!(report.removed_packed, 0);
+        assert_eq!(report.retired_packs, report.packs_before);
+        assert!(report.dry_run);
+        assert!(
+            repo.store().exists(orphan),
+            "dry run deleted a packed object"
+        );
+    }
+
+    /// G8: with no reachable packed objects, no pack is written, every pack is
+    /// retired, and reachable loose objects stay.
+    #[test]
+    fn gc_retires_all_packs_when_no_packed_object_is_reachable() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        repo.prune_packed(false).unwrap();
+
+        // A fresh root that shares nothing with the packed history.
+        let tree = metro_domain::Tree::new(Vec::new()).unwrap();
+        let tree_id = repo.store().write(&Object::Tree(tree)).unwrap();
+        let identity = Identity::new("Test", "test@example.com", 1, 0);
+        let commit = Commit::new(
+            Vec::new(),
+            tree_id,
+            identity.clone(),
+            identity,
+            "fresh",
+            repo.line_id(),
+        )
+        .unwrap();
+        let commit_id = repo.store().write(&Object::Commit(commit)).unwrap();
+        let reference = repo.ref_state().unwrap();
+        repo.refs()
+            .write(
+                Some(reference),
+                crate::refs::Ref {
+                    head: commit_id,
+                    generation: reference.generation + 1,
+                },
+            )
+            .unwrap();
+        // The index still describes the old commit's files; rebuild it so the
+        // old history really is unreachable.
+        repo.rebuild_index_from_head().unwrap();
+
+        let report = repo.gc(false).unwrap();
+        assert!(report.packed_unreachable > 0);
+        assert_eq!(report.repacked_objects, 0);
+        assert_eq!(report.packs_before, 1);
+        assert_eq!(report.retired_packs, 1);
+        assert_eq!(repo.store().pack_summary().unwrap().0, 0);
+        assert!(
+            repo.store().exists(commit_id),
+            "reachable loose object removed"
+        );
+        assert!(repo.store().exists(tree_id));
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    /// G8: a loose-only orphan does not rewrite or retire packs.
+    #[test]
+    fn gc_without_packed_unreachable_leaves_packs_alone() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all(false).unwrap();
+        let orphan = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"loose orphan".to_vec())))
+            .unwrap();
+
+        let report = repo.gc(false).unwrap();
+        assert_eq!(report.removed_loose, 1);
+        assert_eq!(report.removed_packed, 0);
+        assert_eq!(report.repacked_objects, 0);
+        assert_eq!(report.retired_packs, 0);
+        assert!(!repo.store().exists(orphan));
     }
 
     #[test]

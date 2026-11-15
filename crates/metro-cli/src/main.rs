@@ -1007,20 +1007,42 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
             .map(|id| json_string(&id.to_string()))
             .collect();
         println!(
-            "{{\"gc\":{{\"scanned\":{},\"reachable\":{},\"unreachable\":[{}],\"removed\":{},\"dry_run\":{}}}}}",
+            "{{\"gc\":{{\"scanned\":{},\"reachable\":{},\"reachable_loose\":{},\"reachable_packed\":{},\"unreachable\":[{}],\"loose_unreachable\":{},\"packed_unreachable\":{},\"removed\":{},\"removed_loose\":{},\"removed_packed\":{},\"repacked_objects\":{},\"packs_before\":{},\"retired_packs\":{},\"dry_run\":{}}}}}",
             report.scanned,
             report.reachable,
+            report.reachable_loose,
+            report.reachable_packed,
             ids.join(","),
+            report.loose_unreachable,
+            report.packed_unreachable,
             report.removed,
+            report.removed_loose,
+            report.removed_packed,
+            report.repacked_objects,
+            report.packs_before,
+            report.retired_packs,
             dry_run
         );
     } else {
         println!(
-            "scanned {}, reachable {}, unreachable {}, removed {}",
+            "scanned {}, reachable {} (loose {}, packed {}), unreachable {} (loose {}, packed {})",
             report.scanned,
             report.reachable,
+            report.reachable_loose,
+            report.reachable_packed,
             report.unreachable.len(),
-            report.removed
+            report.loose_unreachable,
+            report.packed_unreachable
+        );
+        println!(
+            "removed {} (loose {}, packed {}), repacked {}, packs {} -> {}{}",
+            report.removed,
+            report.removed_loose,
+            report.removed_packed,
+            report.repacked_objects,
+            report.packs_before,
+            report.retired_packs,
+            if dry_run { " (dry run)" } else { "" }
         );
         for id in &report.unreachable {
             println!("  {id}");
@@ -2055,11 +2077,18 @@ fn print_fsck_json(report: &FsckReport) {
         .map(|id| json_string(&id.to_string()))
         .collect();
     println!(
-        "{{\"ok\":{},\"errors\":[{}],\"warnings\":[{}],\"unreachable\":[{}]}}",
+        "{{\"ok\":{},\"errors\":[{}],\"warnings\":[{}],\"unreachable\":[{}],\"stats\":{{\"objects\":{},\"commits\":{},\"trees\":{},\"chunk_lists\":{},\"blobs\":{},\"header_reads\":{},\"full_hashes\":{}}}}}",
         report.ok(),
         errors.join(","),
         warnings.join(","),
-        unreachable.join(",")
+        unreachable.join(","),
+        report.stats.objects,
+        report.stats.commits,
+        report.stats.trees,
+        report.stats.chunk_lists,
+        report.stats.blobs,
+        report.stats.header_reads,
+        report.stats.full_hashes
     );
 }
 

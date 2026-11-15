@@ -264,7 +264,9 @@
 - 実装順: `docs/GC.md` §10（G7-1〜G8-5）。
 - **実施状況（2026-11-15）**: G7-1〜G7-3 完了。`crates/metro-core/src/reachability.rs` に
   `collect_roots` / `walk` / `Reachability` を実装し、fsck と gc の独立した root 判定を撤去した
-  （BUG-0012 の修正）。G8（packed の削除）は未着手。
+  （BUG-0012 の修正）。G8-1〜G8-5 も完了: 到達不能 packed は「到達可能のみの新 pack を検証・
+  publish・読み取り確認してから旧 pack を退役」で削除し、到達可能 packed 0 件なら全 pack を退役する。
+  100k fsck の再計測は `docs/bench/2026-11-15-fsck-stats.md`（warm）。cold は root 権限待ち。
 
 ---
 

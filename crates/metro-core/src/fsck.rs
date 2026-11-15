@@ -12,11 +12,23 @@ pub struct FsckIssue {
     pub code: String,
     pub message: String,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FsckStats {
+    pub objects: usize,
+    pub commits: usize,
+    pub trees: usize,
+    pub chunk_lists: usize,
+    pub blobs: usize,
+    pub header_reads: usize,
+    pub full_hashes: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FsckReport {
     pub errors: Vec<FsckIssue>,
     pub warnings: Vec<String>,
     pub unreachable: Vec<ObjectId>,
+    pub stats: FsckStats,
 }
 
 impl FsckReport {
@@ -74,6 +86,7 @@ fn line_warnings(snapshot: &LineSnapshot, label: &str) -> Vec<String> {
 /// cost; `commit` relies on D15 (existence + type only).
 fn verify_objects(store: &ObjectStore, report: &mut FsckReport) -> Result<(), CoreError> {
     for id in store.list_object_ids()? {
+        report.stats.full_hashes += 1;
         if let Err(error) = store.verify(id) {
             report.error("corrupt_object", format!("{id}: {error}"));
         }
@@ -89,11 +102,20 @@ fn mark_unreachable(
     report: &mut FsckReport,
 ) -> Result<(), CoreError> {
     for id in store.list_object_ids()? {
+        report.stats.objects += 1;
         if !reachable.contains(&id) {
             report.unreachable.push(id);
         }
     }
     Ok(())
+}
+
+fn merge_walk_stats(report: &mut FsckReport, analysis: &reachability::Reachability) {
+    report.stats.commits = analysis.stats.commits;
+    report.stats.trees = analysis.stats.trees;
+    report.stats.chunk_lists = analysis.stats.chunk_lists;
+    report.stats.blobs = analysis.stats.blobs;
+    report.stats.header_reads = analysis.stats.header_reads;
 }
 
 fn add_file_warnings(metro_dir: &Path, report: &mut FsckReport) -> Result<(), CoreError> {
@@ -122,6 +144,7 @@ pub fn run(
 
     let analysis = reachability::walk(store, &snapshot.roots, max_path_bytes);
     add_analysis_errors(&mut report, &analysis.errors);
+    merge_walk_stats(&mut report, &analysis);
 
     verify_objects(store, &mut report)?;
     // An unreadable ref means "we do not know what is reachable"; reporting an
@@ -220,6 +243,7 @@ pub fn run_all(
 
     let analysis = reachability::walk(store, &roots, max_path_bytes);
     add_analysis_errors(&mut merged, &analysis.errors);
+    merge_walk_stats(&mut merged, &analysis);
 
     verify_objects(store, &mut merged)?;
     if refs_readable {
