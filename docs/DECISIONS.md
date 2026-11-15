@@ -224,32 +224,47 @@
   - 自動フックは初期実装なし（`addon run` のみ）。
 - 実装順: v0.2 の `remove` / orphan 検出を片付けた後、P1（manifest と `.mpkg`）→ P5。
 
-### D24. branchline / sideline の remove と orphan 検出（決議待ち、2026-11-16 起票）
+### D24. branchline / sideline の remove と orphan 検出（決定済み 2026-11-16）
 
 - 背景: v0.2 の未完操作。削除はデータ喪失に直結するため、保持するものと削除するものを固定する。
-- **branchline remove（推奨）**:
-  - 削除するのは外部 checkout（`.metro/branches/<name>`）と registry エントリだけ。
-    line / ref / index / object は保持する（line として引き続き使える）。
-  - branchline の status が clean（staged / unstaged / untracked なし）でなければ拒否。
-    `--force` は untracked / dirty を破棄して削除する明示操作。
-  - repo-wide lock。dir 削除 → registry の atomic 更新。中断時も再実行で完了（冪等）。
+- **branchline remove**:
+  - 削除するのは外部 checkout と registry エントリだけ。line / ref / index / object / 履歴は保持する。
+    「branchline と外部 checkout の管理関係を解除する」操作と定義する。
+  - 通常は branchline の worktree が clean（staged / unstaged / untracked なし）のときだけ許可。
+    `--force` は dirty / untracked の破棄を明示する。ignored は削除の可否判定に含めない
+    （checkout ごと削除されるため、残すことはできない。仕様として明記する）。
+  - 削除対象は registry の checkout の範囲に限定する。実体パスを正規化し、
+    `.metro/branches/<name>` 以外を削除しない。
+  - repo-wide lock + 対象 line lock。dir 削除 → registry の atomic 更新。中断・再実行で安全に完了する。
   - audit `branchline.remove`。
-- **sideline remove（推奨・保守的）**:
-  - 前提: nested repo が clean で、中央バックアップ（`line sideline pack`）が存在すること。
-    無ければ拒否し、`--force` のときだけ履歴破棄を明示して削除する。
-  - parent commit から Mount entry を除去する（そのパスは削除される）。registry から外し、
-    nested checkout（`.metro_sideline` を含む）を削除する。中央バックアップは残す。
-  - 「Mount を sideline の tree に置換して通常ファイルとして吸収する」案は将来の別操作。
-  - repo-wide lock + 対象 line lock。audit `sideline.remove`。
-- **orphan 検出（推奨）**:
-  - orphan = shared `Reachability` の unreachable。**検出と削除を分離**する。
-  - `fsck` に orphan の明示レポート（既存 `unreachable` を orphan として扱う。JSON も同じ）を追加し、
-    `gc --dry-run` の候補と一致することをテストする。
-  - ref / tag / tombstone / pin の参照先欠落は orphan ではなく **error**。
-  - 削除は `gc` のみ。orphan 検出は読み取り専用。
-- 実装順: branchline remove → sideline remove → orphan 検出。
-- 承認が必要な論点: sideline remove の「破棄」を許すか（推奨: pack 必須 + `--force` で破棄）、
-  branchline remove の `--force` を許すか（推奨: 許す）。
+- **sideline remove**:
+  - 前提: nested が clean（dirty は `--force` でのみ許可）**かつ有効な中央バックアップ**があること。
+    バックアップは `--force` でも必須。存在しない・破損・不完全なら拒否する。
+  - バックアップ検証: `pack.toml` の head が nested の head と一致し、その closure が
+    バックアップの object store で完全に読めること。
+  - 順序（中断耐性）:
+    1. nested の状態を検査
+    2. 中央バックアップの存在・整合性・復元可能性を検証
+    3. repo-wide lock + 親 line lock + nested の lock
+    4. 親の**現在の状態**から Mount を除去する（過去の commit の Mount は不変）
+    5. 親の更新を永続化
+    6. nested データを削除
+    7. registry を更新
+  - Mount 除去後に停止しても nested は残り、再実行で削除を完了できる。中央バックアップは保持する。
+  - audit `sideline.remove`。
+- **orphan 検出**:
+  - `reachable`（root から到達可能）/ `orphan`（存在するが到達不能）/ `dangling reference`
+    （ref・tag・tombstone・pin が存在しない/不正な object を指す）を区別する。
+  - orphan は破損ではない。`fsck` は orphan として**報告**し、削除は `gc` に委ねる（検出と削除を分離）。
+  - `fsck` の orphan 集合と `gc --dry-run` の削除候補は完全一致する。判定は shared `Reachability` のみ。
+  - dangling reference は error とし、`gc` は削除を開始しない（fail closed）。
+  - sideline の中央バックアップは従来どおり root 対象外。
+- **共通要件**:
+  - 冪等性: remove の再実行は正常終了または明確な既削除結果。中断後に状態を壊さない。
+  - 排他: repo-wide lock → line lock → nested lock の順序を固定する。
+  - 障害注入: バックアップ検証後 / Mount 除去後 / 親の永続化後 / nested 削除中 / registry 更新中に
+    SIGKILL を注入し、再実行で整合性が回復することを確認する。
+- 実装順: branchline remove → sideline remove → orphan 検出 → v0.2 完了判定。
 
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
@@ -409,7 +424,7 @@
 | v0.3 操作 | D21（**2026-11-16 決定済み**。`reset --hard`） |
 | v0.3 view / pinned | D22（**2026-11-16 決定済み**。`docs/VIEW.md`） |
 | addon / package 実装前 | D23（**2026-11-16 決定済み**。`docs/PACKAGE.md`） |
-| v0.2 残課題 | D24（2026-11-16 起票。remove / orphan 検出。承認待ち） |
+| v0.2 残課題 | D24（**2026-11-16 決定済み**。remove / orphan 検出） |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 | v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |

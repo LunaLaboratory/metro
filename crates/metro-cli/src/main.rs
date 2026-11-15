@@ -41,7 +41,7 @@ commands:
   show <rev>
   checkout [--force] <rev>
   reset --soft|--mixed|--hard <rev>
-  fsck [--rebuild-index] [--prune-temp]
+  fsck [--rebuild-index] [--prune-temp] [--orphans]
   recover
   line add <name> [--from <rev>]
   line list [--all]
@@ -49,10 +49,12 @@ commands:
   line rename <old> <new>
   line branchline add <name> [--from <rev>]
   line branchline list
+  line branchline remove <name> [--force]
   line sideline add <path>
   line sideline list
   line sideline merge <path>
   line sideline restore <path>
+  line sideline remove <path> [--force]
   change <name|id> [--force]
   close <name|id>
   end <name|id> [--reason <text>]
@@ -436,6 +438,7 @@ fn cmd_line_sideline(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "list" | "ls" => cmd_line_sideline_list(global, rest),
         "merge" => cmd_line_sideline_merge(global, rest),
         "restore" => cmd_line_sideline_restore(global, rest),
+        "remove" | "rm" => cmd_line_sideline_remove(global, rest),
         other => Err(usage(format!("unknown line sideline subcommand: {other}"))),
     }
 }
@@ -468,6 +471,36 @@ fn cmd_line_sideline_restore(global: &Global, args: &[String]) -> Result<u8, Cli
         );
     } else if !global.quiet {
         println!("restored sideline {} at {}", &entry.id[..8], entry.path);
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_sideline_remove(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut path: Option<String> = None;
+    let mut json = global.json;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--force" | "-f" => force = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown sideline remove option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("sideline remove takes exactly one path"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("sideline remove <path> [--force]"))?;
+    let repo = global.open()?;
+    repo.remove_sideline(&path, force)?;
+    if json {
+        println!("{{\"removed\":{}}}", json_string(&path));
+    } else {
+        println!("removed sideline {path} (central backup kept)");
     }
     Ok(EXIT_OK)
 }
@@ -581,6 +614,7 @@ fn cmd_line_branchline(global: &Global, args: &[String]) -> Result<u8, CliError>
     match subcommand.as_str() {
         "add" => cmd_line_branchline_add(global, rest),
         "list" | "ls" => cmd_line_branchline_list(global, rest),
+        "remove" | "rm" => cmd_line_branchline_remove(global, rest),
         other => Err(usage(format!(
             "unknown line branchline subcommand: {other}"
         ))),
@@ -660,6 +694,36 @@ fn cmd_line_branchline_list(global: &Global, args: &[String]) -> Result<u8, CliE
         for entry in branches {
             println!("{}  {}  {}", entry.name, &entry.line_id[..8], entry.path);
         }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_branchline_remove(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut force = false;
+    let mut name: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--force" | "-f" => force = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown branchline remove option: {value}")))
+            }
+            value => {
+                if name.is_some() {
+                    return Err(usage("branchline remove takes one name"));
+                }
+                name = Some(value.to_owned());
+            }
+        }
+    }
+    let name = name.ok_or_else(|| usage("branchline remove <name> [--force]"))?;
+    let repo = global.open()?;
+    repo.remove_branchline(&name, force)?;
+    if json {
+        println!("{{\"removed\":{}}}", json_string(&name));
+    } else {
+        println!("removed branchline {name} (line and history kept)");
     }
     Ok(EXIT_OK)
 }
@@ -3098,17 +3162,37 @@ fn cmd_fsck(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut rebuild = false;
     let mut prune = false;
     let mut all_lines = false;
+    let mut orphans_only = false;
     let mut json = global.json;
     for arg in args {
         match arg.as_str() {
             "--rebuild-index" => rebuild = true,
             "--prune-temp" => prune = true,
             "--all-lines" => all_lines = true,
+            "--orphans" => orphans_only = true,
             "--json" => json = true,
             other => return Err(usage(format!("unknown fsck option: {other}"))),
         }
     }
     let repo = global.open()?;
+    if orphans_only {
+        let orphans = repo.orphans()?;
+        if json {
+            let ids: Vec<String> = orphans
+                .iter()
+                .map(|id| json_string(&id.to_string()))
+                .collect();
+            println!("{{\"orphans\":[{}]}}", ids.join(","));
+        } else if orphans.is_empty() {
+            println!("no orphan objects");
+        } else {
+            println!("{} orphan object(s)", orphans.len());
+            for id in &orphans {
+                println!("  {id}");
+            }
+        }
+        return Ok(EXIT_OK);
+    }
     if prune {
         let removed = repo.prune_temp_files()?;
         if !global.quiet {

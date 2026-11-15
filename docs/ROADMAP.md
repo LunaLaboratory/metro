@@ -99,7 +99,7 @@
 
 #### v0.2.1 branchline（external checkout）
 
-設計・実装: `docs/V0.2.1-BRANCHLINE.md`（2026-11-07）。**実装済み（`remove` / orphan 検出は残）**。
+設計・実装: `docs/V0.2.1-BRANCHLINE.md`（2026-11-07）。**実装済み（`remove` は D24 で完了。orphan 検出は `fsck --orphans`）**。
 
 - `.metro_branchline`、`checkouts/<line-id>`
 - 共有 object store、worktree のみ複製
@@ -113,7 +113,7 @@
 
 #### v0.2.2 sideline（nested repo + Mount）
 
-設計: `docs/V0.2.2-SIDELINE.md`（2026-11-07）。**add / list / merge / pack / restore / fork 実装済み。`remove` / sparse view は残**。
+設計: `docs/V0.2.2-SIDELINE.md`（2026-11-07）。**add / list / merge / pack / restore / fork / remove 実装済み。sparse view は view 機能（D22）で代替**。
 
 - `.metro_sideline`、Mount tree entry（kind=3）
 - fork ID `[BranchlineID]-[SidelineID]`

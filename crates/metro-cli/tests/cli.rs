@@ -804,6 +804,32 @@ fn pin_add_list_show_remove() {
 }
 
 #[test]
+fn branchline_remove_keeps_the_line_and_history() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "base"]);
+    let added = metro(&dir, &["line", "branchline", "add", "feature"]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let branch = dir.path().join(".metro/branches/feature");
+    fs::write(branch.join("branch.txt"), b"branch\n").unwrap();
+    assert!(metro_in(&branch, &["add", "branch.txt"]).status.success());
+    assert!(metro_in(&branch, &["commit", "-m", "branch"])
+        .status
+        .success());
+
+    let remove = metro(&dir, &["line", "branchline", "remove", "feature"]);
+    assert!(remove.status.success(), "{}", stderr(&remove));
+    assert!(!branch.exists());
+    let listed = stdout(&metro(&dir, &["line", "list", "--all"]));
+    assert!(listed.contains("feature"), "{listed}");
+    assert_eq!(stdout(&metro(&dir, &["line", "branchline", "list"])), "");
+    let fsck = metro(&dir, &["fsck", "--all-lines"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
+}
+
+#[test]
 fn signed_commit_and_verify() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

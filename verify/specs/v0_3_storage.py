@@ -405,6 +405,17 @@ def gc_roots(ctx):
     orphan_fsck = repo.run("fsck", "--all-lines")
     ctx.ok("roots.orphan.fsck.exit", orphan_fsck)
     ctx.contains("roots.orphan.fsck_agrees", orphan_fsck.out, "1 unreachable object(s)")
+    # Orphan detection is read-only and uses the same Reachability as GC.
+    pairs = repo.run("fsck", "--orphans", "--json")
+    ctx.ok("roots.orphan.detect.exit", pairs)
+    dry_json = repo.run("gc", "--dry-run", "--json")
+    ctx.ok("roots.orphan.dry_json", dry_json)
+    ctx.eq(
+        "roots.orphan.detect_matches_gc",
+        pairs.json().get("orphans"),
+        dry_json.json().get("gc", {}).get("unreachable"),
+    )
+    ctx.eq("roots.orphan.detect_no_delete", repo.run("fsck", "--all-lines").code, 0)
     ctx.ok("roots.orphan.gc", repo.run("gc"))
     after = len(repo.metro_paths())
     ctx.check("roots.orphan.removed", after < before, f"objects {before} -> {after}")

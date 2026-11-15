@@ -573,6 +573,66 @@ impl Repository {
             .collect())
     }
 
+    /// Detach a branchline: delete its external checkout and registry entry.
+    /// The line, refs, index and objects are kept (history is not deleted).
+    pub fn remove_branchline(&self, name: &str, force: bool) -> Result<(), CoreError> {
+        let _repo = self.repo_lock()?;
+        let mut registry = Branchlines::read(&self.metro_dir)?;
+        let entry = registry
+            .branches
+            .get(name)
+            .cloned()
+            .ok_or_else(|| CoreError::Config(format!("unknown branchline: {name}")))?;
+        let line_id = LineId::from_hex(&entry.line_id).map_err(|_| CoreError::InvalidLineId)?;
+        let line_lock_path = self
+            .metro_dir
+            .join("locks")
+            .join("lines")
+            .join(format!("{}.lock", line_id.to_hex()));
+        let _line_lock = WriterLock::acquire_file(&line_lock_path, self.lock_timeout)?;
+
+        let expected = self.metro_dir.join("branches").join(name);
+        let branch_dir = PathBuf::from(&entry.path);
+        if branch_dir.exists() {
+            let canonical = fs::canonicalize(&branch_dir)?;
+            let expected_canonical = fs::canonicalize(&expected).unwrap_or(expected.clone());
+            if canonical != expected_canonical {
+                return Err(CoreError::Config(format!(
+                    "branchline {name} points outside .metro/branches; refusing to delete {}",
+                    canonical.display()
+                )));
+            }
+            if let Ok(root) = fs::canonicalize(&self.root) {
+                if canonical == root {
+                    return Err(CoreError::Config(
+                        "run `line branchline remove` from outside the branchline".to_owned(),
+                    ));
+                }
+            }
+            if !force {
+                let view = Repository::open_branchline(&canonical).map_err(|error| {
+                    CoreError::Config(format!(
+                        "branchline {name} cannot be inspected ({error}); use --force"
+                    ))
+                })?;
+                let status = view.status()?;
+                if !status.staged.is_empty()
+                    || !status.unstaged.is_empty()
+                    || !status.untracked.is_empty()
+                {
+                    return Err(CoreError::Config(format!(
+                        "branchline {name} has uncommitted changes; commit them or use --force"
+                    )));
+                }
+            }
+            fs::remove_dir_all(&canonical)?;
+        }
+        registry.branches.remove(name);
+        registry.write(&self.metro_dir)?;
+        let _ = crate::audit::record(&self.metro_dir, "branchline.remove", ObjectId::ZERO);
+        Ok(())
+    }
+
     /// Turn a subdirectory into an independent sideline repository.
     /// v0.2.2 Phase B records the sideline and initializes `.metro_sideline`;
     /// replacing the parent tree entry with a Mount happens in Phase C.
@@ -645,6 +705,7 @@ impl Repository {
             }],
             true,
             None,
+            &[],
         )?;
         let _ = crate::audit::record(&self.metro_dir, "sideline.add", head);
         Ok(entry)
@@ -787,6 +848,7 @@ impl Repository {
             std::slice::from_ref(&mount),
             true,
             None,
+            &[],
         )?;
         let _ = crate::audit::record(&self.metro_dir, "sideline.merge", head);
         let _ = self.pack_sideline(&relative)?;
@@ -1479,12 +1541,12 @@ impl Repository {
     // ---------------------------------------------------------------- commit
 
     pub fn commit(&self, message: &str) -> Result<ObjectId, CoreError> {
-        self.commit_internal(message, &[], false, None)
+        self.commit_internal(message, &[], false, None, &[])
     }
 
     /// Create a signed commit (commit v2) with a raw Ed25519 secret key.
     pub fn commit_signed(&self, message: &str, secret: &[u8; 32]) -> Result<ObjectId, CoreError> {
-        self.commit_internal(message, &[], false, Some(secret))
+        self.commit_internal(message, &[], false, Some(secret), &[])
     }
 
     // ----------------------------------------------------------------- view
@@ -1940,7 +2002,141 @@ impl Repository {
     /// Create a commit even when the tree is empty (used to seed an empty
     /// sideline so its Mount has a valid head).
     pub fn commit_empty(&self, message: &str) -> Result<ObjectId, CoreError> {
-        self.commit_internal(message, &[], true, None)
+        self.commit_internal(message, &[], true, None, &[])
+    }
+
+    /// Remove a sideline: verify the central backup, remove the Mount from the
+    /// current parent state, delete the nested checkout, and drop the registry
+    /// entry. The backup is kept and is mandatory even with `force`.
+    pub fn remove_sideline(&self, path: &str, force: bool) -> Result<(), CoreError> {
+        let relative = worktree::normalize_relative(path)?;
+        let _repo = self.repo_lock()?;
+        let _lock = self.lock()?;
+        self.recover_locked()?;
+        if self.merge_state()?.is_some() {
+            return Err(CoreError::Config(
+                "merge in progress; finish or abort it before removing a sideline".to_owned(),
+            ));
+        }
+        let mut registry = crate::sideline::Sidelines::read(&self.metro_dir)?;
+        let entry = registry
+            .sidelines
+            .values()
+            .find(|entry| entry.path == relative)
+            .cloned()
+            .ok_or_else(|| CoreError::SidelineNotFound(relative.clone()))?;
+        let root = worktree::safe_worktree_path(&self.root, &relative)?;
+        let has_nested = root.join(crate::sideline::SIDELINE_DIR).is_dir();
+
+        let mut nested_head = None;
+        let mut _nested_lock = None;
+        if has_nested {
+            let nested = Repository::open_named(&root, crate::sideline::SIDELINE_DIR)?
+                .with_lock_timeout(self.lock_timeout);
+            _nested_lock = Some(WriterLock::acquire_timeout(
+                nested.metro_dir(),
+                self.lock_timeout,
+            )?);
+            nested_head = Some(nested.head()?);
+            if !force {
+                let status = nested.status()?;
+                if !status.staged.is_empty()
+                    || !status.unstaged.is_empty()
+                    || !status.untracked.is_empty()
+                {
+                    return Err(CoreError::Config(format!(
+                        "sideline {relative} has uncommitted changes; commit them or use --force"
+                    )));
+                }
+            }
+        }
+
+        // A valid central backup is required even for --force: force only
+        // discards dirty work, never the ability to restore history.
+        self.verify_sideline_backup(&entry, nested_head)?;
+
+        // The parent must not have staged/unstaged changes that would be
+        // captured by the Mount-removal commit.
+        let status = self.status()?;
+        if !status.staged.is_empty() || !status.unstaged.is_empty() {
+            return Err(CoreError::Config(
+                "parent has uncommitted changes; commit or reset before removing a sideline"
+                    .to_owned(),
+            ));
+        }
+
+        let head = self.head()?;
+        let mounts = if head.is_zero() {
+            Vec::new()
+        } else {
+            self.tree_entries_and_mounts_at(head)?.1
+        };
+        if mounts.iter().any(|mount| mount.path == relative) {
+            self.commit_locked(
+                &format!("sideline remove {relative}"),
+                &[],
+                false,
+                None,
+                std::slice::from_ref(&relative),
+            )?;
+        }
+
+        if root.exists() {
+            fs::remove_dir_all(&root)?;
+        }
+        registry.sidelines.remove(&entry.id);
+        registry.write(&self.metro_dir)?;
+        let _ = crate::audit::record(&self.metro_dir, "sideline.remove", ObjectId::ZERO);
+        Ok(())
+    }
+
+    /// Check that the central backup has a complete closure of its recorded
+    /// head, and that it is not stale relative to the nested checkout.
+    fn verify_sideline_backup(
+        &self,
+        entry: &crate::sideline::SidelineEntry,
+        nested_head: Option<ObjectId>,
+    ) -> Result<(), CoreError> {
+        let meta_path = crate::sideline::pack_meta_path(&self.metro_dir, &entry.id);
+        let text = fs::read_to_string(&meta_path).map_err(|_| {
+            CoreError::Config(format!(
+                "sideline {} has no central backup; run `metro line sideline pack {}` first",
+                entry.path, entry.path
+            ))
+        })?;
+        let meta: crate::sideline::PackMeta = toml::from_str(&text)
+            .map_err(|error| CoreError::Config(format!("pack.toml: {error}")))?;
+        let head = ObjectId::from_hex(&meta.head)
+            .map_err(|_| CoreError::CorruptRef("invalid packed sideline head".to_owned()))?;
+        if let Some(nested) = nested_head {
+            if nested != head {
+                return Err(CoreError::Config(format!(
+                    "central backup for {} is stale; run `metro line sideline pack {}`",
+                    entry.path, entry.path
+                )));
+            }
+        }
+        let backup_dir = crate::sideline::pack_dir(&self.metro_dir, &entry.id);
+        let store = ObjectStore::new(&backup_dir, self.store.max_object_size());
+        let mut roots = crate::reachability::Roots::default();
+        roots.entries.push(crate::reachability::Root {
+            id: head,
+            kind: crate::reachability::RootKind::Tombstone,
+            source: format!("sideline backup {}", entry.id),
+        });
+        let analysis = crate::reachability::walk(&store, &roots, self.config.max_path_bytes);
+        if !analysis.ok() {
+            let first = analysis
+                .errors
+                .first()
+                .map(|issue| issue.message.clone())
+                .unwrap_or_default();
+            return Err(CoreError::Config(format!(
+                "central backup for {} is incomplete: {first}",
+                entry.path
+            )));
+        }
+        Ok(())
     }
 
     fn commit_internal(
@@ -1949,9 +2145,10 @@ impl Repository {
         extra_mounts: &[MountEntry],
         allow_empty: bool,
         signer: Option<&[u8; 32]>,
+        remove_mounts: &[String],
     ) -> Result<ObjectId, CoreError> {
         let _lock = self.lock()?;
-        self.commit_locked(message, extra_mounts, allow_empty, signer)
+        self.commit_locked(message, extra_mounts, allow_empty, signer, remove_mounts)
     }
 
     fn commit_locked(
@@ -1960,6 +2157,7 @@ impl Repository {
         extra_mounts: &[MountEntry],
         allow_empty: bool,
         signer: Option<&[u8; 32]>,
+        remove_mounts: &[String],
     ) -> Result<ObjectId, CoreError> {
         if message.trim().is_empty() {
             return Err(CoreError::EmptyCommitMessage);
@@ -1970,6 +2168,7 @@ impl Repository {
         let ref_state = self.ref_state()?;
         let index = self.read_index()?;
         let mut mounts = self.tree_entries_and_mounts_at(ref_state.head)?.1;
+        mounts.retain(|mount| !remove_mounts.iter().any(|path| path == &mount.path));
         for extra in extra_mounts {
             mounts.retain(|mount| mount.path != extra.path);
             mounts.push(extra.clone());
@@ -2908,6 +3107,39 @@ impl Repository {
 
     pub fn pin_show(&self, name: &str) -> Result<crate::pin::PinEntry, CoreError> {
         self.pin_store().get(name)
+    }
+
+    /// Objects present in the store but not reachable from any root. Detection
+    /// only: deletion is `gc`. Missing/broken roots are an error (dangling
+    /// references), not orphans.
+    pub fn orphans(&self) -> Result<Vec<ObjectId>, CoreError> {
+        let (lines, tags, tombstones, pins) = self.reachability_inputs()?;
+        let analysis = crate::reachability::analyze(
+            &self.store,
+            &self.metro_dir,
+            &lines,
+            &tags,
+            &tombstones,
+            &pins,
+            self.config.max_path_bytes,
+        );
+        if !analysis.ok() {
+            let first = analysis
+                .errors
+                .first()
+                .map(|issue| issue.message.clone())
+                .unwrap_or_default();
+            return Err(CoreError::Config(format!(
+                "cannot determine orphans: {first}"
+            )));
+        }
+        let mut orphans = Vec::new();
+        for id in self.store.list_object_ids()? {
+            if !analysis.reachable.contains(&id) {
+                orphans.push(id);
+            }
+        }
+        Ok(orphans)
     }
 
     /// Key store rooted at this repository's `.metro/keys`.
@@ -5863,6 +6095,183 @@ mod tests {
         assert!(repo.gc(false).is_err());
         let check = repo.fsck_all_lines().unwrap();
         assert!(!check.ok());
+    }
+
+    #[test]
+    fn remove_branchline_detaches_checkout_and_keeps_history() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let entry = repo.add_branchline("feature", None).unwrap();
+        let branch_path = std::path::PathBuf::from(&entry.path);
+        let branch = Repository::open_branchline(&branch_path).unwrap();
+        fs::write(branch_path.join("branch.txt"), b"branch\n").unwrap();
+        branch.stage_file("branch.txt").unwrap();
+        branch.commit("branch work").unwrap();
+        let branch_head = branch.head().unwrap();
+        repo.change_line("central", true).unwrap();
+
+        // Untracked files block a normal remove.
+        fs::write(branch_path.join("scratch.txt"), b"scratch\n").unwrap();
+        let error = repo.remove_branchline("feature", false).unwrap_err();
+        assert!(format!("{error}").contains("uncommitted"));
+        repo.remove_branchline("feature", true).unwrap();
+        assert!(!branch_path.exists());
+        assert!(repo.list_branchlines().unwrap().is_empty());
+
+        // The line and its history are kept.
+        let feature = repo.line_meta("feature").unwrap();
+        let feature_id = LineId::from_hex(&feature.id).unwrap();
+        assert_eq!(repo.line_head(feature_id).unwrap(), branch_head);
+        assert!(repo.fsck_all_lines().unwrap().ok());
+
+        // Removing the registry entry after the directory disappeared is safe.
+        let mut registry = Branchlines::read(repo.metro_dir()).unwrap();
+        registry.branches.insert(
+            "feature2".to_owned(),
+            BranchlineEntry {
+                name: "feature2".to_owned(),
+                line_id: feature.id.clone(),
+                path: branch_path.display().to_string(),
+            },
+        );
+        registry.write(repo.metro_dir()).unwrap();
+        repo.remove_branchline("feature2", false).unwrap();
+        assert!(repo.list_branchlines().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_branchline_refuses_a_path_outside_branches() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let outside = dir.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep\n").unwrap();
+        let mut registry = Branchlines::read(repo.metro_dir()).unwrap();
+        registry.branches.insert(
+            "evil".to_owned(),
+            BranchlineEntry {
+                name: "evil".to_owned(),
+                line_id: repo.line_id().to_hex(),
+                path: outside.display().to_string(),
+            },
+        );
+        registry.write(repo.metro_dir()).unwrap();
+        let error = repo.remove_branchline("evil", true).unwrap_err();
+        assert!(format!("{error}").contains("outside .metro/branches"));
+        assert!(outside.join("keep.txt").is_file());
+    }
+
+    #[test]
+    fn remove_sideline_requires_a_valid_backup_and_can_be_forced() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        let entry = repo.add_sideline("sub").unwrap();
+        let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        write(&dir, "sub/a.txt", "two\n");
+        nested.stage_file("a.txt").unwrap();
+        nested.commit("second").unwrap();
+
+        let error = repo.remove_sideline("sub", false).unwrap_err();
+        assert!(format!("{error}").contains("no central backup"));
+        repo.pack_sideline("sub").unwrap();
+
+        // The nested checkout moved after the pack: the backup is stale.
+        write(&dir, "sub/a.txt", "three\n");
+        nested.stage_file("a.txt").unwrap();
+        nested.commit("third").unwrap();
+        let error = repo.remove_sideline("sub", false).unwrap_err();
+        assert!(format!("{error}").contains("stale"));
+        repo.pack_sideline("sub").unwrap();
+
+        // Dirty work needs --force, but the backup is still required.
+        write(&dir, "sub/a.txt", "dirty\n");
+        let error = repo.remove_sideline("sub", false).unwrap_err();
+        assert!(format!("{error}").contains("uncommitted"));
+        repo.remove_sideline("sub", true).unwrap();
+        assert!(!dir.0.join("sub").exists());
+        assert!(repo.list_sidelines().unwrap().is_empty());
+        assert!(repo.status().unwrap().mounts.is_empty());
+        assert!(repo.fsck_all_lines().unwrap().ok());
+        assert!(
+            crate::sideline::pack_meta_path(repo.metro_dir(), &entry.id).is_file(),
+            "the central backup must be kept"
+        );
+    }
+
+    #[test]
+    fn remove_sideline_resumes_after_the_mount_was_removed() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        let entry = repo.add_sideline("sub").unwrap();
+        repo.pack_sideline("sub").unwrap();
+
+        // Simulate a crash after the Mount-removal commit.
+        repo.commit_locked("sideline remove sub", &[], false, None, &["sub".to_owned()])
+            .unwrap();
+        let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        let head = nested.head().unwrap();
+
+        repo.remove_sideline("sub", false).unwrap();
+        assert!(!dir.0.join("sub").exists());
+        assert!(repo.list_sidelines().unwrap().is_empty());
+        let meta = crate::sideline::pack_meta_path(repo.metro_dir(), &entry.id);
+        assert!(meta.is_file());
+        let text = fs::read_to_string(meta).unwrap();
+        assert!(text.contains(&head.to_hex()));
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn orphans_match_gc_candidates_and_follow_pins() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let orphan = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"orphan".to_vec())))
+            .unwrap();
+
+        let fsck_orphans: std::collections::BTreeSet<ObjectId> = repo
+            .fsck_all_lines()
+            .unwrap()
+            .unreachable
+            .into_iter()
+            .collect();
+        let gc_candidates: std::collections::BTreeSet<ObjectId> =
+            repo.gc(true).unwrap().unreachable.into_iter().collect();
+        assert_eq!(fsck_orphans, gc_candidates);
+        assert_eq!(
+            repo.orphans()
+                .unwrap()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            fsck_orphans
+        );
+        assert!(fsck_orphans.contains(&orphan));
+
+        repo.pin_add("keep", &orphan.to_hex()).unwrap();
+        assert!(!repo.orphans().unwrap().contains(&orphan));
+        assert!(repo.fsck_all_lines().unwrap().unreachable.is_empty());
+
+        repo.pin_remove("keep").unwrap();
+        assert!(repo.orphans().unwrap().contains(&orphan));
+
+        // A dangling root is an error, not an orphan.
+        let head = repo.head().unwrap();
+        repo.pin_add("head", &head.to_hex()).unwrap();
+        fs::remove_file(repo.store().object_path(head)).unwrap();
+        assert!(repo.orphans().is_err());
     }
 
     #[test]
