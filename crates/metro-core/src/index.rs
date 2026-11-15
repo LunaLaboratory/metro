@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -154,6 +155,45 @@ impl Index {
         self.entries.push(entry);
         self.entries
             .sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+    }
+
+    /// Merge a batch of staged entries in one pass.
+    ///
+    /// `stage_files` calls this once per `add`; calling `upsert` per entry made
+    /// `add` O(n^2) because every upsert re-sorted the whole index.
+    pub fn merge_staged(&mut self, entries: Vec<IndexEntry>) -> Result<(), CoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let new_paths: HashSet<String> = entries.iter().map(|entry| entry.path.clone()).collect();
+        let mut all: Vec<IndexEntry> = self.entries.drain(..).collect();
+        all.extend(entries);
+        all.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+        let mut merged: Vec<IndexEntry> = Vec::with_capacity(all.len());
+        for entry in all {
+            if let Some(last) = merged.last_mut() {
+                if last.path == entry.path {
+                    *last = entry;
+                    continue;
+                }
+                if is_path_prefix(&last.path, &entry.path) {
+                    if new_paths.contains(entry.path.as_str()) {
+                        merged.pop();
+                    } else {
+                        continue;
+                    }
+                }
+            }
+            merged.push(entry);
+        }
+        *self = Index::new(
+            self.line_id,
+            self.head,
+            self.index_generation,
+            self.written_at_ns,
+            merged,
+        )?;
+        Ok(())
     }
 
     pub fn remove(&mut self, path: &str) {
@@ -660,6 +700,52 @@ mod tests {
             result,
             Err(CoreError::CorruptIndex(message)) if message.contains("prefix conflict")
         ));
+    }
+
+    #[test]
+    fn merge_staged_replaces_paths_and_resolves_prefix_conflicts() {
+        let mut index = Index::new(
+            LineId::ZERO,
+            ObjectId::ZERO,
+            0,
+            0,
+            vec![entry("a"), entry("node/x"), entry("z")],
+        )
+        .unwrap();
+
+        index.merge_staged(vec![entry("node")]).unwrap();
+        assert_eq!(
+            index
+                .entries()
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "node", "z"]
+        );
+
+        index.merge_staged(vec![entry("node/x")]).unwrap();
+        assert_eq!(
+            index
+                .entries()
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "node/x", "z"]
+        );
+
+        let mut replacement = entry("a");
+        replacement.blob_id = ObjectId::from_bytes([9u8; 32]);
+        index.merge_staged(vec![replacement]).unwrap();
+        assert_eq!(index.entries().len(), 3);
+        assert_eq!(
+            index
+                .entries()
+                .iter()
+                .find(|e| e.path == "a")
+                .unwrap()
+                .blob_id,
+            ObjectId::from_bytes([9u8; 32])
+        );
     }
 
     #[test]

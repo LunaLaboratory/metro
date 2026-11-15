@@ -1101,19 +1101,22 @@ impl Repository {
             return Ok(0);
         }
         let workers = self.worker_count().min(files.len());
-        if workers <= 1 || files.len() < 64 {
-            for path in files {
-                self.stage_into_index(index, path)?;
-            }
-            return Ok(files.len());
-        }
-
         let snapshot: BTreeMap<String, IndexEntry> = index
             .entries()
             .iter()
             .map(|entry| (entry.path.clone(), entry.clone()))
             .collect();
         let written_at = index.written_at_ns;
+
+        if workers <= 1 || files.len() < 64 {
+            let mut collected = Vec::with_capacity(files.len());
+            for path in files {
+                collected.push(self.stage_entry(path, snapshot.get(path), written_at)?);
+            }
+            index.merge_staged(collected)?;
+            return Ok(files.len());
+        }
+
         let chunk_size = files.len().div_ceil(workers).max(1);
         let mut collected: Vec<IndexEntry> = Vec::with_capacity(files.len());
         let mut error: Option<CoreError> = None;
@@ -1149,9 +1152,7 @@ impl Repository {
         if let Some(found) = error {
             return Err(found);
         }
-        for entry in collected {
-            index.upsert(entry);
-        }
+        index.merge_staged(collected)?;
         Ok(files.len())
     }
 
