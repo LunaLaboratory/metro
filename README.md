@@ -51,6 +51,7 @@ v0.1 の規範:
 - `docs/REMOTE.md`: remote プロトコル v1（SSH / fetch / push / pull / clone、D12）
 - `docs/CI.md`: CI/CD（local runner / PR CI / nightly benchmark）
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
+- `docs/PACKAGE.md`: package / addon の仕様草案（D23 決議待ち）
 - `docs/bench/2026-11-10-pack.md`: loose vs packed の fsck / commit / storage
 - `docs/bench/2026-11-11-prune-packed.md`: `gc --prune-packed` 後の実運用状態の計測
 - `docs/bench/2026-11-11-pack-build.md`: 並列 pack 構築と compaction

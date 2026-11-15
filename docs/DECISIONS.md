@@ -203,6 +203,24 @@
 - 実装: `crates/metro-core/src/view.rs` / `pin.rs`、CLI `view` / `pin`。
   仕様: `docs/VIEW.md`。検証: `verify/specs/v0_3_view.py`（39 チェック）。
 
+### D23. package / addon の範囲（決議待ち、2026-11-16 起票）
+
+- 背景: v0.3 の残りは addon / package。外部コードを metro 内部にどう受け入れるか、
+  権限・API 境界・互換性・信頼・配布形式を先に固定する必要がある。
+- 仕様草案: `docs/PACKAGE.md`。
+- 選択肢（推奨は草案 §10 のとおり）:
+  - 実行モデル: (a) **外部プロセス + stdio JSON RPC** / (b) 組み込みランタイム
+  - 初期権限: (a) **read-only**（repo.read / worktree.read） / (b) write API も提供
+  - 配布形式: (a) **`.mpkg`（決定的 tar + Ed25519 署名）** / (b) tar.zst / (c) ディレクトリ配布
+  - 信頼: (a) **署名必須・信頼は手動 `key trust`** / (b) 署名任意
+  - フック: (a) **初期実装なし（`addon run` のみ）** / (b) pre-commit 等を実装
+  - package と addon: (a) **分離（`[addon]` を持つ package が addon）** / (b) 同一視
+  - 依存: (a) **検査のみ（自動解決なし）** / (b) 自動 install
+- 推奨: すべて (a)。特に、addon には object store / ref / lock を直接渡さず、
+  metro の API を経由させる（整合性・lock・audit を中核に残す）。OS 権限を超える
+  サンドボックスは主張しない（信頼した配布物だけを実行する）。
+- 実装順（承認後）: v0.2 の `remove` / orphan 検出を片付けた後、P1〜P5。
+
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
 - **決定**:
@@ -360,6 +378,7 @@
 | v0.3 設計前 | D11（**2026-11-16 決定済み**）, D12（**2026-11-16 決定済み**） |
 | v0.3 操作 | D21（**2026-11-16 決定済み**。`reset --hard`） |
 | v0.3 view / pinned | D22（**2026-11-16 決定済み**。`docs/VIEW.md`） |
+| addon / package 実装前 | D23（2026-11-16 起票、`docs/PACKAGE.md`。承認待ち） |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 | v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |
