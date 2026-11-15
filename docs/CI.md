@@ -1,30 +1,33 @@
 # CI / CD（metro）
 
-- 状態: **CI-1 はホスティング決定待ち。CI-2 はローカルで検証済み（`sh scripts/ci.sh` rc=0）。CI-3 は定義・smoke 検証済み**
-- 関連: `scripts/ci.sh` / `scripts/nightly-bench.sh` / `.github/workflows/`
+- 状態: **ローカル運用（remote なし）**。CI-2 は `scripts/ci.sh` で確立し、ローカルで rc=0 を確認。
+  nightly は WSL cron / Windows タスクで手動登録。GitHub workflows は将来 remote を作る場合のテンプレート
+- 関連: `scripts/ci.sh` / `scripts/nightly-bench.sh` / `scripts/bench-compare.py` / `.github/workflows/`
 
 ---
 
 ## 1. 現在の構成
 
+**このリポジトリは remote を持たず、CI はローカルで実行する。**
+
 ```text
-開発者 / GitHub
-   │ push / PR / schedule / manual
+開発者（Windows）
+   │ .\scripts\ci-wsl.ps1  （または WSL で sh scripts/ci.sh）
    ▼
-GitHub Actions（workflow 定義のみ。remote 未設定のため未稼働）
+WSL2 Ubuntu 24.04 / ext4
+   └─ scripts/ci.sh  … 全ゲート（唯一の実装）
    │
    ▼
-self-hosted runner（Windows host → WSL2 Ubuntu 24.04 → ext4）
-   ├─ ci.yml        : PR / push で scripts/ci.sh
-   └─ nightly.yml   : 100k benchmark（schedule + manual、cold は別ラベル）
+nightly（任意）: WSL cron / Windows タスク
+   └─ scripts/nightly-bench.sh → bench-history / summary.md
    │
    ▼
-artifacts（bench-history）/ docs/bench（必要な時だけ手動で記録）
+必要な時だけ docs/bench に手動記録
 ```
 
-- リポジトリには remote がないため、workflow はまだ実行されない。
-- ローカルでは従来どおり `scripts/ci-wsl.ps1`（Windows）または `sh scripts/ci.sh`（WSL）で同じゲートを実行できる。
-- **ゲートの実装は `scripts/ci.sh` の 1 か所だけ**。`ci.ps1` / `ci-wsl.ps1` は WSL へ委譲するだけ。
+- `.github/workflows/` は**将来 GitHub 等に置く場合のテンプレート**。remote が無いため現在は実行されない。
+- ローカル CI は `scripts/ci.sh` の 1 か所だけ。`ci.ps1` / `ci-wsl.ps1` は WSL へ委譲するだけ。
+- 常設 runner・PR ゲート・branch protection は、remote を決めた時点で有効化する（§3）。
 
 ## 2. PR / push CI（CI-2）
 
@@ -64,7 +67,10 @@ cargo install cargo-audit --locked
   依存スタック由来のため skip している（理由を deny.toml にコメント）。
 - ワークスペース crate は未公開（`publish = false`）のため `[licenses] private = { ignore = true }`。
 
-## 3. self-hosted runner の設計（CI-1）
+## 3. 将来 remote を置く場合の runner 設計（現在は未使用）
+
+remote（GitHub private など）を決めた時点で、以下を有効化する。`.github/workflows/ci.yml` /
+`nightly.yml` はこの構成を前提に用意してある。
 
 - Windows host 上の WSL2 Ubuntu 24.04 に runner を置き、repo を ext4 上に clone する。
 - ラベル: `self-hosted`, `metro-ci`（cold 用は追加で `metro-cold`）。
@@ -96,10 +102,10 @@ cargo install cargo-audit --locked
    `NOPASSWD: /bin/sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'` 相当に限定する。
 5. PR で CI が走ることを確認し、branch protection で `verify` を必須にする。
 
-## 4. Nightly benchmark（CI-3）
+## 4. Nightly benchmark（ローカル）
 
 ```sh
-# warm（非 root）
+# warm（非 root）。リポジトリは D:\... のままでよい（計測 corpus は ext4）
 FILES=100000 REPEATS=3 MODE=warm OUT=$HOME/metro-target/bench-history \
   sh scripts/nightly-bench.sh
 
@@ -107,6 +113,13 @@ FILES=100000 REPEATS=3 MODE=warm OUT=$HOME/metro-target/bench-history \
 sudo env PATH="$PATH" MODE=cold FILES=100000 REPEATS=3 \
   OUT=/home/nekomakura/metro-target/bench-history sh scripts/nightly-bench.sh
 ```
+
+自動化する場合（任意）:
+
+- WSL cron: `0 3 * * * cd /mnt/d/Workspace/worktree/metro/projects/software/metro && CARGO_TARGET_DIR=$HOME/metro-target FILES=100000 REPEATS=3 OUT=$HOME/metro-target/bench-history sh scripts/nightly-bench.sh >> $HOME/metro-target/nightly.log 2>&1`
+- Windows タスク: 上記を `wsl.exe -d Ubuntu-24.04 -e bash -lc "..."` で毎日実行する。
+- cold は root が必要なため、通常の nightly とは別ジョブ（手動または専用タスク）にする。
+- 自動登録は環境変更になるため、このリポジトリでは行っていない。必要ならユーザーが登録する。
 
 - `scripts/baseline.py --vcs metro` で add / commit / status / diff / checkout / gc / fsck / size を計測。
 - 結果は `OUT/<mode>/<UTC timestamp>/results.jsonl`、比較サマリは同 `summary.md`。
@@ -118,15 +131,16 @@ sudo env PATH="$PATH" MODE=cold FILES=100000 REPEATS=3 \
 - 100k は 1 run でも数分かかる。nightly は `REPEATS=3` を既定にし、中央値で比較する。
 - `docs/bench/` への記録は、意味のある変化があったときだけ手動で行う（nightly の全履歴は artifact）。
 
-## 5. 未実施 / 次の段階
+## 5. 状態と次の段階
 
 | 段階 | 内容 | 状態 |
 |---|---|---|
-| CI-1 | self-hosted runner の構築 | **ホスティング決定待ち** |
-| CI-2 | PR / push 自動検証 | workflow・スクリプト準備済み |
-| CI-3 | nightly benchmark | workflow・スクリプト準備済み（cold は runner 設定待ち） |
-| CI-4 | 署名付きリリース | 未着手（CI 専用鍵、checksum、署名検証） |
+| CI-1 | self-hosted runner | **不要（remote なしのローカル運用）。将来 remote を置く場合のみ** |
+| CI-2 | PR / push 自動検証 | **ローカルで確立**（`scripts/ci.sh`。PR という概念は remote 追加後） |
+| CI-3 | nightly benchmark | **スクリプト・smoke 済み。自動実行はユーザーが cron / タスク登録** |
+| CI-4 | 署名付きリリース | 未着手（D22 の後） |
 
-- ホスティング先（GitHub private / セルフホストのみ / 別サービス）と公開範囲の決定が必要。
-- 決定後、runner を登録して `ci.yml` を有効化し、branch protection を設定する。
-- リリース自動化は D22 の後でよい（優先順: PR CI → nightly → D22 → release）。
+- リポジトリの公開範囲・remote は未決定のまま。外部へ push しない方針。
+- 日常運用: 区切りのよい時点で `.\scripts\ci-wsl.ps1` を実行し、rc=0 を確認してから commit / 引き継ぎ。
+- nightly の cold は sudo が必要なので、必要なときだけ手動で実行する。
+- 次は D22（view / pinned）。`docs/CI.md` のローカル CI を回しながら進める。
