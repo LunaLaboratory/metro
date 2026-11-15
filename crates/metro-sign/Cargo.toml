@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+publish = false
+
 [dependencies]
 metro-domain = { workspace = true }
 blake3 = { workspace = true }

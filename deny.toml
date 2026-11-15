@@ -2,16 +2,26 @@
 all-features = true
 
 [licenses]
-allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"]
 confidence-threshold = 0.8
+# The workspace crates are not published yet and declare no license field.
+private = { ignore = true }
 
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
+# `{ workspace = true }` / path-only internal dependencies are not wildcards.
+allow-wildcard-paths = true
+# Duplicates pulled by unrelated dependency stacks; not selectable here.
+skip = [
+    { name = "syn" },         # proc-macro crates built against syn 2 and 3
+    { name = "windows-sys" }, # fs4 / rustix / errno pin different target tables
+]
 
 [advisories]
-vulnerability = "deny"
-unmaintained = "warn"
+# cargo-deny 0.20: vulnerabilities are always denied; unmaintained accepts
+# all | workspace | transitive | none.
+unmaintained = "workspace"
 
 [sources]
 unknown-registry = "deny"
