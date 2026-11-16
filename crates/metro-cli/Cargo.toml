@@ -13,3 +13,8 @@ path = "src/main.rs"
 [dependencies]
 metro-core = { workspace = true }
 metro-domain = { workspace = true }
+
+[dev-dependencies]
+blake3 = { workspace = true }
+metro-package = { workspace = true }
+metro-sign = { workspace = true }

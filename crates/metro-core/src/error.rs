@@ -48,6 +48,7 @@ pub enum CoreError {
     InvalidTagName(String),
     SidelineExists(String),
     SidelineNotFound(String),
+    Package(String),
 }
 
 impl From<io::Error> for CoreError {
@@ -134,6 +135,7 @@ impl std::fmt::Display for CoreError {
             Self::InvalidTagName(value) => write!(f, "invalid tag name: {value}"),
             Self::SidelineExists(value) => write!(f, "sideline already exists: {value}"),
             Self::SidelineNotFound(value) => write!(f, "sideline not found: {value}"),
+            Self::Package(message) => write!(f, "package error: {message}"),
         }
     }
 }

@@ -1,6 +1,6 @@
 # package / addon 仕様（D23 決定済み）
 
-- 状態: **決定済み。P1（manifest / `.mpkg`）実装済み、P2 以降は未実装**
+- 状態: **決定済み。P1（manifest / `.mpkg`）と P2（検証・install registry）は実装済み。P3 以降は未実装**
 - 日付: 2026-11-16
 - 関連: `DECISIONS.md` D23 / `V0.2.5-SIGNING.md` / `REMOTE.md`
 
@@ -234,6 +234,7 @@ RPC は 1 行 1 JSON:
 ## 7. ライフサイクル
 
 ```text
+metro pkg build <dir> --key <id> --out <file>   # ローカル配布物の作成（install の前段）
 metro pkg install <file|url> [--json]
 metro pkg list
 metro pkg show <name>
@@ -242,6 +243,10 @@ metro pkg remove <name>
 metro addon list
 metro addon run <name> [-- <args>...]
 ```
+
+- `pkg build` は package source ディレクトリ（`metro.toml` + ファイル）から canonical tar を作り、
+  指定鍵で署名して `.mpkg` を書き出すローカル補助コマンド。install / trust は行わない。
+  P2 の `PackageWriter` と `signing_message()` をそのまま使う。
 
 - install:
   1. archive の形式・パス安全性・署名・compat・依存を検証
@@ -266,7 +271,7 @@ metro addon run <name> [-- <args>...]
 | 段階 | 内容 |
 |---|---|
 | P1 | manifest の解析・検証、`.mpkg` の読み書き・安全な展開（`crates/metro-package`、**実装済み**） |
-| P2 | 署名・digest・信頼の検証、`pkg install/list/show/verify/remove` |
+| P2 | 署名・digest・信頼の検証、`pkg build/install/list/show/verify/remove`（`metro-core::package`、**実装済み**） |
 | P3 | addon RPC（read-only API）、`addon run`、権限検査 |
 | P4 | 障害試験（破損 archive、パストラバーサル、署名改ざん、compat 違反） |
 | P5 | 仕様の再評価（書き込み API / hooks / registry） |
@@ -296,3 +301,137 @@ metro addon run <name> [-- <args>...]
 | D23-8 | アーカイブ検証 | 署名・パス安全性・重複・symlink/特殊ファイル拒否・上限を展開前に検査（§3.1） |
 | D23-9 | RPC 制約 | 1 行 1 MiB、stdout は応答専用、timeout、再起動なし（§4.2） |
 | D23-10 | 読み取り境界 | RPC で公開したデータのみ。`.metro` 内部・鍵・audit・store は直接公開しない（§4.3） |
+
+## 11. P2: 検証・install registry・原子性
+
+P2 は暗号検証だけでなく、**検証済みパッケージを安全に公開し、registry と
+ファイルシステムの状態を一致させ続ける**処理を担当する。`PackageVerifier` と
+`PackageRegistry` は分離し、install の原子性とクラッシュ回復を独立した受入条件とする。
+
+### 11.1 検証順序と判定
+
+検証は次の順序に固定する。
+
+1. archive サイズと footer 構造（P1 `PackageReader`）
+2. tar 部分の BLAKE3 digest
+3. `signing_message()` の生成
+4. footer の `key_id` に対応する公開鍵の取得
+5. trust store の `trusted` / `revoked` の確認
+6. Ed25519 署名検証
+7. manifest と `compat.metro` の検証
+8. 依存関係（存在・版・署名者・循環）と install 可否
+
+判定は次の独立した事実に分ける。署名が数学的に正しくても、unknown key や
+revoked key なら install を拒否する。
+
+| 判定 | 意味 |
+|---|---|
+| Digest valid | tar の内容が署名対象と一致 |
+| Signature valid | 対応する秘密鍵で署名されている |
+| Key trusted | 現在の trust store で信頼されている |
+| Key not revoked | 失効していない |
+| Compatible | metro / addon API と互換性がある |
+| Dependencies ok | 依存が存在し、版・署名者・循環に問題がない |
+
+- `key_id` は footer の 8 バイトを 16 桁 hex にしたもの。`KeyStore::public_key` は
+  公開鍵から再計算した key id とファイル名の一致を要求する。
+- 署名対象は `signing_message(digest, footer)`（P1 で固定）。`key_id` の差し替え、
+  `alg` の差し替え、tar の改変はすべて署名検証で失敗する。
+- 失効・削除された鍵で署名されたインストール済みパッケージは自動削除しない。
+  `pkg verify` が不整合を報告し、実行可否（P3）は別途 trust を確認する。
+
+### 11.2 registry とディレクトリ
+
+```text
+.metro/packages/installed.toml       # registry（atomic write）
+.metro/packages/<name>/<version>/    # 展開済みパッケージ
+.metro/packages/.staging/            # 展開・rollback 用（registry から参照しない）
+.metro/locks/packages.lock           # install / remove / verify の排他
+```
+
+registry は `version = 1` とし、name ごとに 1 エントリを持つ。
+
+```toml
+version = 1
+
+[packages.demo]
+version = "1.2.3"
+digest = "<BLAKE3(tar) hex>"
+key_id = "<16 hex>"
+signature = "<128 hex>"
+owner = "alice"
+source = "<install 元のパス>"
+installed_ns = 123456789
+enabled = true
+
+[packages.demo.dependencies]
+base = "^1.0"
+```
+
+- パスは registry の文字列から直接組み立てない。name は `validate_name`、version は
+  semver を再検証し、`.metro/packages/<name>/<version>` だけを使用する。
+  `..`・絶対パス・区切り文字を含む registry は読み込み時に拒否する。
+- registry に存在しないディレクトリ（staging、未登録の最終ディレクトリ）は
+  **インストール済みとして扱わない**。`pkg list` / `pkg verify <name>` は registry のみを見る。
+- registry の更新は `atomic_write`。ディレクトリ公開と registry 更新は別操作なので、
+  中断状態を次回の install / remove が回復する。
+
+### 11.3 install の原子性
+
+```text
+read archive (size limit)
+    → verify digest / signature / trust / compat
+    → check dependencies and cycles
+    → extract to .metro/packages/.staging/<unique>
+    → rebuild canonical tar from the staging tree and compare digest
+    → publish (rename) to .metro/packages/<name>/<version>
+    → atomically update registry
+    → remove rollback / old version
+```
+
+- 最終ディレクトリを展開先にしない。registry に載るまで install 済みではない。
+- 既存の同一 name は次で扱う。
+  - 同一 version・同一 digest: 冪等に `AlreadyInstalled`（変更なし）。
+  - 同一 version・異なる digest、または別 version: `--update`（または `--force`）が
+    なければ拒否。置換は旧ディレクトリを `.staging/rollback` に rename してから行う。
+  - registry に無い最終ディレクトリ: 未完了 install とみなし、`--force` でのみ置換。
+- 置換の順序は `final → rollback`、`staging → final`、registry 更新、rollback 削除。
+  各段階の中断は次回の recover で修復する。
+  - `final` が無く rollback がある: rollback を final に戻す。
+  - `final` があり rollback がある: final が registry の digest と一致すれば rollback を
+    削除、一致しなければ rollback を復元する。
+- 既存 install のファイルは置換成功まで変更しない。失敗時に半端な状態を
+  install 済みとして公開しない。
+
+### 11.4 コマンドと依存関係
+
+| コマンド | 責務 |
+|---|---|
+| `pkg build <dir> --key <id> --out <file>` | package source から canonical tar + 署名を生成（install しない） |
+| `pkg install <file> [--update] [--force]` | 検証・依存確認・staging 展開・公開・registry 更新 |
+| `pkg list` | registry の一覧 |
+| `pkg show <name>` | manifest、署名者、依存、インストール状態の表示 |
+| `pkg verify <name\|file>` | archive またはインストール済み内容の整合性検証 |
+| `pkg remove <name> [--force]` | 依存されていなければ registry 解除と領域削除 |
+
+- 依存は「存在・semver 範囲・依存先の署名鍵の trust/revoke・循環」を install 時と
+  `pkg verify` の両方で検査する。自動解決・自動 install はしない。
+- P2 の install 元は **ローカルファイル**のみ。HTTP(S) URL の取得は transport の
+  再利用（P5）で追加する。`file://` も P2 では未対応。
+- 依存されているパッケージの remove は拒否する。`--force` は依存を壊すことを明示する。
+- `pkg verify <name>` は registry の digest と、インストール済みツリーから再構築した
+  canonical tar の digest を比較する。ファイルの追加・削除・改変を検出する。
+  署名は registry に保存した key_id / signature と再構築 digest で再検証する。
+- `pkg verify <file>` は配布 archive を検証する。`<name>` と `<file>` は、
+  実在するファイルなら archive、それ以外はインストール済み name として扱う。
+
+### 11.5 P2 の受入テスト
+
+- 正しい署名 / unknown key / revoked key / 署名改変 / tar 改変
+- `key_id` 差し替え / `alg` 差し替え / 同一 key id で異なる公開鍵
+- 依存先の不足・版不一致・署名者不一致・循環
+- install 中の SIGKILL 相当の中断と再実行（staging / rollback / registry 更新）
+- registry 更新前後の中断と再実行
+- 同時 install / remove の直列化
+- インストール済みファイルの改変検出
+- registry の name / version を利用したパス逸脱の拒否

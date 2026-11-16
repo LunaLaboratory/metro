@@ -275,8 +275,11 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "metro-cli"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "metro-core",
  "metro-domain",
+ "metro-package",
+ "metro-sign",
 ]
 
 [[package]]
@@ -286,9 +289,11 @@ dependencies = [
  "blake3",
  "metro-domain",
  "metro-format",
+ "metro-package",
  "metro-sign",
  "metro-storage",
  "metro-test-support",
+ "semver",
  "serde",
  "toml",
 ]

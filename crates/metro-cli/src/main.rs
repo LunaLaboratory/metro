@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
-    unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, KeyRecord, LineMeta,
-    LogEntry, MergeOutcome, Repository, Status, StatusEntry,
+    unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, InstallOptions,
+    InstallOutcome, KeyRecord, LineMeta, LogEntry, MergeOutcome, PackageVerification, Repository,
+    Status, StatusEntry,
 };
 use metro_domain::{Commit, LineId, Object, ObjectId};
 
@@ -72,6 +73,12 @@ commands:
   serve --stdio <path> (remote helper; used over SSH)
   key generate | key list | key trust <id> --owner <name> | key revoke <id>
   verify [<rev>] [--all]
+  pkg install <file> [--update] [--force]
+  pkg build <dir> --key <id> --out <file>
+  pkg list
+  pkg show <name>
+  pkg verify <name|file>
+  pkg remove <name> [--force]
   migrate";
 
 fn main() -> ExitCode {
@@ -262,6 +269,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "tag" => cmd_tag(&global, rest),
         "gc" => cmd_gc(&global, rest),
         "key" => cmd_key(&global, rest),
+        "pkg" => cmd_pkg(&global, rest),
         "verify" => cmd_verify(&global, rest),
         "merge" => cmd_merge(&global, rest),
         "view" => cmd_view(&global, rest),
@@ -1279,6 +1287,400 @@ fn print_keys_json(keys: &[KeyRecord]) {
     }
     out.push_str("]}");
     println!("{out}");
+}
+
+fn cmd_pkg(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let action = args
+        .first()
+        .ok_or_else(|| usage("pkg requires install | list | show | verify | remove"))?;
+    let rest = &args[1..];
+    match action.as_str() {
+        "install" => cmd_pkg_install(global, rest),
+        "build" => cmd_pkg_build(global, rest),
+        "list" | "ls" => cmd_pkg_list(global, rest),
+        "show" => cmd_pkg_show(global, rest),
+        "verify" => cmd_pkg_verify(global, rest),
+        "remove" | "rm" => cmd_pkg_remove(global, rest),
+        other => Err(usage(format!("unknown pkg action: {other}"))),
+    }
+}
+
+fn cmd_pkg_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut path: Option<String> = None;
+    let mut json = global.json;
+    let mut update = false;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--update" | "-u" => update = true,
+            "--force" | "-f" => force = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown pkg install option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("pkg install takes one archive"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("pkg install <file> [--update] [--force]"))?;
+    let repo = global.open()?;
+    let outcome = repo
+        .package_manager()
+        .install(Path::new(&path), &InstallOptions { update, force })?;
+    match outcome {
+        InstallOutcome::Installed(record) => {
+            if json {
+                println!(
+                    "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"status\":\"installed\"}}}}",
+                    json_string(&record.name),
+                    json_string(&record.package.version),
+                    json_string(&record.package.digest),
+                    json_string(&record.package.key_id)
+                );
+            } else {
+                println!(
+                    "installed {} {} ({})",
+                    record.name, record.package.version, record.package.digest
+                );
+            }
+        }
+        InstallOutcome::AlreadyInstalled(record) => {
+            if json {
+                println!(
+                    "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"status\":\"already-installed\"}}}}",
+                    json_string(&record.name),
+                    json_string(&record.package.version),
+                    json_string(&record.package.digest),
+                    json_string(&record.package.key_id)
+                );
+            } else {
+                println!(
+                    "{} {} is already installed",
+                    record.name, record.package.version
+                );
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_pkg_build(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut source: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--key" => {
+                index += 1;
+                key = Some(
+                    args.get(index)
+                        .ok_or_else(|| usage("--key requires a key id"))?
+                        .clone(),
+                );
+            }
+            "--out" | "-o" => {
+                index += 1;
+                output = Some(
+                    args.get(index)
+                        .ok_or_else(|| usage("--out requires a file"))?
+                        .clone(),
+                );
+            }
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown pkg build option: {value}")))
+            }
+            value => {
+                if source.is_some() {
+                    return Err(usage("pkg build takes one source directory"));
+                }
+                source = Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let source = source.ok_or_else(|| usage("pkg build <dir> --key <id> --out <file>"))?;
+    let key = key.ok_or_else(|| usage("pkg build requires --key <id>"))?;
+    let output = output.ok_or_else(|| usage("pkg build requires --out <file>"))?;
+    let repo = global.open()?;
+    let built = repo
+        .package_manager()
+        .build(Path::new(&source), &key, Path::new(&output))?;
+    if json {
+        println!(
+            "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"path\":{}}}}}",
+            json_string(&built.name),
+            json_string(&built.version),
+            json_string(&built.digest),
+            json_string(&built.key_id),
+            json_string(&built.path.display().to_string())
+        );
+    } else {
+        println!(
+            "built {} {} ({}) -> {}",
+            built.name,
+            built.version,
+            built.digest,
+            built.path.display()
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_pkg_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown pkg list option: {other}"))),
+        }
+    }
+    let repo = global.open()?;
+    let packages = repo.package_manager().list()?;
+    if json {
+        let entries: Vec<String> = packages
+            .iter()
+            .map(|record| {
+                format!(
+                    "{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"owner\":{},\"enabled\":{}}}",
+                    json_string(&record.name),
+                    json_string(&record.package.version),
+                    json_string(&record.package.digest),
+                    json_string(&record.package.key_id),
+                    json_string(&record.package.owner),
+                    record.package.enabled
+                )
+            })
+            .collect();
+        println!("{{\"packages\":[{}]}}", entries.join(","));
+    } else if packages.is_empty() {
+        println!("no packages");
+    } else {
+        for record in packages {
+            let short = &record.package.digest[..12.min(record.package.digest.len())];
+            println!(
+                "{}\t{}\t{}\t{}",
+                record.name, record.package.version, short, record.package.key_id
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_pkg_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut name: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown pkg show option: {value}")))
+            }
+            value => {
+                if name.is_some() {
+                    return Err(usage("pkg show takes one name"));
+                }
+                name = Some(value.to_owned());
+            }
+        }
+    }
+    let name = name.ok_or_else(|| usage("pkg show <name>"))?;
+    let repo = global.open()?;
+    let view = repo.package_manager().show(&name)?;
+    if json {
+        let dependencies: Vec<String> = view
+            .manifest
+            .package
+            .dependencies
+            .iter()
+            .map(|(name, range)| format!("{}:{}", json_string(name), json_string(range)))
+            .collect();
+        println!(
+            "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"owner\":{},\"source\":{},\"path\":{},\"enabled\":{},\"description\":{},\"license\":{},\"dependencies\":{{{}}},\"addon\":{}}}}}",
+            json_string(&view.name),
+            json_string(&view.package.version),
+            json_string(&view.package.digest),
+            json_string(&view.package.key_id),
+            json_string(&view.package.owner),
+            json_string(&view.package.source),
+            json_string(&view.path.display().to_string()),
+            view.package.enabled,
+            json_string(&view.manifest.package.description),
+            json_string(&view.manifest.package.license),
+            dependencies.join(","),
+            view.manifest.addon.is_some()
+        );
+    } else {
+        println!("package {} {}", view.name, view.package.version);
+        println!("  digest {}", view.package.digest);
+        println!("  signer {} ({})", view.package.key_id, view.package.owner);
+        println!("  source {}", view.package.source);
+        println!("  path {}", view.path.display());
+        println!("  enabled {}", view.package.enabled);
+        if !view.manifest.package.description.is_empty() {
+            println!("  description {}", view.manifest.package.description);
+        }
+        if !view.manifest.package.license.is_empty() {
+            println!("  license {}", view.manifest.package.license);
+        }
+        if view.manifest.addon.is_some() {
+            println!("  addon yes");
+        }
+        for (name, range) in &view.manifest.package.dependencies {
+            println!("  dependency {name} {range}");
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_pkg_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut target: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown pkg verify option: {value}")))
+            }
+            value => {
+                if target.is_some() {
+                    return Err(usage("pkg verify takes one name or archive"));
+                }
+                target = Some(value.to_owned());
+            }
+        }
+    }
+    let target = target.ok_or_else(|| usage("pkg verify <name|file>"))?;
+    let repo = global.open()?;
+    let manager = repo.package_manager();
+    let verification = if Path::new(&target).is_file() {
+        manager.verify_archive(Path::new(&target))?
+    } else {
+        manager.verify_installed(&target)?
+    };
+    if json {
+        print_package_verification_json(&verification);
+    } else {
+        print_package_verification(&verification);
+    }
+    if verification.ok() {
+        Ok(EXIT_OK)
+    } else {
+        Ok(EXIT_GENERAL)
+    }
+}
+
+fn cmd_pkg_remove(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut name: Option<String> = None;
+    let mut json = global.json;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--force" | "-f" => force = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown pkg remove option: {value}")))
+            }
+            value => {
+                if name.is_some() {
+                    return Err(usage("pkg remove takes one name"));
+                }
+                name = Some(value.to_owned());
+            }
+        }
+    }
+    let name = name.ok_or_else(|| usage("pkg remove <name> [--force]"))?;
+    let repo = global.open()?;
+    repo.package_manager().remove(&name, force)?;
+    if json {
+        println!("{{\"removed\":{}}}", json_string(&name));
+    } else {
+        println!("removed package {name}");
+    }
+    Ok(EXIT_OK)
+}
+
+fn print_package_verification(verification: &PackageVerification) {
+    println!("package {} {}", verification.name, verification.version);
+    println!("  digest {}", verification.digest);
+    println!("  signer {} ({})", verification.key_id, verification.owner);
+    println!(
+        "  digest_valid={} signature_valid={} trusted={} revoked={} compatible={} deps_ok={}",
+        verification.digest_valid,
+        verification.signature_valid,
+        verification.key_trusted,
+        verification.key_revoked,
+        verification.compatible,
+        verification.dependencies_ok
+    );
+    for dependency in &verification.dependencies {
+        println!(
+            "  dependency {} {} installed={} trusted={} ok={} {}",
+            dependency.name,
+            dependency.requirement,
+            dependency.installed.as_deref().unwrap_or("-"),
+            dependency.trusted,
+            dependency.ok,
+            dependency.message
+        );
+    }
+    for issue in &verification.issues {
+        println!("  issue {issue}");
+    }
+    println!(
+        "  result {}",
+        if verification.ok() { "ok" } else { "FAILED" }
+    );
+}
+
+fn print_package_verification_json(verification: &PackageVerification) {
+    let dependencies: Vec<String> = verification
+        .dependencies
+        .iter()
+        .map(|dependency| {
+            format!(
+                "{{\"name\":{},\"requirement\":{},\"installed\":{},\"trusted\":{},\"ok\":{},\"message\":{}}}",
+                json_string(&dependency.name),
+                json_string(&dependency.requirement),
+                dependency
+                    .installed
+                    .as_ref()
+                    .map(|version| json_string(version))
+                    .unwrap_or_else(|| "null".to_owned()),
+                dependency.trusted,
+                dependency.ok,
+                json_string(&dependency.message)
+            )
+        })
+        .collect();
+    let issues: Vec<String> = verification
+        .issues
+        .iter()
+        .map(|issue| json_string(issue))
+        .collect();
+    println!(
+        "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"owner\":{}}},\"verification\":{{\"digest_valid\":{},\"signature_valid\":{},\"key_trusted\":{},\"key_revoked\":{},\"compatible\":{},\"dependencies_ok\":{},\"ok\":{},\"dependencies\":[{}],\"issues\":[{}]}}}}",
+        json_string(&verification.name),
+        json_string(&verification.version),
+        json_string(&verification.digest),
+        json_string(&verification.key_id),
+        json_string(&verification.owner),
+        verification.digest_valid,
+        verification.signature_valid,
+        verification.key_trusted,
+        verification.key_revoked,
+        verification.compatible,
+        verification.dependencies_ok,
+        verification.ok(),
+        dependencies.join(","),
+        issues.join(",")
+    );
 }
 
 fn cmd_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {

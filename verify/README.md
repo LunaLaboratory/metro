@@ -48,14 +48,20 @@ Current specs:
 
 | spec | checks | points | pass line | purpose |
 |---|---:|---:|---:|---|
-| `v0.1-base` | ~264 | 100 | 90 | v0.1 commands and worktree semantics |
-| `v0.2-line` | ~734 | 100 | 90 | the line-model task (candidate grading) |
-| `v0.2-line-extreme` | ~526 | 500 | 475 | hard gate: crash boundaries, concurrency, adversarial, scaling |
-| `v0.3-storage` | ~135 | 100 | 90 | pack / GC roots / corruption / crash / chunking |
+| `v0.1-base` | 263 | 100 | 90 | v0.1 commands and worktree semantics |
+| `v0.2-line` | 734 | 100 | 90 | the line-model task (candidate grading) |
+| `v0.2-line-extreme` | 526 | 500 | 475 | hard gate: crash boundaries, concurrency, adversarial, scaling |
+| `v0.2.5-signing` | 58 | 100 | 90 | commit signatures, keys and policy |
+| `v0.3-storage` | 182 | 100 | 90 | pack / GC roots / corruption / crash / chunking |
+| `v0.3-merge` | 37 | 100 | 90 | three-way merge, conflicts and abort |
+| `v0.3-remote` | 29 | 100 | 90 | fetch / push / pull / clone over SSH and file |
+| `v0.3-reset` | 24 | 100 | 90 | `reset --hard` and crash recovery |
+| `v0.3-view` | 39 | 100 | 90 | sparse views and immutable pins |
+| `v0.3-package` | 55 | 100 | 90 | signed `.mpkg` install, trust, dependencies and registry |
 
 The extreme gate is hard but not rigged: every check is an observable
 behaviour or invariant, and the reference implementation scores 500/500. There
-is no reserved, capped or unreachable score. Our CI runs all four with
+is no reserved, capped or unreachable score. Our CI runs all ten with
 `--strict`, which requires every automated point.
 
 ## Self-test (grader sensitivity)

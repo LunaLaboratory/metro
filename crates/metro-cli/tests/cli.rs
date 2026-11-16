@@ -829,6 +829,156 @@ fn branchline_remove_keeps_the_line_and_history() {
     assert!(fsck.status.success(), "{}", stderr(&fsck));
 }
 
+fn package_manifest(name: &str, version: &str) -> String {
+    format!(
+        "manifest = 1\n[package]\nname = \"{name}\"\nversion = \"{version}\"\n[addon]\napi = 1\nruntime = \"exec\"\n[addon.entry]\nlinux-x86_64 = \"bin/demo\"\n"
+    )
+}
+
+fn build_package(secret_path: &Path, manifest: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+    let secret: [u8; 32] = fs::read(secret_path).unwrap().try_into().unwrap();
+    let key = metro_sign::KeyPair::from_secret(secret).unwrap();
+    let key_id: [u8; 8] = blake3::hash(key.public_bytes()).as_bytes()[..8]
+        .try_into()
+        .unwrap();
+    let manifest = metro_package::Manifest::parse(manifest).unwrap();
+    let mut writer = metro_package::PackageWriter::new(manifest).unwrap();
+    for (path, data) in files {
+        writer.add_file(*path, *data).unwrap();
+    }
+    let tar = writer.tar().unwrap();
+    let digest = blake3::hash(&tar);
+    let placeholder = metro_package::SignatureBlock::new(key_id, [0u8; 64]);
+    let message = metro_package::signing_message(digest.as_bytes(), &placeholder);
+    let signature = key.sign(&message).unwrap();
+    writer
+        .write(metro_package::SignatureBlock::new(key_id, signature))
+        .unwrap()
+}
+
+#[test]
+fn package_install_verify_and_remove() {
+    let dir = TestDir::new();
+    let init = metro(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+
+    let generated = metro_env(&dir, &["key", "generate"], &envs);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let text = stdout(&generated);
+    let id = text
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .strip_prefix("key ")
+        .unwrap()
+        .to_owned();
+    let secret_path = PathBuf::from(
+        text.lines()
+            .find(|line| line.starts_with("secret "))
+            .unwrap()
+            .trim_start_matches("secret ")
+            .trim_end_matches(" (0600)"),
+    );
+    let trusted = metro_env(&dir, &["key", "trust", &id, "--owner", "alice"], &envs);
+    assert!(trusted.status.success(), "{}", stderr(&trusted));
+
+    let archive = dir.path().join("demo.mpkg");
+    fs::write(
+        &archive,
+        build_package(
+            &secret_path,
+            &package_manifest("demo", "1.0.0"),
+            &[("bin/demo", b"#!/bin/sh\necho demo\n")],
+        ),
+    )
+    .unwrap();
+    let installed = metro(&dir, &["pkg", "install", archive.to_str().unwrap()]);
+    assert!(installed.status.success(), "{}", stderr(&installed));
+    assert!(stdout(&installed).contains("installed demo 1.0.0"));
+
+    let list = metro(&dir, &["pkg", "list", "--json"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    assert!(stdout(&list).contains("\"name\":\"demo\""));
+
+    let verify = metro(&dir, &["pkg", "verify", "demo"]);
+    assert!(verify.status.success(), "{}", stdout(&verify));
+    assert!(stdout(&verify).contains("result ok"));
+    let verify_json = metro(&dir, &["pkg", "verify", "demo", "--json"]);
+    assert!(verify_json.status.success());
+    assert!(stdout(&verify_json).contains("\"ok\":true"));
+
+    let installed_file = dir.path().join(".metro/packages/demo/1.0.0/bin/demo");
+    fs::write(&installed_file, b"tampered").unwrap();
+    let modified = metro(&dir, &["pkg", "verify", "demo"]);
+    assert!(!modified.status.success());
+    assert!(stdout(&modified).contains("digest_valid=false"));
+
+    let repaired = metro(
+        &dir,
+        &["pkg", "install", archive.to_str().unwrap(), "--force"],
+    );
+    assert!(repaired.status.success(), "{}", stderr(&repaired));
+    assert!(metro(&dir, &["pkg", "verify", "demo"]).status.success());
+
+    let show = metro(&dir, &["pkg", "show", "demo", "--json"]);
+    assert!(show.status.success(), "{}", stderr(&show));
+    assert!(stdout(&show).contains("\"addon\":true"));
+    assert!(stdout(&show).contains("\"owner\":\"alice\""));
+
+    // A second key exists but is not trusted: install and verify must reject it.
+    let other = metro_env(&dir, &["key", "generate"], &envs);
+    assert!(other.status.success(), "{}", stderr(&other));
+    let other_text = stdout(&other);
+    let other_secret = PathBuf::from(
+        other_text
+            .lines()
+            .find(|line| line.starts_with("secret "))
+            .unwrap()
+            .trim_start_matches("secret ")
+            .trim_end_matches(" (0600)"),
+    );
+    let untrusted_archive = dir.path().join("other.mpkg");
+    fs::write(
+        &untrusted_archive,
+        build_package(
+            &other_secret,
+            &package_manifest("other", "1.0.0"),
+            &[("bin/demo", b"#!/bin/sh\necho other\n")],
+        ),
+    )
+    .unwrap();
+    let rejected = metro(
+        &dir,
+        &["pkg", "install", untrusted_archive.to_str().unwrap()],
+    );
+    assert!(!rejected.status.success());
+    assert!(
+        stderr(&rejected).contains("not trusted"),
+        "{}",
+        stderr(&rejected)
+    );
+    let untrusted_verify = metro(
+        &dir,
+        &[
+            "pkg",
+            "verify",
+            untrusted_archive.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(!untrusted_verify.status.success());
+    assert!(stdout(&untrusted_verify).contains("\"ok\":false"));
+
+    let removed = metro(&dir, &["pkg", "remove", "demo"]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    let list = metro(&dir, &["pkg", "list", "--json"]);
+    assert!(stdout(&list).contains("\"packages\":[]"));
+}
+
 #[test]
 fn signed_commit_and_verify() {
     let dir = TestDir::new();

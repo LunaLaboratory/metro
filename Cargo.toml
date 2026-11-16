@@ -23,7 +23,9 @@ metro-format = { path = "crates/metro-format" }
 metro-storage = { path = "crates/metro-storage" }
 metro-core = { path = "crates/metro-core" }
 metro-sign = { path = "crates/metro-sign" }
+metro-package = { path = "crates/metro-package" }
 metro-test-support = { path = "crates/metro-test-support" }
 blake3 = "=1.5.5"
+semver = "=1.0.28"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

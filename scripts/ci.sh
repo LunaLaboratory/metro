@@ -72,7 +72,8 @@ for spec in \
     v0.3-merge \
     v0.3-remote \
     v0.3-reset \
-    v0.3-view
+    v0.3-view \
+    v0.3-package
 do
     VERIFY_STRICT=1 sh scripts/verify.sh "$spec" "$VERIFY_ROOT/verify-$spec"
 done

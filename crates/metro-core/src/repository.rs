@@ -3147,6 +3147,15 @@ impl Repository {
         crate::signing::KeyStore::new(&self.metro_dir)
     }
 
+    /// Package verification and install registry (D23 P2).
+    pub fn package_manager(&self) -> crate::package::PackageManager {
+        crate::package::PackageManager::new(
+            self.metro_dir.clone(),
+            self.key_store(),
+            self.lock_timeout,
+        )
+    }
+
     /// Verify a revision's signature and policy (`HEAD` by default).
     pub fn verify_commit(
         &self,

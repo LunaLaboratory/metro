@@ -987,6 +987,9 @@ pub mod fault {
         AfterIndexNextWrite,
         BeforeIndexApply,
         AfterIndexApply,
+        PackageAfterStaging,
+        PackageAfterPublish,
+        PackageAfterRegistry,
     }
 
     impl FaultPoint {
@@ -1004,6 +1007,9 @@ pub mod fault {
                 Self::AfterIndexNextWrite => "index_next.after_write",
                 Self::BeforeIndexApply => "index.before_apply",
                 Self::AfterIndexApply => "index.after_apply",
+                Self::PackageAfterStaging => "package.after_staging",
+                Self::PackageAfterPublish => "package.after_publish",
+                Self::PackageAfterRegistry => "package.after_registry",
             }
         }
     }

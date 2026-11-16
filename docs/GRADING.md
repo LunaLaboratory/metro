@@ -53,14 +53,20 @@
 
 ## 3. 実行方法
 
-4 つの spec がある。合計は約 1,659 チェック。
+10 の spec がある。合計は **1,947 チェック**。
 
 | spec | チェック | 点 | 合格ライン | 用途 |
 |---|---:|---:|---:|---|
-| `v0.1-base` | 264 | 100 | 90 | v0.1 の CLI / worktree / index / 履歴 / 復旧 |
+| `v0.1-base` | 263 | 100 | 90 | v0.1 の CLI / worktree / index / 履歴 / 復旧 |
 | `v0.2-line` | 734 | 100 | 90 | line 課題の通常採点 |
 | `v0.2-line-extreme` | 526 | 500 | 475 | 関門: rename 境界の crash、同時実行、敵対的入力、スケーリング |
-| `v0.3-storage` | 135 | 100 | 90 | pack / GC / 破損 / crash / chunking |
+| `v0.2.5-signing` | 58 | 100 | 90 | commit 署名・鍵・policy |
+| `v0.3-storage` | 182 | 100 | 90 | pack / GC / 破損 / crash / chunking |
+| `v0.3-merge` | 37 | 100 | 90 | 3-way merge・競合・abort |
+| `v0.3-remote` | 29 | 100 | 90 | fetch / push / pull / clone |
+| `v0.3-reset` | 24 | 100 | 90 | `reset --hard` と crash 復旧 |
+| `v0.3-view` | 39 | 100 | 90 | sparse view / pinned |
+| `v0.3-package` | 55 | 100 | 90 | 署名済み `.mpkg` の install / trust / 依存 / registry |
 
 **満点は人為的に作らない。** 予約枠・上限・到達不能な検査は置かない。extreme は
 「正しい実装なら通るが、雑な実装は確実に落ちる」検査だけで構成し、参照実装は

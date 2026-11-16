@@ -241,6 +241,24 @@ fn prepare_target(target: &Path) -> Result<(), PackageError> {
     Ok(())
 }
 
+/// Split a `.mpkg` into its canonical tar and footer. The length and
+/// block alignment are checked here so callers (P2) can hash exactly the
+/// signed tar bytes.
+pub fn tar_slice(bytes: &[u8]) -> Result<&[u8], PackageError> {
+    if bytes.len() < tar::BLOCK_SIZE * 2 + FOOTER_LEN {
+        return Err(PackageError::Footer(
+            "package is too short for a tar end marker and footer".to_owned(),
+        ));
+    }
+    let tar_len = bytes.len() - FOOTER_LEN;
+    if tar_len % tar::BLOCK_SIZE != 0 {
+        return Err(PackageError::Footer(
+            "package tar is not block-aligned with its footer".to_owned(),
+        ));
+    }
+    Ok(&bytes[..tar_len])
+}
+
 /// Builds a `.mpkg`. Files are added in any order; output is canonical.
 #[derive(Clone, Debug)]
 pub struct PackageWriter {
@@ -296,9 +314,10 @@ impl PackageWriter {
         Ok(())
     }
 
-    /// Serialise the package. The signature bytes are the caller's; P1 does
-    /// not sign and does not claim the result is trusted.
-    pub fn write(&self, signature: SignatureBlock) -> Result<Vec<u8>, PackageError> {
+    /// Serialise only the canonical tar body (without the signature footer).
+    /// P2 uses this to rebuild an installed tree and compare its digest with
+    /// the archive that was signed.
+    pub fn tar(&self) -> Result<Vec<u8>, PackageError> {
         self.manifest.validate()?;
         let manifest = self.manifest.to_toml()?;
         if manifest.len() > self.limits.max_manifest_bytes {
@@ -319,7 +338,13 @@ impl PackageWriter {
                 }
             }
         }
-        let mut bytes = tar::write_tar(&files, &self.limits)?;
+        tar::write_tar(&files, &self.limits)
+    }
+
+    /// Serialise the package. The signature bytes are the caller's; P1 does
+    /// not sign and does not claim the result is trusted.
+    pub fn write(&self, signature: SignatureBlock) -> Result<Vec<u8>, PackageError> {
+        let mut bytes = self.tar()?;
         bytes.extend_from_slice(&encode_footer(&signature));
         if bytes.len() as u64 > self.limits.max_archive_bytes {
             return Err(PackageError::Limit(format!(
@@ -348,14 +373,9 @@ impl PackageReader {
                 limits.max_archive_bytes
             )));
         }
-        if bytes.len() < tar::BLOCK_SIZE * 2 + FOOTER_LEN {
-            return Err(PackageError::Footer(
-                "package is too short for a tar end marker and footer".to_owned(),
-            ));
-        }
-        let tar_len = bytes.len() - FOOTER_LEN;
-        let signature = decode_footer(&bytes[tar_len..])?;
-        let files = tar::read_tar(&bytes[..tar_len], limits)?;
+        let tar_bytes = tar_slice(bytes)?;
+        let signature = decode_footer(&bytes[tar_bytes.len()..])?;
+        let files = tar::read_tar(tar_bytes, limits)?;
         let manifest_bytes = files.get(MANIFEST_NAME).ok_or_else(|| {
             PackageError::Manifest(format!("{MANIFEST_NAME} is missing from the package"))
         })?;

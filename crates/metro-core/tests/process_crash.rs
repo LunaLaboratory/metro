@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use metro_core::Repository;
+use metro_core::{InstallOptions, InstallOutcome, Repository};
+use metro_package::{signing_message, Manifest, PackageWriter, SignatureBlock};
+use metro_sign::KeyPair;
 use metro_test_support::{install_abort, FaultPoint};
 
 const CHILD_ENV: &str = "METRO_CRASH_CHILD";
@@ -24,6 +26,7 @@ const REPO_ENV: &str = "METRO_CRASH_REPO";
 const POINT_ENV: &str = "METRO_CRASH_POINT";
 const OP_ENV: &str = "METRO_CRASH_OP";
 const REV_ENV: &str = "METRO_CRASH_REV";
+const PACKAGE_ENV: &str = "METRO_CRASH_PACKAGE";
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -47,10 +50,24 @@ fn parse_point(value: &str) -> FaultPoint {
     if value == FaultPoint::AtomicWriteAfterRename.as_str() {
         return FaultPoint::AtomicWriteAfterRename;
     }
+    if let Some(point) = package_points()
+        .iter()
+        .find(|point| point.as_str() == value)
+    {
+        return *point;
+    }
     *points()
         .iter()
         .find(|point| point.as_str() == value)
         .unwrap_or_else(|| panic!("unknown fault point: {value}"))
+}
+
+fn package_points() -> [FaultPoint; 3] {
+    [
+        FaultPoint::PackageAfterStaging,
+        FaultPoint::PackageAfterPublish,
+        FaultPoint::PackageAfterRegistry,
+    ]
 }
 
 fn temp_dir() -> PathBuf {
@@ -101,6 +118,51 @@ fn spawn_checkout_child(point: FaultPoint, dir: &Path, revision: &str) {
     );
 }
 
+fn spawn_package_child(point: FaultPoint, dir: &Path, archive: &Path) {
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_entry", "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .env(OP_ENV, "package")
+        .env(REPO_ENV, dir)
+        .env(PACKAGE_ENV, archive)
+        .env(POINT_ENV, point.as_str())
+        .status()
+        .unwrap();
+    assert!(
+        !status.success(),
+        "child was expected to crash at {point:?} during package install"
+    );
+}
+
+fn prepare_package(dir: &Path) -> PathBuf {
+    let repo = Repository::open(dir).unwrap();
+    let keys = repo.key_store();
+    fs::create_dir_all(keys.keys_dir()).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let id = key.key_id();
+    fs::write(keys.public_path(&id), key.public_bytes()).unwrap();
+    keys.trust(&id, "alice").unwrap();
+
+    let manifest =
+        Manifest::parse("manifest = 1\n[package]\nname = \"demo\"\nversion = \"1.0.0\"\n").unwrap();
+    let mut writer = PackageWriter::new(manifest).unwrap();
+    writer.add_file("a.txt", b"one\n".as_slice()).unwrap();
+    let tar = writer.tar().unwrap();
+    let digest = blake3::hash(&tar);
+    let raw_id: [u8; 8] = blake3::hash(key.public_bytes()).as_bytes()[..8]
+        .try_into()
+        .unwrap();
+    let placeholder = SignatureBlock::new(raw_id, [0u8; 64]);
+    let message = signing_message(digest.as_bytes(), &placeholder);
+    let signature = key.sign(&message).unwrap();
+    let bytes = writer
+        .write(SignatureBlock::new(raw_id, signature))
+        .unwrap();
+    let archive = dir.join("demo.mpkg");
+    fs::write(&archive, bytes).unwrap();
+    archive
+}
+
 #[test]
 fn child_entry() {
     if std::env::var(CHILD_ENV).is_err() {
@@ -122,6 +184,12 @@ fn child_entry() {
         "checkout" => {
             let revision = std::env::var(REV_ENV).unwrap();
             let _ = repo.checkout_force(&revision);
+        }
+        "package" => {
+            let archive = PathBuf::from(std::env::var(PACKAGE_ENV).unwrap());
+            let _ = repo
+                .package_manager()
+                .install(&archive, &InstallOptions::default());
         }
         other => panic!("unknown operation: {other}"),
     }
@@ -194,6 +262,55 @@ fn crash_during_add_leaves_a_recoverable_repository() {
     let repo = Repository::open(&dir).unwrap();
     assert!(repo.head().unwrap().is_zero());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crash_during_package_install_is_recoverable() {
+    for point in package_points() {
+        let dir = temp_dir();
+        prepare(&dir);
+        let archive = prepare_package(&dir);
+        spawn_package_child(point, &dir, &archive);
+
+        let repo = Repository::open(&dir).unwrap();
+        let manager = repo.package_manager();
+        let listed = manager.list().unwrap();
+        match point {
+            FaultPoint::PackageAfterStaging => {
+                assert!(
+                    listed.is_empty(),
+                    "staging-only install became visible at {point:?}"
+                );
+                assert!(!dir.join(".metro/packages/demo/1.0.0").exists());
+            }
+            FaultPoint::PackageAfterPublish => {
+                assert!(
+                    listed.is_empty(),
+                    "unregistered publish became visible at {point:?}"
+                );
+                assert!(dir.join(".metro/packages/demo/1.0.0/a.txt").is_file());
+            }
+            FaultPoint::PackageAfterRegistry => {
+                assert_eq!(listed.len(), 1, "registry entry missing at {point:?}");
+            }
+            _ => unreachable!(),
+        }
+
+        // A plain re-run must finish (or adopt) without --force.
+        let outcome = manager
+            .install(&archive, &InstallOptions::default())
+            .unwrap();
+        match point {
+            FaultPoint::PackageAfterRegistry => {
+                assert!(matches!(outcome, InstallOutcome::AlreadyInstalled(_)));
+            }
+            _ => assert!(matches!(outcome, InstallOutcome::Installed(_))),
+        }
+        assert_eq!(manager.list().unwrap().len(), 1);
+        assert!(manager.verify_installed("demo").unwrap().ok());
+        assert!(dir.join(".metro/packages/demo/1.0.0/a.txt").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

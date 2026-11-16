@@ -14,6 +14,7 @@ pub mod fsck;
 pub mod index;
 pub mod line;
 pub mod merge;
+pub mod package;
 pub mod pin;
 pub mod reachability;
 pub mod recovery;
@@ -33,6 +34,10 @@ pub use fsck::{FsckIssue, FsckReport, FsckStats};
 pub use index::{Index, IndexEntry};
 pub use line::{LineMeta, LineStore};
 pub use metro_storage::profile;
+pub use package::{
+    BuiltPackage, InstallOptions, InstallOutcome, InstalledPackage, InstalledPackageRecord,
+    InstalledPackageView, PackageManager, PackageRegistry, PackageVerification,
+};
 pub use pin::{PinEntry, PinStore};
 pub use reachability::{Reachability, ReachabilityError, Root, RootKind, Roots};
 pub use refs::Ref;

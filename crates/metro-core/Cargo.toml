@@ -18,8 +18,10 @@ required-features = ["fault"]
 [dependencies]
 metro-domain = { workspace = true }
 metro-format = { workspace = true }
+metro-package = { workspace = true }
 metro-sign = { workspace = true }
 metro-storage = { workspace = true }
+semver = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
