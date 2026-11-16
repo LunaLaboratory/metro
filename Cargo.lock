@@ -315,6 +315,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "metro-package"
+version = "0.1.0"
+dependencies = [
+ "semver",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "metro-sign"
 version = "0.1.0"
 dependencies = [

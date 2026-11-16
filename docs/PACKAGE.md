@@ -1,6 +1,6 @@
-# package / addon 仕様（草案 v0.1、D23 決議待ち）
+# package / addon 仕様（D23 決定済み）
 
-- 状態: **提案（承認待ち）**
+- 状態: **決定済み。P1（manifest / `.mpkg`）実装済み、P2 以降は未実装**
 - 日付: 2026-11-16
 - 関連: `DECISIONS.md` D23 / `V0.2.5-SIGNING.md` / `REMOTE.md`
 
@@ -28,8 +28,52 @@
 
 ### 3.1 アーカイブ
 
-- 拡張子 `.mpkg`。中身は **決定的な tar**（ustar、エントリ名でソート、mtime 0、所有者 0）。
+- 拡張子 `.mpkg`。中身は **決定的な tar** + 署名フッター。
 - 圧縮は初期実装では行わない（zstd は後で追加可能）。
+- tar は metro 独自の canonical writer / reader（`crates/metro-package/src/tar.rs`）で扱う。
+  OS の tar 実装には依存しない。
+
+#### canonical tar
+
+| 項目 | 規則 |
+|---|---|
+| 形式 | POSIX ustar のみ。PAX / GNU 拡張は生成せず、受理もしない |
+| エントリ | 通常ファイル（typeflag `'0'`）のみ。ディレクトリはパスから暗黙に作る |
+| 拒否する typeflag | ディレクトリ `'5'`、hardlink `'1'`、symlink `'2'`、device `'3'/'4'`、FIFO `'6'`、PAX `'x'/'g'`、GNU long name `'L'/'K'` |
+| パス | UTF-8、`/` 区切り、相対。空・`.`・`..`・`\`・`:`・制御文字・NUL・末尾 `/` を拒否。Windows 予約名（`con` / `nul` / `com1` 等）と末尾 `.` / 空白も拒否 |
+| パス長 | 1 パス 255 バイト以内。ustar の `name <= 100` / `prefix <= 155` に **最後に現れる `/`** で分割する（この分割だけが canonical） |
+| 順序 | パスのバイト昇順。重複は拒否。正規化後に衝突するパスも拒否 |
+| mode | 常に `0644`（`0000644\0`） |
+| uid / gid | 常に `0`（`0000000\0`） |
+| uname / gname | 空（全 NUL） |
+| mtime | 常に `0`（`00000000000\0`） |
+| size | 11 桁の八進 + NUL |
+| checksum | 6 桁の八進 + NUL + 空白。計算時は checksum 欄を 8 個の空白として扱う |
+| linkname / devmajor / devminor | 空（全 NUL） |
+| magic / version | `ustar\0` / `00` |
+| padding | 本文を 512 バイト境界まで NUL で埋める。非 NUL の padding は拒否 |
+| 終端 | ゼロブロック 2 個。その後ろにデータを置かない（tar の後にフッターだけ） |
+
+- reader は各ヘッダを解析後に canonical writer で再生成し、512 バイト全体を
+  byte-for-byte 比較する。したがって数値表記の揺れ・別の prefix 分割・余分な
+  フィールドなど、writer が生成しない表現はすべて非 canonical として拒否する。
+
+#### リソース制限
+
+manifest の申告値ではなく、**実際に読んだ tar エントリ**に対して適用する。
+すべて `checked_add` / `try_from` で整数 overflow を検査する。
+
+| 対象 | 上限 |
+|---|---|
+| エントリ数（manifest を含む） | 10,000 |
+| 単一ファイル（展開後） | 64 MiB |
+| 合計（展開後、manifest を含む） | 256 MiB |
+| パス長 | 255 バイト |
+| manifest | 1 MiB |
+| `.mpkg` 全体（tar + footer） | 512 MiB |
+
+#### 署名フッター
+
 - 末尾に署名フッターを置く:
 
 ```text
@@ -37,12 +81,17 @@
 footer_version: u8   # 1
 sig_alg: u8          # 1 = Ed25519
 key_id: [u8; 8]      # BLAKE3(public) の先頭 8 バイト
-sig_len: u16
+sig_len: u16         # ビッグエンディアン。Ed25519 は 64 固定
 signature: [u8; sig_len]   # 64
 ```
 
+- フッターは常に 76 バイト。`footer_version` / `sig_alg` / `sig_len` が既知の値でなければ
+  展開前に拒否する。署名バイト列の検証は P2（`PackageVerifier`）の責務で、P1 の
+  reader は構造・長さ・境界だけを検査する。
+
 - 署名対象は `b"metro-package-v1\0" || footer_version || sig_alg || key_id || BLAKE3(tar)`。
-  footer のメタデータも署名に含める（alg・鍵 ID のすり替えを防ぐ）。
+  footer のメタデータも署名に含める（alg・鍵 ID のすり替えを防ぐ）。P1 はこの並びを
+  `signing_message()` として公開し、P2 の署名・検証が仕様からずれないようにする。
 - key_id は既存の `key trust` / `key revoke` の key-id と同一。信頼判定は鍵ストアを使う。
 - 展開前に tar を安全に検査する。**署名検証と検査が終わるまで、内容を実行・展開しない**:
 
@@ -216,11 +265,22 @@ metro addon run <name> [-- <args>...]
 
 | 段階 | 内容 |
 |---|---|
-| P1 | manifest の解析・検証、`.mpkg` の読み書き・安全な展開 |
+| P1 | manifest の解析・検証、`.mpkg` の読み書き・安全な展開（`crates/metro-package`、**実装済み**） |
 | P2 | 署名・digest・信頼の検証、`pkg install/list/show/verify/remove` |
 | P3 | addon RPC（read-only API）、`addon run`、権限検査 |
 | P4 | 障害試験（破損 archive、パストラバーサル、署名改ざん、compat 違反） |
 | P5 | 仕様の再評価（書き込み API / hooks / registry） |
+
+### P1 の API 境界
+
+- `PackageWriter` / `PackageReader` / `Manifest::parse`（`PackageError`）: P1。
+- `PackageVerifier` / `PackageRegistry` / trust: P2。P1 の writer は呼び出し側が用意した
+  `SignatureBlock` を受け取るだけで、署名済み・信頼済みとは主張しない。
+- `AddonRuntime` / `RpcSession` / 権限強制: P3。P1 の展開結果をそのまま実行しない。
+- `Package::extract` は新規または空のディレクトリにだけ書き込む。install 側は
+  一時ディレクトリに展開し、P2 の検証後に rename で採用する。
+- tar の mode は `0644` 固定なので、addon entry の実行ビットは P3 の install / run 時に
+  付与する（パッケージ形式には実行ビットを持たせない）。
 
 ## 10. 承認が必要な決定（D23 候補）
 

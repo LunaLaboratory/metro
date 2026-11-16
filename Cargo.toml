@@ -6,6 +6,7 @@ members = [
     "crates/metro-storage",
     "crates/metro-core",
     "crates/metro-sign",
+    "crates/metro-package",
     "crates/metro-cli",
     "crates/metro-test-support",
     "crates/metro-fuzz",

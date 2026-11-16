@@ -15,6 +15,7 @@
 | `toml` | `0.8.23` | `config.toml` の読み書き | MIT OR Apache-2.0 | 0.8 系に固定 |
 | `ed25519-dalek` | `=2.1.1` | v0.2.5 の commit 署名 / 検証 | BSD-3-Clause | `metro-sign` だけがリンクする。`rand_core` feature |
 | `rand_core` | `=0.6.4` | 鍵生成（OS RNG） | MIT OR Apache-2.0 | `getrandom` feature |
+| `semver` | `=1.0.28` | manifest / 依存のバージョン範囲 | MIT OR Apache-2.0 | MSRV 1.68。`metro-package` だけが使う |
 
 推移的依存の注意:
 

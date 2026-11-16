@@ -1,0 +1,12 @@
+[package]
+name = "metro-package"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "metro package format: manifest, canonical tar, reader/writer (D23 P1)"
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+toml = { workspace = true }
+semver = "=1.0.28"
