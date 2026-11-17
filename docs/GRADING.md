@@ -53,7 +53,7 @@
 
 ## 3. 実行方法
 
-10 の spec がある。合計は **1,947 チェック**。
+10 の spec がある（CI は remote CLI 無効化中につき `v0.3-remote` を除く 9 spec、**1,918 チェック**）。
 
 | spec | チェック | 点 | 合格ライン | 用途 |
 |---|---:|---:|---:|---|
@@ -63,7 +63,7 @@
 | `v0.2.5-signing` | 58 | 100 | 90 | commit 署名・鍵・policy |
 | `v0.3-storage` | 182 | 100 | 90 | pack / GC / 破損 / crash / chunking |
 | `v0.3-merge` | 37 | 100 | 90 | 3-way merge・競合・abort |
-| `v0.3-remote` | 29 | 100 | 90 | fetch / push / pull / clone |
+| `v0.3-remote` | 29 | 100 | 90 | fetch / push / pull / clone（CLI 無効化中は CI 対象外） |
 | `v0.3-reset` | 24 | 100 | 90 | `reset --hard` と crash 復旧 |
 | `v0.3-view` | 39 | 100 | 90 | sparse view / pinned |
 | `v0.3-package` | 55 | 100 | 90 | 署名済み `.mpkg` の install / trust / 依存 / registry |

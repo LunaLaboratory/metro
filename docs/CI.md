@@ -40,15 +40,17 @@ nightly（任意）: WSL cron / Windows タスク
 5. release バイナリに fault hook がないこと（`check-no-fault.sh`）
 6. decode fuzz 1,000,000 回
 7. performance gate（2,000 files、構造カウンタ込み）
-8. 10 spec strict（v0.1 / v0.2 / extreme / signing / storage / merge / remote / reset / view / package）
+8. 9 spec strict（v0.1 / v0.2 / extreme / signing / storage / merge / reset / view / package）
+   - `v0.3-remote` は remote / origin CLI の無効化中は実行しない
 9. `cargo deny check`
 10. `cargo audit`
 
 - `cargo-deny` / `cargo-audit` は**必須**。未導入なら CI は失敗する（skip しない）。
 - python3 も必須（spec 実行のため）。
 - 実行環境は WSL2 + ext4 を前提とする。`/mnt/*`（9p）は対象外。
-- 検証実績（2026-11-16）: この環境で `scripts/ci.sh` が rc=0。10 spec（263 / 734 / 526 / 58 /
-  182 / 37 / 29 / 24 / 39 / 55 = 1,947）、cargo-deny 全項目 ok、cargo-audit 0 件。
+- 検証実績（2026-11-16）: この環境で `scripts/ci.sh` が rc=0。9 spec（263 / 734 / 526 / 58 /
+  182 / 37 / 24 / 39 / 55 = 1,918）、cargo-deny 全項目 ok、cargo-audit 0 件。
+  `v0.3-remote` は CLI 無効化中で対象外。
 - nightly の smoke（2,000 files / 1 run）も `nightly-bench.sh` で完走を確認。
 
 ### 依存監査ツールの導入

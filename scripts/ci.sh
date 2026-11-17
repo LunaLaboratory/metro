@@ -62,6 +62,8 @@ step "performance gate (2k)"
 sh scripts/perf-gate.sh 2000
 
 step "verification specs"
+# v0.3-remote is paused while the remote/origin CLI is disabled
+# (REMOTE_CLI_ENABLED = false in metro-cli). Re-enable both together.
 VERIFY_ROOT=${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}}
 for spec in \
     v0.1-base \
@@ -70,7 +72,6 @@ for spec in \
     v0.2.5-signing \
     v0.3-storage \
     v0.3-merge \
-    v0.3-remote \
     v0.3-reset \
     v0.3-view \
     v0.3-package

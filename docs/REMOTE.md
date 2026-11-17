@@ -1,6 +1,9 @@
 # metro remote 仕様（v1、v0.3 / D12）
 
 - 状態: 実装済み（2026-11-16）。fetch / push / pull / clone が動作
+- **CLI 入口は一時無効**（2026-11-17、`REMOTE_CLI_ENABLED = false`）。`remote` / `fetch` /
+  `push` / `pull` / `clone` / `serve` は usage から外れ、実行すると「disabled」エラーになる。
+  実装・単体テスト・`v0.3-remote` spec は残しており、`v0.3-remote` は CI 対象外。
 - 関連: `DECISIONS.md` D12 / `V0.2.5-SIGNING.md` / `merge`（D11）
 
 ---

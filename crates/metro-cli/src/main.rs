@@ -21,6 +21,11 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_INTEGRITY: u8 = 3;
 const EXIT_RETRYABLE: u8 = 4;
 
+/// Remote / origin commands are disabled until an origin is actually used.
+/// The implementation and its tests remain; only the CLI entry points are off.
+const REMOTE_CLI_ENABLED: bool = false;
+
+// Remote / origin commands are omitted from usage while REMOTE_CLI_ENABLED is false.
 const USAGE: &str = "\
 usage: metro [options] <command> [args]
 
@@ -65,12 +70,6 @@ commands:
   view set|add <name> <path>... | view list | view show <name>
   view apply <name> | view clear | view delete <name>
   pin add <name> <rev|id> | pin list | pin show <name> | pin remove <name>
-  remote add <name> <url> | remote list
-  fetch [<remote>] [<line>]
-  push [<remote>] [<line>]
-  pull [<remote>] [<line>]
-  clone <url> <dir> [--line <name>]
-  serve --stdio <path> (remote helper; used over SSH)
   key generate | key list | key trust <id> --owner <name> | key revoke <id>
   verify [<rev>] [--all]
   pkg install <file> [--update] [--force]
@@ -249,6 +248,17 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
     };
     index += 1;
     let rest = &args[index..];
+
+    if !REMOTE_CLI_ENABLED
+        && matches!(
+            command.as_str(),
+            "remote" | "fetch" | "push" | "pull" | "clone" | "serve"
+        )
+    {
+        return Err(usage(
+            "remote / origin support is disabled (REMOTE_CLI_ENABLED = false)",
+        ));
+    }
 
     match command.as_str() {
         "init" => cmd_init(&global, rest),

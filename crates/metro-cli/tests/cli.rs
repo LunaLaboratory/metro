@@ -980,6 +980,32 @@ fn package_install_verify_and_remove() {
 }
 
 #[test]
+fn remote_cli_is_disabled() {
+    let dir = TestDir::new();
+    let help = metro(&dir, &["--help"]);
+    assert!(help.status.success(), "{}", stderr(&help));
+    assert!(!stdout(&help).contains("remote add"), "{}", stdout(&help));
+    assert!(!stdout(&help).contains("clone <url>"), "{}", stdout(&help));
+
+    for args in [
+        vec!["remote", "list"],
+        vec!["fetch"],
+        vec!["push"],
+        vec!["pull"],
+        vec!["clone", "file:///tmp/origin", "copy"],
+        vec!["serve", "--stdio", "/tmp/origin"],
+    ] {
+        let output = metro(&dir, &args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr(&output).contains("disabled"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn signed_commit_and_verify() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);
