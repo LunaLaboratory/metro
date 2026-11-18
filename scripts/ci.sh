@@ -34,6 +34,17 @@ require python3
 require cargo-deny
 require cargo-audit
 
+# The v0.3-addon spec drives a real Node addon. Node 22 is the supported floor.
+if ! command -v node >/dev/null 2>&1; then
+    cat >&2 <<EOF
+CI requires 'node' (>= 22) for the v0.3-addon spec.
+
+Install it once, then re-run CI. The spec skips without Node, and a strict
+run would report 0/100, so CI refuses to start instead of going green blind.
+EOF
+    exit 127
+fi
+
 export METRO_USER_NAME=${METRO_USER_NAME:-ci}
 export METRO_USER_EMAIL=${METRO_USER_EMAIL:-ci@example.com}
 export LC_ALL=C
@@ -74,7 +85,8 @@ for spec in \
     v0.3-merge \
     v0.3-reset \
     v0.3-view \
-    v0.3-package
+    v0.3-package \
+    v0.3-addon
 do
     VERIFY_STRICT=1 sh scripts/verify.sh "$spec" "$VERIFY_ROOT/verify-$spec"
 done

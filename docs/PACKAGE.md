@@ -1,6 +1,6 @@
 # package / addon 仕様（D23 決定済み）
 
-- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）は実装済み。P4 以降は未実装**
+- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）は実装済み。P4 の cache / index / reflash 配線も実装済み（HTTP fetch は無効化）。daemon・自動実行・書き込み API は未実装**
 - 日付: 2026-11-16
 - 関連: `DECISIONS.md` D23 / `V0.2.5-SIGNING.md` / `REMOTE.md`
 
@@ -451,3 +451,58 @@ read archive (size limit)
 - 同時 install / remove の直列化
 - インストール済みファイルの改変検出
 - registry の name / version を利用したパス逸脱の拒否
+
+### 11.6 reflash と device index cache
+
+reflash は「device の公式 index cache を読み、archive を取得し、検証して cache に置く」
+処理として実装する。この build では HTTP fetch だけを意図的に無効化している。
+
+```text
+<device cache>/index.json                  # global index
+<device cache>/addons/<name>/index.json    # per-addon index
+```
+
+- device cache の位置は OS ごとに決める。Windows は `%LOCALAPPDATA%\metro\cache\official`、
+  Linux は `$XDG_CACHE_HOME/metro/official`（未設定なら `~/.cache/metro/official`）。
+- `addon cache reflash <name[@version|@latest]>` は per-addon index を読み、
+  `@latest` / 版省略では global index の `latest` を優先する。
+- archive URL は `https://metro.nekomakura.space/v1/addon/<file>`。URL は
+  `authorize_url` を通し、公式 host 以外を暗黙に取得しない。
+- 取得した bytes は index の `blake3:` checksum と照合する。その後は通常の
+  `addon cache load` と同じく署名・trust・digest・compat を検証して cache に入れる。
+- この build の `DisabledFetcher` は常に失敗するため、CLI は解決結果を添えて
+  `network addon fetch is disabled ...` を出し、終了コード 1 を返す。
+  index 解決と checksum 検証は fixture fetcher でテストする。
+- 実 HTTP を有効化するときは `AddonFetcher` の実装だけを差し替える。
+  呼び出し側の schema・cache 形式・検証順序は変えない。
+
+### 11.7 device config
+
+Node の場所と cache 上限は **device 単位**の設定にする。repository の
+`.metro/config.toml` には書かない（machine 固有の絶対パスや容量を checkout に
+混ぜないため）。
+
+```text
+%LOCALAPPDATA%\metro\config.toml          # Windows
+$XDG_CONFIG_HOME/metro/config.toml        # Linux / macOS
+~/.config/metro/config.toml               # XDG_CONFIG_HOME 未設定時
+```
+
+```toml
+format_version = 1
+
+[node]
+path = "/usr/local/bin/node"   # 省略可
+
+[cache]
+addons_max_mib = 256           # 省略時 256
+```
+
+- `node.path` は `runtime = "node"` addon の起動に使う。解決順は
+  `METRO_NODE` → device config `node.path` → `PATH` の `node`。
+  設定されたパスがファイルでなければ失敗し、PATH へ黙って fallback しない。
+- `cache.addons_max_mib` は `.metro/cache/addons` の LRU 上限。
+  `addon cache prune --max-mib N` はその場限りの上書き。
+- 設定ファイルが無い場合は既定値（Node は PATH、cache 256 MiB）で動く。
+  壊れた設定は無視せずエラーにする。
+- `METRO_DEVICE_CONFIG` はテスト・隔離実行用のパス上書き。

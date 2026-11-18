@@ -9,11 +9,14 @@ use std::time::Duration;
 
 use metro_core::addon::{self, AddonCommand, MethodError, MethodHandler, SessionOptions};
 use metro_core::addon_api::AddonApi;
+use metro_core::addon_index::{
+    device_official_cache_dir, fetch_reflash, plan_reflash_in, DisabledFetcher, FetchedAddon,
+};
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
-    unified_diff, AddonCache, CacheMetadata, ChangeKind, CoreError, DiffOutput, FsckReport,
-    IndexEntry, InstallOptions, InstallOutcome, KeyRecord, LineMeta, LogEntry, MergeOutcome,
-    PackageVerification, Repository, Status, StatusEntry,
+    unified_diff, AddonCache, CacheMetadata, CachedAddonView, ChangeKind, CoreError, DeviceConfig,
+    DiffOutput, FsckReport, IndexEntry, InstallOptions, InstallOutcome, KeyRecord, LineMeta,
+    LogEntry, MergeOutcome, PackageVerification, Repository, Status, StatusEntry,
 };
 use metro_domain::{Commit, LineId, Object, ObjectId};
 
@@ -1466,7 +1469,7 @@ fn cmd_addon_cache_list(global: &Global, args: &[String]) -> Result<u8, CliError
         }
     }
     let repo = global.open()?;
-    let cache = AddonCache::with_default_size(repo.metro_dir());
+    let cache = open_addon_cache(&repo)?;
     let entries = cache.list()?;
     if json {
         let items: Vec<String> = entries
@@ -1517,37 +1520,9 @@ fn cmd_addon_cache_load(global: &Global, args: &[String]) -> Result<u8, CliError
         }
     }
     let path = path.ok_or_else(|| usage("addon cache load <file>"))?;
-    let bytes =
-        std::fs::read(&path).map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
-    let package = metro_package::PackageReader::read(&bytes)
-        .map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
-    package
-        .manifest
-        .addon
-        .as_ref()
-        .ok_or_else(|| usage(format!("{path} is a data package, not an addon")))?;
+    require_maps_archive(&path, "addon cache load")?;
     let repo = global.open()?;
-    let manager = repo.package_manager();
-    let verification = manager.verify_archive(Path::new(&path))?;
-    if !verification.ok() {
-        let issues = if verification.issues.is_empty() {
-            "verification failed".to_owned()
-        } else {
-            verification.issues.join("; ")
-        };
-        return Err(CliError::Addon(format!(
-            "refusing to cache {path}: {issues}"
-        )));
-    }
-    let metadata = CacheMetadata {
-        archive_digest: blake3::hash(&bytes).to_hex().to_string(),
-        tar_digest: verification.digest.clone(),
-        key_id: verification.key_id.clone(),
-        signature: hex_lower(&package.signature.signature),
-        source: path.clone(),
-    };
-    let cache = AddonCache::with_default_size(repo.metro_dir());
-    let cached = cache.store(&package, &metadata)?;
+    let cached = cache_archive(&repo, &path)?;
     if json {
         println!(
             "{{\"cached\":{{\"name\":{},\"version\":{},\"archive_digest\":{},\"path\":{}}}}}",
@@ -1563,6 +1538,43 @@ fn cmd_addon_cache_load(global: &Global, args: &[String]) -> Result<u8, CliError
         );
     }
     Ok(EXIT_OK)
+}
+
+fn cache_archive(repo: &Repository, path: &str) -> Result<CachedAddonView, CliError> {
+    let bytes = std::fs::read(path).map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    let package = metro_package::PackageReader::read(&bytes)
+        .map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    package
+        .manifest
+        .addon
+        .as_ref()
+        .ok_or_else(|| usage(format!("{path} is a data package, not an addon")))?;
+    let manager = repo.package_manager();
+    let verification = manager.verify_archive(Path::new(path))?;
+    if !verification.ok() {
+        let issues = if verification.issues.is_empty() {
+            "verification failed".to_owned()
+        } else {
+            verification.issues.join("; ")
+        };
+        return Err(CliError::Addon(format!(
+            "refusing to cache {path}: {issues}"
+        )));
+    }
+    let metadata = CacheMetadata {
+        archive_digest: blake3::hash(&bytes).to_hex().to_string(),
+        tar_digest: verification.digest.clone(),
+        key_id: verification.key_id.clone(),
+        signature: hex_lower(&package.signature.signature),
+        source: path.to_owned(),
+    };
+    let cache = open_addon_cache(repo)?;
+    cache.store(&package, &metadata).map_err(CliError::from)
+}
+
+fn open_addon_cache(repo: &Repository) -> Result<AddonCache, CliError> {
+    let max_bytes = DeviceConfig::load()?.cache_max_bytes();
+    Ok(AddonCache::new(repo.metro_dir(), max_bytes))
 }
 
 fn cmd_addon_cache_unload(global: &Global, args: &[String]) -> Result<u8, CliError> {
@@ -1584,7 +1596,7 @@ fn cmd_addon_cache_unload(global: &Global, args: &[String]) -> Result<u8, CliErr
     }
     let target = target.ok_or_else(|| usage("addon cache unload <name[@version]|digest>"))?;
     let repo = global.open()?;
-    let cache = AddonCache::with_default_size(repo.metro_dir());
+    let cache = open_addon_cache(&repo)?;
     let removed = if target.len() == 64
         && target
             .bytes()
@@ -1650,7 +1662,7 @@ fn cmd_addon_cache_prune(global: &Global, args: &[String]) -> Result<u8, CliErro
         index += 1;
     }
     let repo = global.open()?;
-    let mut cache = AddonCache::with_default_size(repo.metro_dir());
+    let mut cache = open_addon_cache(&repo)?;
     cache.set_max_bytes(max_mib.saturating_mul(1024 * 1024));
     let removed = cache.prune()?;
     if json {
@@ -1673,7 +1685,7 @@ fn cmd_addon_cache_clear(global: &Global, args: &[String]) -> Result<u8, CliErro
         }
     }
     let repo = global.open()?;
-    let cache = AddonCache::with_default_size(repo.metro_dir());
+    let cache = open_addon_cache(&repo)?;
     cache.clear()?;
     if json {
         println!("{{\"cleared\":true}}");
@@ -1703,18 +1715,98 @@ fn cmd_addon_cache_reflash(global: &Global, args: &[String]) -> Result<u8, CliEr
         }
     }
     let target = target.ok_or_else(|| usage("addon cache reflash <name[@version|@latest]>"))?;
-    let _ = global.open()?;
+    let repo = global.open()?;
+    let resolved = device_official_cache_dir().and_then(|dir| plan_reflash_in(&dir, &target));
+    let (status, message, plan) = match resolved {
+        Ok(plan) => match fetch_reflash(&DisabledFetcher, plan.clone()) {
+            Ok(fetched) => {
+                let cached = store_fetched_addon(&repo, fetched)?;
+                (
+                    "cached",
+                    format!(
+                        "cached {} {} from {} ({})",
+                        cached.entry.name, cached.entry.version, plan.url, plan.index_path.display()
+                    ),
+                    Some(plan),
+                )
+            }
+            Err(error) => (
+                "network-disabled",
+                format!(
+                    "network addon fetch is disabled in this build: {error}; resolved {}@{} from {}",
+                    plan.name,
+                    plan.version,
+                    plan.index_path.display()
+                ),
+                Some(plan),
+            ),
+        },
+        Err(error) => (
+            "network-disabled",
+            format!("network addon fetch is disabled in this build: {error}"),
+            None,
+        ),
+    };
     if json {
+        let resolved = plan
+            .as_ref()
+            .map(|plan| {
+                format!(
+                    "{{\"name\":{},\"version\":{},\"url\":{},\"index\":{}}}",
+                    json_string(&plan.name),
+                    json_string(&plan.version),
+                    json_string(&plan.url),
+                    json_string(&plan.index_path.display().to_string())
+                )
+            })
+            .unwrap_or_else(|| "null".to_owned());
         println!(
-            "{{\"reflash\":{{\"target\":{},\"status\":\"not-implemented\",\"message\":\"network addon fetch is not implemented yet; cached index is used\"}}}}",
-            json_string(&target)
+            "{{\"reflash\":{{\"target\":{},\"status\":{},\"message\":{},\"resolved\":{resolved}}}}}",
+            json_string(&target),
+            json_string(status),
+            json_string(&message)
         );
     } else {
-        eprintln!(
-            "not implemented yet: network addon fetch (planned); current build stops here; cached index is used"
-        );
+        eprintln!("{message}");
     }
-    Ok(EXIT_GENERAL)
+    Ok(if status == "cached" {
+        EXIT_OK
+    } else {
+        EXIT_GENERAL
+    })
+}
+
+/// Write a fetched archive to a temporary `.maps` file and adopt it into the cache.
+///
+/// The HTTP fetcher is disabled in this build, so this path is only reachable
+/// once a real fetcher is wired in; it keeps the success path complete.
+fn store_fetched_addon(
+    repo: &Repository,
+    fetched: FetchedAddon,
+) -> Result<CachedAddonView, CliError> {
+    let downloads = repo.metro_dir().join("cache").join("downloads");
+    std::fs::create_dir_all(&downloads)
+        .map_err(|error| CliError::Addon(format!("{}: {error}", downloads.display())))?;
+    let archive = downloads.join(format!(
+        "{}_{}.maps",
+        fetched.plan.name, fetched.plan.version
+    ));
+    std::fs::write(&archive, &fetched.bytes)
+        .map_err(|error| CliError::Addon(format!("{}: {error}", archive.display())))?;
+    let path = archive
+        .to_str()
+        .ok_or_else(|| usage("fetched archive path is not UTF-8"))?
+        .to_owned();
+    let cached = cache_archive(repo, &path);
+    let _ = std::fs::remove_file(&archive);
+    let cached = cached?;
+    if cached.entry.name != fetched.plan.name || cached.entry.version != fetched.plan.version {
+        return Err(CliError::Addon(format!(
+            "cached archive is {} {} but {} {} was requested",
+            cached.entry.name, cached.entry.version, fetched.plan.name, fetched.plan.version
+        )));
+    }
+    Ok(cached)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -1724,6 +1816,17 @@ fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+fn require_maps_archive(path: &str, command: &str) -> Result<(), CliError> {
+    if Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        != Some("maps")
+    {
+        return Err(usage(format!("{command} requires a .maps archive: {path}")));
+    }
+    Ok(())
 }
 
 fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
@@ -1751,7 +1854,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     }
     let target = name.ok_or_else(|| usage("addon run <name> [-- <args>...]"))?;
-    let (target_name, target_version) = match target.split_once('@') {
+    let (mut target_name, target_version) = match target.split_once('@') {
         Some((name, version)) => (name.to_owned(), Some(version.to_owned())),
         None => (target.clone(), None),
     };
@@ -1761,30 +1864,59 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
     };
     let repo = global.open()?;
     let manager = repo.package_manager();
-    let cache = AddonCache::with_default_size(repo.metro_dir());
+    let cache = open_addon_cache(&repo)?;
     let mut resolved: Option<(metro_package::Manifest, PathBuf, PackageVerification)> = None;
 
-    if let Some(record) = manager
-        .list()?
-        .into_iter()
-        .find(|record| record.name == target_name)
-    {
-        let matches = version_filter
-            .as_deref()
-            .map(|version| record.package.version == version)
-            .unwrap_or(true);
-        if matches {
-            let view = manager.show(&target_name)?;
-            let verification = manager.verify_installed(&target_name)?;
-            if !verification.ok() {
-                let issues = if verification.issues.is_empty() {
-                    "verification failed".to_owned()
-                } else {
-                    verification.issues.join("; ")
-                };
-                return Err(usage(format!("refusing to run {target_name}: {issues}")));
+    if Path::new(&target).is_file() {
+        require_maps_archive(&target, "addon run")?;
+        let cached = cache_archive(&repo, &target)?;
+        let extracted = manager.verify_extracted(
+            &cached.path,
+            &cached.entry.name,
+            &cached.entry.version,
+            &cached.entry.tar_digest,
+            &cached.entry.key_id,
+            &cached.entry.signature,
+        )?;
+        if !extracted.verification.ok() {
+            let issues = if extracted.verification.issues.is_empty() {
+                "verification failed".to_owned()
+            } else {
+                extracted.verification.issues.join("; ")
+            };
+            return Err(usage(format!(
+                "refusing to run cached {}: {issues}",
+                cached.entry.name
+            )));
+        }
+        cache.touch(&cached.entry.archive_digest)?;
+        target_name = cached.entry.name.clone();
+        resolved = Some((extracted.manifest, cached.path, extracted.verification));
+    }
+
+    if resolved.is_none() {
+        if let Some(record) = manager
+            .list()?
+            .into_iter()
+            .find(|record| record.name == target_name)
+        {
+            let matches = version_filter
+                .as_deref()
+                .map(|version| record.package.version == version)
+                .unwrap_or(true);
+            if matches {
+                let view = manager.show(&target_name)?;
+                let verification = manager.verify_installed(&target_name)?;
+                if !verification.ok() {
+                    let issues = if verification.issues.is_empty() {
+                        "verification failed".to_owned()
+                    } else {
+                        verification.issues.join("; ")
+                    };
+                    return Err(usage(format!("refusing to run {target_name}: {issues}")));
+                }
+                resolved = Some((view.manifest, view.path, verification));
             }
-            resolved = Some((view.manifest, view.path, verification));
         }
     }
 
@@ -1943,14 +2075,10 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
 
 fn resolve_node() -> Result<PathBuf, CliError> {
     if let Some(value) = std::env::var_os("METRO_NODE") {
-        let path = PathBuf::from(value);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(CliError::Addon(format!(
-            "METRO_NODE does not point at a file: {}",
-            path.display()
-        )));
+        return node_from_path(PathBuf::from(value), "METRO_NODE");
+    }
+    if let Some(value) = DeviceConfig::load()?.node.path {
+        return node_from_path(PathBuf::from(value), "device config node.path");
     }
     let names: &[&str] = if cfg!(windows) {
         &["node.exe", "node.cmd", "node.bat"]
@@ -1968,8 +2096,19 @@ fn resolve_node() -> Result<PathBuf, CliError> {
         }
     }
     Err(CliError::Addon(
-        "addon runtime \"node\" requires a node binary on PATH or METRO_NODE".to_owned(),
+        "addon runtime \"node\" requires a node binary in device config (node.path), METRO_NODE or PATH"
+            .to_owned(),
     ))
+}
+
+fn node_from_path(path: PathBuf, source: &str) -> Result<PathBuf, CliError> {
+    if path.is_file() {
+        return Ok(path);
+    }
+    Err(CliError::Addon(format!(
+        "{source} does not point at a file: {}",
+        path.display()
+    )))
 }
 
 fn addon_platform() -> &'static str {
@@ -2021,17 +2160,18 @@ fn cmd_pkg_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "--update" | "-u" => update = true,
             "--force" | "-f" => force = true,
             value if value.starts_with('-') => {
-                return Err(usage(format!("unknown pkg install option: {value}")))
+                return Err(usage(format!("unknown addon install option: {value}")))
             }
             value => {
                 if path.is_some() {
-                    return Err(usage("pkg install takes one archive"));
+                    return Err(usage("addon install takes one archive"));
                 }
                 path = Some(value.to_owned());
             }
         }
     }
-    let path = path.ok_or_else(|| usage("pkg install <file> [--update] [--force]"))?;
+    let path = path.ok_or_else(|| usage("addon install <file> [--update] [--force]"))?;
+    require_maps_archive(&path, "addon install")?;
     let repo = global.open()?;
     let outcome = repo
         .package_manager()
@@ -2099,20 +2239,21 @@ fn cmd_pkg_build(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 );
             }
             value if value.starts_with('-') => {
-                return Err(usage(format!("unknown pkg build option: {value}")))
+                return Err(usage(format!("unknown addon build option: {value}")))
             }
             value => {
                 if source.is_some() {
-                    return Err(usage("pkg build takes one source directory"));
+                    return Err(usage("addon build takes one source directory"));
                 }
                 source = Some(value.to_owned());
             }
         }
         index += 1;
     }
-    let source = source.ok_or_else(|| usage("pkg build <dir> --key <id> --out <file>"))?;
-    let key = key.ok_or_else(|| usage("pkg build requires --key <id>"))?;
-    let output = output.ok_or_else(|| usage("pkg build requires --out <file>"))?;
+    let source = source.ok_or_else(|| usage("addon build <dir> --key <id> --out <file>"))?;
+    let key = key.ok_or_else(|| usage("addon build requires --key <id>"))?;
+    let output = output.ok_or_else(|| usage("addon build requires --out <file>"))?;
+    require_maps_archive(&output, "addon build")?;
     let repo = global.open()?;
     let built = repo
         .package_manager()
@@ -2145,17 +2286,17 @@ fn cmd_pkg_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
         match arg.as_str() {
             "--json" => json = true,
             value if value.starts_with('-') => {
-                return Err(usage(format!("unknown pkg show option: {value}")))
+                return Err(usage(format!("unknown addon show option: {value}")))
             }
             value => {
                 if name.is_some() {
-                    return Err(usage("pkg show takes one name"));
+                    return Err(usage("addon show takes one name"));
                 }
                 name = Some(value.to_owned());
             }
         }
     }
-    let name = name.ok_or_else(|| usage("pkg show <name>"))?;
+    let name = name.ok_or_else(|| usage("addon show <name>"))?;
     let repo = global.open()?;
     let view = repo.package_manager().show(&name)?;
     if json {
@@ -2211,17 +2352,20 @@ fn cmd_pkg_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
         match arg.as_str() {
             "--json" => json = true,
             value if value.starts_with('-') => {
-                return Err(usage(format!("unknown pkg verify option: {value}")))
+                return Err(usage(format!("unknown addon verify option: {value}")))
             }
             value => {
                 if target.is_some() {
-                    return Err(usage("pkg verify takes one name or archive"));
+                    return Err(usage("addon verify takes one name or archive"));
                 }
                 target = Some(value.to_owned());
             }
         }
     }
-    let target = target.ok_or_else(|| usage("pkg verify <name|file>"))?;
+    let target = target.ok_or_else(|| usage("addon verify <name|file>"))?;
+    if Path::new(&target).is_file() {
+        require_maps_archive(&target, "addon verify")?;
+    }
     let repo = global.open()?;
     let manager = repo.package_manager();
     let verification = if Path::new(&target).is_file() {
@@ -2250,17 +2394,17 @@ fn cmd_pkg_remove(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "--json" => json = true,
             "--force" | "-f" => force = true,
             value if value.starts_with('-') => {
-                return Err(usage(format!("unknown pkg remove option: {value}")))
+                return Err(usage(format!("unknown addon remove option: {value}")))
             }
             value => {
                 if name.is_some() {
-                    return Err(usage("pkg remove takes one name"));
+                    return Err(usage("addon remove takes one name"));
                 }
                 name = Some(value.to_owned());
             }
         }
     }
-    let name = name.ok_or_else(|| usage("pkg remove <name> [--force]"))?;
+    let name = name.ok_or_else(|| usage("addon remove <name> [--force]"))?;
     let repo = global.open()?;
     repo.package_manager().remove(&name, force)?;
     if json {

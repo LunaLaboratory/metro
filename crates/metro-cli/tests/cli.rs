@@ -863,7 +863,12 @@ fn package_install_verify_and_remove() {
     assert!(init.status.success(), "{}", stderr(&init));
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+    let device_config = home.join("device.toml");
+    let envs = [
+        ("HOME", home.as_path()),
+        ("USERPROFILE", home.as_path()),
+        ("METRO_DEVICE_CONFIG", device_config.as_path()),
+    ];
 
     let generated = metro_env(&dir, &["key", "generate"], &envs);
     assert!(generated.status.success(), "{}", stderr(&generated));
@@ -886,7 +891,7 @@ fn package_install_verify_and_remove() {
     let trusted = metro_env(&dir, &["key", "trust", &id, "--owner", "alice"], &envs);
     assert!(trusted.status.success(), "{}", stderr(&trusted));
 
-    let archive = dir.path().join("demo.mpkg");
+    let archive = dir.path().join("demo.maps");
     fs::write(
         &archive,
         build_package(
@@ -941,7 +946,7 @@ fn package_install_verify_and_remove() {
             .trim_start_matches("secret ")
             .trim_end_matches(" (0600)"),
     );
-    let untrusted_archive = dir.path().join("other.mpkg");
+    let untrusted_archive = dir.path().join("other.maps");
     fs::write(
         &untrusted_archive,
         build_package(
@@ -1012,7 +1017,12 @@ fn addon_cache_load_list_unload_and_reflash_stub() {
     assert!(init.status.success(), "{}", stderr(&init));
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+    let device_config = home.join("device.toml");
+    let envs = [
+        ("HOME", home.as_path()),
+        ("USERPROFILE", home.as_path()),
+        ("METRO_DEVICE_CONFIG", device_config.as_path()),
+    ];
     let generated = metro_env(&dir, &["key", "generate"], &envs);
     assert!(generated.status.success(), "{}", stderr(&generated));
     let id = stdout(&generated)
@@ -1034,7 +1044,7 @@ fn addon_cache_load_list_unload_and_reflash_stub() {
     let trusted = metro_env(&dir, &["key", "trust", &id, "--owner", "alice"], &envs);
     assert!(trusted.status.success(), "{}", stderr(&trusted));
 
-    let archive = dir.path().join("demo.mpkg");
+    let archive = dir.path().join("demo.maps");
     fs::write(
         &archive,
         build_package(
@@ -1044,11 +1054,15 @@ fn addon_cache_load_list_unload_and_reflash_stub() {
         ),
     )
     .unwrap();
-    let loaded = metro(&dir, &["addon", "cache", "load", archive.to_str().unwrap()]);
+    let loaded = metro_env(
+        &dir,
+        &["addon", "cache", "load", archive.to_str().unwrap()],
+        &envs,
+    );
     assert!(loaded.status.success(), "{}", stderr(&loaded));
     assert!(stdout(&loaded).contains("cached demo 1.0.0"));
 
-    let listed = metro(&dir, &["addon", "cache", "list", "--json"]);
+    let listed = metro_env(&dir, &["addon", "cache", "list", "--json"], &envs);
     assert!(listed.status.success(), "{}", stderr(&listed));
     assert!(stdout(&listed).contains("\"name\":\"demo\""));
     let cache_root = dir.path().join(".metro/cache/addons");
@@ -1059,17 +1073,26 @@ fn addon_cache_load_list_unload_and_reflash_stub() {
         .expect("cache entry");
     assert!(entry.path().join("bin/demo").is_file());
 
-    let unloaded = metro(&dir, &["addon", "cache", "unload", "demo"]);
+    let unloaded = metro_env(&dir, &["addon", "cache", "unload", "demo"], &envs);
     assert!(unloaded.status.success(), "{}", stderr(&unloaded));
-    let listed = metro(&dir, &["addon", "cache", "list", "--json"]);
+    let listed = metro_env(&dir, &["addon", "cache", "list", "--json"], &envs);
     assert!(stdout(&listed).contains("\"cache\":[]"));
 
-    let reflash = metro(&dir, &["addon", "cache", "reflash", "demo@latest"]);
+    let reflash = metro_env(
+        &dir,
+        &["addon", "cache", "reflash", "demo@latest", "--json"],
+        &envs,
+    );
     assert_eq!(reflash.status.code(), Some(1));
     assert!(
-        stderr(&reflash).contains("not implemented yet"),
+        stdout(&reflash).contains("\"status\":\"network-disabled\""),
         "{}",
-        stderr(&reflash)
+        stdout(&reflash)
+    );
+    assert!(
+        stdout(&reflash).contains("network addon fetch is disabled"),
+        "{}",
+        stdout(&reflash)
     );
 }
 
@@ -1079,7 +1102,12 @@ fn signed_commit_and_verify() {
     metro(&dir, &["init"]);
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+    let device_config = home.join("device.toml");
+    let envs = [
+        ("HOME", home.as_path()),
+        ("USERPROFILE", home.as_path()),
+        ("METRO_DEVICE_CONFIG", device_config.as_path()),
+    ];
     let generated = metro_env(&dir, &["key", "generate"], &envs);
     assert!(generated.status.success(), "{}", stderr(&generated));
     let text = stdout(&generated);
@@ -1324,7 +1352,12 @@ fn addon_list_and_run_node_addon() {
     assert!(init.status.success(), "{}", stderr(&init));
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+    let device_config = home.join("device.toml");
+    let envs = [
+        ("HOME", home.as_path()),
+        ("USERPROFILE", home.as_path()),
+        ("METRO_DEVICE_CONFIG", device_config.as_path()),
+    ];
     let generated = metro_env(&dir, &["key", "generate"], &envs);
     assert!(generated.status.success(), "{}", stderr(&generated));
     let text = stdout(&generated);
@@ -1380,7 +1413,7 @@ rl.on("line", (line) => {
     )
     .unwrap();
 
-    let archive = dir.path().join("smoke.mpkg");
+    let archive = dir.path().join("smoke.maps");
     let built = metro_env(
         &dir,
         &[
@@ -1395,6 +1428,18 @@ rl.on("line", (line) => {
         &envs,
     );
     assert!(built.status.success(), "{}", stderr(&built));
+
+    let direct = metro_env(
+        &dir,
+        &["addon", "run", archive.to_str().unwrap(), "--json"],
+        &envs,
+    );
+    assert!(direct.status.success(), "{}", stderr(&direct));
+    assert!(
+        stdout(&direct).contains("\"ok\":true"),
+        "{}",
+        stdout(&direct)
+    );
 
     // Without an install, `addon run` must fall back to the verified cache.
     let cached = metro_env(

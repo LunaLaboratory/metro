@@ -365,9 +365,11 @@ metro addon cache reflash <name[@version|@latest]> [--json]
   `name` だけならその addon の全 cache entry を削除する。
 - `addon cache prune` は `last_used_ns` → `cached_ns` → digest の順で LRU 削除する。
   既定上限は 256 MiB。
-- `addon cache reflash` はまだ network fetch を実装していないため、
-  `not implemented yet: network addon fetch (planned); ...` を返して終了コード 1 になる。
-  cache / index の置換ロジックは後続で接続する。
+- `addon cache reflash` は device cache (`global index` / `addons/<name>/index.json`) から
+  `name@version` を解決し、archive URL と checksum を確定する。この build では HTTP fetch を
+  無効化しており、`network addon fetch is disabled ...` を出して終了コード 1 になる。
+  index の解決・checksum 検証・cache 置換の配線は `metro-core::addon_index` に実装済みで、
+  fixture fetcher による検証と、実 fetcher 接続時の成功経路は用意している。
 - `addon run <name>` は installed を優先し、無ければ cache を解決する。
   `name@version` の exact 指定、`name@latest` の latest 指定に対応する。
   cache entry は実行前に digest / 署名 / trust / revoke / compat / 依存を再検証する。
@@ -384,7 +386,9 @@ metro addon cache reflash <name[@version|@latest]> [--json]
 - 実行環境: 作業ディレクトリは空の一時ディレクトリ、環境変数は `METRO_ADDON_API` /
   `METRO_ADDON_PROTOCOL` / `METRO_REPO_ROOT` と OS の最小変数のみ。`PATH` は渡さない。
 - `runtime = "exec"`: entry を直接起動。Unix では実行ビットを付ける。
-- `runtime = "node"`: Metro が `node`（`METRO_NODE` があればその絶対パス）で entry を起動。
+- `runtime = "node"`: Metro が device config の `node.path`、`METRO_NODE`、`PATH` の順で
+  `node` を解決して entry を起動する。設定パスが無効なら PATH へ fallback しない。
+  device config の場所と `cache.addons_max_mib` は `PACKAGE.md` §11.7 を参照。
 - stdout は Timetable の JSONL 専用。stderr は診断として扱い、失敗時はエラーへ含める。
 - 終了コードが 0 以外、または shutdown timeout（2 秒）で kill した場合は失敗。
 - `-- <args>...` はプロセスの引数ではなく `addon.run.params.args` として渡す。

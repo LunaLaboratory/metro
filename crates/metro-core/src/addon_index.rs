@@ -5,7 +5,7 @@
 //! `reflash` can be wired to a fetcher later without changing the schema.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use metro_package::manifest::validate_name;
 use semver::{Version, VersionReq};
@@ -371,6 +371,114 @@ pub fn addon_index_cache_path(name: &str) -> Result<PathBuf, IndexError> {
         .join("index.json"))
 }
 
+/// A resolved reflash request: `name[@version|@latest]` against the cached index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReflashPlan {
+    pub name: String,
+    pub version: String,
+    pub url: String,
+    pub checksum: String,
+    pub index_path: PathBuf,
+}
+
+/// Split `name[@version|@latest]` into a validated name and an optional version.
+pub fn split_target(target: &str) -> Result<(String, Option<String>), IndexError> {
+    let (name, requested) = match target.rsplit_once('@') {
+        Some((name, version)) if !name.is_empty() => (name, Some(version)),
+        _ => (target, None),
+    };
+    validate_name(name).map_err(|error| invalid(error.to_string()))?;
+    let requested = match requested {
+        None | Some("") | Some("latest") => None,
+        Some(version) => {
+            let parsed = parse_version(version).map_err(invalid)?;
+            if parsed.to_string() != version {
+                return Err(invalid(format!("version {version} is not canonical")));
+            }
+            Some(version.to_owned())
+        }
+    };
+    Ok((name.to_owned(), requested))
+}
+
+fn read_index(path: &Path) -> Result<Option<Vec<u8>>, IndexError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(invalid(format!("{}: {error}", path.display()))),
+    }
+}
+
+/// Resolve a reflash target from the device-level official index cache.
+///
+/// The network is not touched here: this only proves that the cached index is
+/// usable and yields the exact archive URL and checksum.
+pub fn plan_reflash_in(cache_dir: &Path, target: &str) -> Result<ReflashPlan, IndexError> {
+    let (name, requested) = split_target(target)?;
+    let index_path = cache_dir.join("addons").join(&name).join("index.json");
+    let addon_bytes = read_index(&index_path)?.ok_or_else(|| {
+        invalid(format!(
+            "cached addon index is missing: {}; network fetch is disabled in this build",
+            index_path.display()
+        ))
+    })?;
+    let addon = AddonIndex::parse(&addon_bytes)?;
+    if addon.addon != name {
+        return Err(invalid(format!(
+            "cached addon index is for {} but {name} was requested",
+            addon.addon
+        )));
+    }
+    let version = match requested {
+        Some(version) => version,
+        None => {
+            let global_path = cache_dir.join("index.json");
+            match read_index(&global_path)? {
+                Some(bytes) => {
+                    let global = GlobalIndex::parse(&bytes)?;
+                    global.latest(&name).map(str::to_owned).ok_or_else(|| {
+                        invalid(format!("{name} is missing from the cached global index"))
+                    })?
+                }
+                None => addon.latest.clone(),
+            }
+        }
+    };
+    let entry = addon
+        .version(&version)
+        .ok_or_else(|| invalid(format!("{name} {version} is missing from the cached index")))?;
+    let url = format!("{OFFICIAL_BASE}/v1/addon/{}", entry.file);
+    let _ = authorize_url(&url, false)?;
+    Ok(ReflashPlan {
+        name,
+        version,
+        url,
+        checksum: entry.checksum.clone(),
+        index_path,
+    })
+}
+
+pub fn plan_reflash(target: &str) -> Result<ReflashPlan, IndexError> {
+    plan_reflash_in(&device_official_cache_dir()?, target)
+}
+
+/// A fetched archive that matched the cached index checksum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedAddon {
+    pub plan: ReflashPlan,
+    pub bytes: Vec<u8>,
+}
+
+/// Fetch the archive behind a plan and verify it against the cached checksum.
+pub fn fetch_reflash<F: AddonFetcher>(
+    fetcher: &F,
+    plan: ReflashPlan,
+) -> Result<FetchedAddon, IndexError> {
+    let bytes = fetcher.fetch(&plan.url)?;
+    verify_checksum(&bytes, &plan.checksum)?;
+    Ok(FetchedAddon { plan, bytes })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +569,112 @@ mod tests {
         assert!(
             matches!(error, IndexError::Fetch(message) if message.contains("not implemented yet"))
         );
+    }
+
+    #[test]
+    fn splits_and_validates_targets() {
+        assert_eq!(split_target("demo").unwrap(), ("demo".to_owned(), None));
+        assert_eq!(
+            split_target("demo@latest").unwrap(),
+            ("demo".to_owned(), None)
+        );
+        assert_eq!(
+            split_target("demo@1.2.3").unwrap(),
+            ("demo".to_owned(), Some("1.2.3".to_owned()))
+        );
+        assert_eq!(
+            split_target("demo@1.2.3-alpha.1").unwrap(),
+            ("demo".to_owned(), Some("1.2.3-alpha.1".to_owned()))
+        );
+        assert!(split_target("../demo").is_err());
+        assert!(split_target("demo@1.2").is_err());
+        assert!(split_target("demo@..").is_err());
+    }
+
+    struct FixtureFetcher {
+        url: String,
+        body: Vec<u8>,
+    }
+
+    impl AddonFetcher for FixtureFetcher {
+        fn fetch(&self, url: &str) -> Result<Vec<u8>, IndexError> {
+            assert_eq!(url, self.url);
+            Ok(self.body.clone())
+        }
+    }
+
+    fn temp_cache_dir(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "metro-addon-index-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn plans_and_fetches_from_the_cached_index() {
+        let cache = temp_cache_dir("reflash");
+        let body = b"fixture archive".to_vec();
+        let checksum = format!("blake3:{}", blake3::hash(&body).to_hex());
+
+        std::fs::write(
+            cache.join("index.json"),
+            br#"{"schema":1,"addons":{"demo":{"latest":"1.2.3"}}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(cache.join("addons/demo")).unwrap();
+        std::fs::write(
+            cache.join("addons/demo/index.json"),
+            format!(
+                "{{\"schema\":1,\"addon\":\"demo\",\"latest\":\"1.2.3\",\"versions\":{{\"1.2.3\":{{\"file\":\"demo_v1-2-3.maps\",\"checksum\":\"{checksum}\",\"api\":1}}}}}}"
+            ),
+        )
+        .unwrap();
+
+        let plan = plan_reflash_in(&cache, "demo@latest").unwrap();
+        assert_eq!(plan.name, "demo");
+        assert_eq!(plan.version, "1.2.3");
+        assert_eq!(
+            plan.url,
+            "https://metro.nekomakura.space/v1/addon/demo_v1-2-3.maps"
+        );
+        let fetched = fetch_reflash(
+            &FixtureFetcher {
+                url: plan.url.clone(),
+                body: body.clone(),
+            },
+            plan,
+        )
+        .unwrap();
+        assert_eq!(fetched.bytes, body);
+
+        assert!(plan_reflash_in(&cache, "demo@1.0.0").is_err());
+        assert!(plan_reflash_in(&cache, "other@latest").is_err());
+
+        let bad = fetch_reflash(
+            &FixtureFetcher {
+                url: "https://metro.nekomakura.space/v1/addon/demo_v1-2-3.maps".to_owned(),
+                body: b"tampered".to_vec(),
+            },
+            plan_reflash_in(&cache, "demo@latest").unwrap(),
+        );
+        assert!(matches!(bad, Err(IndexError::Checksum(_))));
+
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    #[test]
+    fn reflash_reports_a_missing_index_cache() {
+        let cache = temp_cache_dir("missing");
+        let error = plan_reflash_in(&cache, "demo").unwrap_err();
+        assert!(
+            matches!(error, IndexError::Invalid(message) if message.contains("network fetch is disabled"))
+        );
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 }
