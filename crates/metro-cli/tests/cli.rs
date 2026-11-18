@@ -896,35 +896,35 @@ fn package_install_verify_and_remove() {
         ),
     )
     .unwrap();
-    let installed = metro(&dir, &["pkg", "install", archive.to_str().unwrap()]);
+    let installed = metro(&dir, &["addon", "install", archive.to_str().unwrap()]);
     assert!(installed.status.success(), "{}", stderr(&installed));
     assert!(stdout(&installed).contains("installed demo 1.0.0"));
 
-    let list = metro(&dir, &["pkg", "list", "--json"]);
+    let list = metro(&dir, &["addon", "list", "--json"]);
     assert!(list.status.success(), "{}", stderr(&list));
     assert!(stdout(&list).contains("\"name\":\"demo\""));
 
-    let verify = metro(&dir, &["pkg", "verify", "demo"]);
+    let verify = metro(&dir, &["addon", "verify", "demo"]);
     assert!(verify.status.success(), "{}", stdout(&verify));
     assert!(stdout(&verify).contains("result ok"));
-    let verify_json = metro(&dir, &["pkg", "verify", "demo", "--json"]);
+    let verify_json = metro(&dir, &["addon", "verify", "demo", "--json"]);
     assert!(verify_json.status.success());
     assert!(stdout(&verify_json).contains("\"ok\":true"));
 
     let installed_file = dir.path().join(".metro/packages/demo/1.0.0/bin/demo");
     fs::write(&installed_file, b"tampered").unwrap();
-    let modified = metro(&dir, &["pkg", "verify", "demo"]);
+    let modified = metro(&dir, &["addon", "verify", "demo"]);
     assert!(!modified.status.success());
     assert!(stdout(&modified).contains("digest_valid=false"));
 
     let repaired = metro(
         &dir,
-        &["pkg", "install", archive.to_str().unwrap(), "--force"],
+        &["addon", "install", archive.to_str().unwrap(), "--force"],
     );
     assert!(repaired.status.success(), "{}", stderr(&repaired));
-    assert!(metro(&dir, &["pkg", "verify", "demo"]).status.success());
+    assert!(metro(&dir, &["addon", "verify", "demo"]).status.success());
 
-    let show = metro(&dir, &["pkg", "show", "demo", "--json"]);
+    let show = metro(&dir, &["addon", "show", "demo", "--json"]);
     assert!(show.status.success(), "{}", stderr(&show));
     assert!(stdout(&show).contains("\"addon\":true"));
     assert!(stdout(&show).contains("\"owner\":\"alice\""));
@@ -953,7 +953,7 @@ fn package_install_verify_and_remove() {
     .unwrap();
     let rejected = metro(
         &dir,
-        &["pkg", "install", untrusted_archive.to_str().unwrap()],
+        &["addon", "install", untrusted_archive.to_str().unwrap()],
     );
     assert!(!rejected.status.success());
     assert!(
@@ -964,7 +964,7 @@ fn package_install_verify_and_remove() {
     let untrusted_verify = metro(
         &dir,
         &[
-            "pkg",
+            "addon",
             "verify",
             untrusted_archive.to_str().unwrap(),
             "--json",
@@ -973,10 +973,10 @@ fn package_install_verify_and_remove() {
     assert!(!untrusted_verify.status.success());
     assert!(stdout(&untrusted_verify).contains("\"ok\":false"));
 
-    let removed = metro(&dir, &["pkg", "remove", "demo"]);
+    let removed = metro(&dir, &["addon", "remove", "demo"]);
     assert!(removed.status.success(), "{}", stderr(&removed));
-    let list = metro(&dir, &["pkg", "list", "--json"]);
-    assert!(stdout(&list).contains("\"packages\":[]"));
+    let list = metro(&dir, &["addon", "list", "--json"]);
+    assert!(stdout(&list).contains("\"addons\":[]"));
 }
 
 #[test]
@@ -1384,7 +1384,7 @@ rl.on("line", (line) => {
     let built = metro_env(
         &dir,
         &[
-            "pkg",
+            "addon",
             "build",
             "smoke",
             "--key",
@@ -1411,7 +1411,11 @@ rl.on("line", (line) => {
         stdout(&cached_run)
     );
 
-    let installed = metro_env(&dir, &["pkg", "install", archive.to_str().unwrap()], &envs);
+    let installed = metro_env(
+        &dir,
+        &["addon", "install", archive.to_str().unwrap()],
+        &envs,
+    );
     assert!(installed.status.success(), "{}", stderr(&installed));
 
     let listed = metro(&dir, &["addon", "list", "--json"]);
@@ -1430,6 +1434,6 @@ rl.on("line", (line) => {
 
     let unknown = metro(&dir, &["addon", "run", "nope"]);
     assert!(!unknown.status.success());
-    let data = metro(&dir, &["pkg", "list"]);
+    let data = metro(&dir, &["addon", "list"]);
     assert!(data.status.success());
 }

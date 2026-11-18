@@ -74,16 +74,15 @@ commands:
   pin add <name> <rev|id> | pin list | pin show <name> | pin remove <name>
   key generate | key list | key trust <id> --owner <name> | key revoke <id>
   verify [<rev>] [--all]
-  addon list
+  addon build <dir> --key <id> --out <file>
+  addon install <file> [--update] [--force]
+  addon list [--all] [--json]
+  addon show <name>
+  addon verify <name|file>
+  addon remove <name> [--force]
   addon run <name> [-- <args>...]
   addon cache list | load <file> | unload <name[@version]|digest> | prune [--max-mib N] | clear
   addon cache reflash <name[@version|@latest]>
-  pkg install <file> [--update] [--force]
-  pkg build <dir> --key <id> --out <file>
-  pkg list
-  pkg show <name>
-  pkg verify <name|file>
-  pkg remove <name> [--force]
   migrate";
 
 fn main() -> ExitCode {
@@ -1348,12 +1347,17 @@ impl MethodHandler for AddonPermissions<'_> {
 }
 
 fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
-    let action = args
-        .first()
-        .ok_or_else(|| usage("addon requires list | run | cache"))?;
+    let action = args.first().ok_or_else(|| {
+        usage("addon requires build | install | list | show | verify | remove | run | cache")
+    })?;
     let rest = &args[1..];
     match action.as_str() {
+        "build" => cmd_pkg_build(global, rest),
+        "install" => cmd_pkg_install(global, rest),
         "list" | "ls" => cmd_addon_list(global, rest),
+        "show" => cmd_pkg_show(global, rest),
+        "verify" => cmd_pkg_verify(global, rest),
+        "remove" | "rm" => cmd_pkg_remove(global, rest),
         "run" => cmd_addon_run(global, rest),
         "cache" => cmd_addon_cache(global, rest),
         other => Err(usage(format!("unknown addon action: {other}"))),
@@ -1362,9 +1366,11 @@ fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
 
 fn cmd_addon_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut json = global.json;
+    let mut all = false;
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            "--all" | "-a" => all = true,
             value if value.starts_with('-') => {
                 return Err(usage(format!("unknown addon list option: {value}")))
             }
@@ -1373,50 +1379,64 @@ fn cmd_addon_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let repo = global.open()?;
     let manager = repo.package_manager();
-    let mut addons = Vec::new();
+    let mut packages = Vec::new();
     for record in manager.list()? {
         let view = manager.show(&record.name)?;
-        if let Some(addon) = view.manifest.addon {
-            addons.push((record, addon));
+        let addon = view.manifest.addon.clone();
+        if all || addon.is_some() {
+            packages.push((record, addon));
         }
     }
     if json {
-        let items: Vec<String> = addons
+        let items: Vec<String> = packages
             .iter()
             .map(|(record, addon)| {
+                let (kind, api, permissions, platforms) = match addon {
+                    Some(addon) => (
+                        "addon",
+                        addon.api.to_string(),
+                        addon
+                            .permissions
+                            .iter()
+                            .map(|value| json_string(value))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        addon
+                            .entry
+                            .keys()
+                            .map(|value| json_string(value))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    ),
+                    None => ("data", "null".to_owned(), String::new(), String::new()),
+                };
                 format!(
-                    "{{\"name\":{},\"version\":{},\"api\":{},\"permissions\":[{}],\"platforms\":[{}]}}",
+                    "{{\"name\":{},\"version\":{},\"kind\":{},\"api\":{},\"permissions\":[{}],\"platforms\":[{}]}}",
                     json_string(&record.name),
                     json_string(&record.package.version),
-                    addon.api,
-                    addon
-                        .permissions
-                        .iter()
-                        .map(|value| json_string(value))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    addon
-                        .entry
-                        .keys()
-                        .map(|value| json_string(value))
-                        .collect::<Vec<_>>()
-                        .join(",")
+                    json_string(kind),
+                    api,
+                    permissions,
+                    platforms
                 )
             })
             .collect();
         println!("{{\"addons\":[{}]}}", items.join(","));
-    } else if addons.is_empty() {
+    } else if packages.is_empty() {
         println!("no addons installed");
     } else {
-        for (record, addon) in addons {
-            println!(
-                "{} {} api={} permissions={} platforms={}",
-                record.name,
-                record.package.version,
-                addon.api,
-                addon.permissions.join(","),
-                addon.entry.keys().cloned().collect::<Vec<_>>().join(",")
-            );
+        for (record, addon) in packages {
+            match addon {
+                Some(addon) => println!(
+                    "{} {} addon api={} permissions={} platforms={}",
+                    record.name,
+                    record.package.version,
+                    addon.api,
+                    addon.permissions.join(","),
+                    addon.entry.keys().cloned().collect::<Vec<_>>().join(",")
+                ),
+                None => println!("{} {} data", record.name, record.package.version),
+            }
         }
     }
     Ok(EXIT_OK)

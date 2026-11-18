@@ -28,7 +28,10 @@
 
 ### 3.1 アーカイブ
 
-- 拡張子 `.mpkg`。中身は **決定的な tar** + 署名フッター。
+- 拡張子 `.maps`。中身は **決定的な tar** + 署名フッター。
+  - data package: `[addon]` を持たない `.maps`
+  - addon: `[addon]` を持つ `.maps`
+  - `.mpkg` は P2 互換の読み取り alias として当面受理する。
 - 圧縮は初期実装では行わない（zstd は後で追加可能）。
 - tar は metro 独自の canonical writer / reader（`crates/metro-package/src/tar.rs`）で扱う。
   OS の tar 実装には依存しない。
@@ -242,18 +245,21 @@ RPC は 1 行 1 JSON:
 ## 7. ライフサイクル
 
 ```text
-metro pkg build <dir> --key <id> --out <file>   # ローカル配布物の作成（install の前段）
-metro pkg install <file|url> [--json]
-metro pkg list
-metro pkg show <name>
-metro pkg verify <name|file>
-metro pkg remove <name>
-metro addon list
+metro addon build <dir> --key <id> --out <file>
+metro addon install <file|url> [--update] [--force]
+metro addon list [--all]
+metro addon show <name>
+metro addon verify <name|file>
+metro addon remove <name|file> [--force]
 metro addon run <name> [-- <args>...]
+metro addon cache list | load <file> | unload <name[@version]|digest> | prune [--max-mib N] | clear
+metro addon cache reflash <name[@version|@latest]>
 ```
 
-- `pkg build` は package source ディレクトリ（`metro.toml` + ファイル）から canonical tar を作り、
-  指定鍵で署名して `.mpkg` を書き出すローカル補助コマンド。install / trust は行わない。
+- package と addon は同じ `.maps` 形式で扱う。`[addon]` の有無だけが実行可否を分ける。
+- `pkg ...` は互換 alias として残るが、usage には出さない。
+- `addon build` は package source ディレクトリ（`metro.toml` + ファイル）から canonical tar を作り、
+  指定鍵で署名して `.maps` を書き出すローカル補助コマンド。install / trust は行わない。
   P2 の `PackageWriter` と `signing_message()` をそのまま使う。
 
 - install:
@@ -415,22 +421,24 @@ read archive (size limit)
 
 | コマンド | 責務 |
 |---|---|
-| `pkg build <dir> --key <id> --out <file>` | package source から canonical tar + 署名を生成（install しない） |
-| `pkg install <file> [--update] [--force]` | 検証・依存確認・staging 展開・公開・registry 更新 |
-| `pkg list` | registry の一覧 |
-| `pkg show <name>` | manifest、署名者、依存、インストール状態の表示 |
-| `pkg verify <name\|file>` | archive またはインストール済み内容の整合性検証 |
-| `pkg remove <name> [--force]` | 依存されていなければ registry 解除と領域削除 |
+| `addon build <dir> --key <id> --out <file>` | package source から canonical tar + 署名を生成（install しない） |
+| `addon install <file> [--update] [--force]` | 検証・依存確認・staging 展開・公開・registry 更新 |
+| `addon list [--all]` | registry の一覧。既定は addon、`--all` は data も含む |
+| `addon show <name>` | manifest、署名者、依存、インストール状態の表示 |
+| `addon verify <name\|file>` | archive またはインストール済み内容の整合性検証 |
+| `addon remove <name> [--force]` | 依存されていなければ registry 解除と領域削除 |
+| `addon run <name>` | install 済みまたは cache の addon を実行 |
+| `addon cache ...` | content-addressed cache の load / list / unload / prune / clear |
 
 - 依存は「存在・semver 範囲・依存先の署名鍵の trust/revoke・循環」を install 時と
-  `pkg verify` の両方で検査する。自動解決・自動 install はしない。
+  `addon verify` の両方で検査する。自動解決・自動 install はしない。
 - P2 の install 元は **ローカルファイル**のみ。HTTP(S) URL の取得は transport の
   再利用（P5）で追加する。`file://` も P2 では未対応。
 - 依存されているパッケージの remove は拒否する。`--force` は依存を壊すことを明示する。
-- `pkg verify <name>` は registry の digest と、インストール済みツリーから再構築した
+- `addon verify <name>` は registry の digest と、インストール済みツリーから再構築した
   canonical tar の digest を比較する。ファイルの追加・削除・改変を検出する。
   署名は registry に保存した key_id / signature と再構築 digest で再検証する。
-- `pkg verify <file>` は配布 archive を検証する。`<name>` と `<file>` は、
+- `addon verify <file>` は配布 archive を検証する。`<name>` と `<file>` は、
   実在するファイルなら archive、それ以外はインストール済み name として扱う。
 
 ### 11.5 P2 の受入テスト

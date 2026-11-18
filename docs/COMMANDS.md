@@ -338,7 +338,12 @@ metro recover
 ## 11. addon（v0.3 / D23 P3）
 
 ```text
-metro addon list [--json]
+metro addon build <dir> --key <id> --out <file>
+metro addon install <file> [--update] [--force]
+metro addon list [--all] [--json]
+metro addon show <name>
+metro addon verify <name|file>
+metro addon remove <name> [--force]
 metro addon run <name> [--json] [-- <args>...]
 metro addon cache list [--json]
 metro addon cache load <file> [--json]
@@ -347,6 +352,11 @@ metro addon cache prune [--max-mib N] [--json]
 metro addon cache clear [--json]
 metro addon cache reflash <name[@version|@latest]> [--json]
 ```
+
+- `.maps` を主形式とする。data package は `[addon]` を持たない `.maps`、addon は `[addon]` を持つ `.maps`。
+- `addon install/build/show/verify/remove` は `pkg` と共通の package 実装を使う。
+  `pkg ...` は互換 alias として残るが usage には出さない。
+- `addon list` は既定で addon のみ、`--all` で data package も `kind` 付きで出す。
 
 - `addon cache load` は archive を署名・trust・digest・compat まで検証してから
   `.metro/cache/addons/<archive-digest>/` に展開する。reflash の cache 置換も同じ entry を使う。
