@@ -174,6 +174,7 @@ RPC は 1 行 1 JSON:
 - 初期版では書き込み API・ネットワーク・プロセス起動権限を提供しない。
 - method は addon API 版（`addon.api = 1`）で固定。未知 method はエラー。
 - 各 method の params / result / ページング / サイズ制限は `docs/METRO-API.md` を正とする。
+- 通信形式・ライフサイクル・timeout は `docs/TIMETABLE.md` を正とする。
 
 ### 4.2 RPC の制約
 
