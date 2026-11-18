@@ -45,6 +45,12 @@ EOF
     exit 127
 fi
 
+NODE_MAJOR=$(node -p 'process.versions.node.split(".")[0]')
+if [ "$NODE_MAJOR" -lt 22 ]; then
+    echo "CI requires Node 22 or newer (found $(node --version))." >&2
+    exit 127
+fi
+
 export METRO_USER_NAME=${METRO_USER_NAME:-ci}
 export METRO_USER_EMAIL=${METRO_USER_EMAIL:-ci@example.com}
 export LC_ALL=C
