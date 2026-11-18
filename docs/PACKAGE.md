@@ -1,6 +1,6 @@
 # package / addon 仕様（D23 決定済み）
 
-- 状態: **決定済み。P1（manifest / `.mpkg`）・P2（検証・install registry）・P3（addon RPC / `addon run`）は実装済み。P4 以降は未実装**
+- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）は実装済み。P4 以降は未実装**
 - 日付: 2026-11-16
 - 関連: `DECISIONS.md` D23 / `V0.2.5-SIGNING.md` / `REMOTE.md`
 
@@ -73,7 +73,7 @@ manifest の申告値ではなく、**実際に読んだ tar エントリ**に�
 | 合計（展開後、manifest を含む） | 256 MiB |
 | パス長 | 255 バイト |
 | manifest | 1 MiB |
-| `.mpkg` 全体（tar + footer） | 512 MiB |
+| `.maps` 全体（tar + footer） | 512 MiB |
 
 #### 署名フッター
 
@@ -220,7 +220,7 @@ RPC は 1 行 1 JSON:
 | manifest 形式 | `manifest = 1`。未知は拒否 |
 | addon API | `addon.api = 1`。metro は対応 API 版を 1 つだけ持つ（複数併存はしない） |
 | metro 本体 | `package.compat.metro` の semver range。範囲外は install 時に拒否 |
-| package format | `.mpkg` version（フッターの前）を将来追加。v1 は tar + 署名 |
+| package format | `.maps` version（フッターの前）を将来追加。v1 は tar + 署名 |
 
 - 互換性の判定は **install 時**と **addon run 時**の両方で行う。
 - semver は標準規則（prerelease は release より前、build metadata は比較で無視）。
@@ -233,12 +233,12 @@ RPC は 1 行 1 JSON:
 
 ## 6. 信頼・署名
 
-- すべての `.mpkg` は署名必須。署名鍵は `metro key` と同じ Ed25519 / key-id を使う。
-- **信頼は自動化しない**。`pkg install` は署名と digest を検証するが、
+- すべての `.maps` は署名必須。署名鍵は `metro key` と同じ Ed25519 / key-id を使う。
+- **信頼は自動化しない**。`addon install` は署名と digest を検証するが、
   未知の鍵なら「信頼されていない」として拒否する。ユーザーが `key trust` した鍵のみ許可。
 - registry に記録する: name / version / digest / signer key-id / source（URL or path）/
   install 日時 / enabled。
-- 失効した鍵で署名された package は install 時に拒否。install 済みでも `pkg verify` が失敗し、
+- 失効した鍵で署名された package は install 時に拒否。install 済みでも `addon verify` が失敗し、
   addon の実行を拒否する。
 - 将来: package registry の URL を remote と同様に扱う（D12 の transport を再利用）。
 
@@ -257,7 +257,7 @@ metro addon cache reflash <name[@version|@latest]>
 ```
 
 - package と addon は同じ `.maps` 形式で扱う。`[addon]` の有無だけが実行可否を分ける。
-- `pkg ...` は互換 alias として残るが、usage には出さない。
+- `.maps` を唯一の package 形式とする。`pkg` コマンドは提供しない。
 - `addon build` は package source ディレクトリ（`metro.toml` + ファイル）から canonical tar を作り、
   指定鍵で署名して `.maps` を書き出すローカル補助コマンド。install / trust は行わない。
   P2 の `PackageWriter` と `signing_message()` をそのまま使う。
@@ -266,7 +266,7 @@ metro addon cache reflash <name[@version|@latest]>
   1. archive の形式・パス安全性・署名・compat・依存を検証
   2. `.metro/packages/<name>/<version>/` に展開（temp → rename）
   3. registry `.metro/packages/installed.toml` を atomic 更新
-  4. audit `pkg.install`
+  4. audit `addon.install`
 - update は sama name の別 version を install して registry を置換（旧版は rename で退避後に削除）。
 - remove は registry から外し、ディレクトリを削除。repo の object / ref には触れない。
 - addon run は compat / 信頼 / 権限を再検証し、子プロセスを起動して RPC を中継する。
@@ -284,8 +284,8 @@ metro addon cache reflash <name[@version|@latest]>
 
 | 段階 | 内容 |
 |---|---|
-| P1 | manifest の解析・検証、`.mpkg` の読み書き・安全な展開（`crates/metro-package`、**実装済み**） |
-| P2 | 署名・digest・信頼の検証、`pkg build/install/list/show/verify/remove`（`metro-core::package`、**実装済み**） |
+| P1 | manifest の解析・検証、`.maps` の読み書き・安全な展開（`crates/metro-package`、**実装済み**） |
+| P2 | 署名・digest・信頼の検証、`addon build/install/list/show/verify/remove`（`metro-core::package`、**実装済み**） |
 | P3 | addon RPC（read-only API）、`addon run`、権限検査（`metro-core::addon` / `addon_api` / `addon_cache`、**実装済み**） |
 | P4 | 障害試験（破損 archive、パストラバーサル、署名改ざん、compat 違反） |
 | P5 | 仕様の再評価（書き込み API / hooks / registry） |
@@ -307,7 +307,7 @@ metro addon cache reflash <name[@version|@latest]>
 |---|---|---|
 | D23-1 | 実行モデル | **外部プロセス + stdio JSON RPC**（組み込みランタイムはしない） |
 | D23-2 | 初期権限 | **read-only**（`repo.read` / `worktree.read`）。write / net は不許可 |
-| D23-3 | 配布形式 | **`.mpkg`（決定的 tar + Ed25519 署名）**、圧縮なし |
+| D23-3 | 配布形式 | **`.maps`（決定的 tar + Ed25519 署名）**、圧縮なし |
 | D23-4 | 信頼 | **署名必須・信頼は手動**（`key trust`）。未知鍵は install 拒否 |
 | D23-5 | フック | **初期実装では自動フックなし**、`addon run` のみ |
 | D23-6 | package と addon | **分離**（addon は `[addon]` を持つ package） |
@@ -352,7 +352,7 @@ revoked key なら install を拒否する。
 - 署名対象は `signing_message(digest, footer)`（P1 で固定）。`key_id` の差し替え、
   `alg` の差し替え、tar の改変はすべて署名検証で失敗する。
 - 失効・削除された鍵で署名されたインストール済みパッケージは自動削除しない。
-  `pkg verify` が不整合を報告し、実行可否（P3）は別途 trust を確認する。
+  `addon verify` が不整合を報告し、実行可否（P3）は別途 trust を確認する。
 
 ### 11.2 registry とディレクトリ
 
@@ -386,7 +386,7 @@ base = "^1.0"
   semver を再検証し、`.metro/packages/<name>/<version>` だけを使用する。
   `..`・絶対パス・区切り文字を含む registry は読み込み時に拒否する。
 - registry に存在しないディレクトリ（staging、未登録の最終ディレクトリ）は
-  **インストール済みとして扱わない**。`pkg list` / `pkg verify <name>` は registry のみを見る。
+  **インストール済みとして扱わない**。`addon list --all` / `addon verify <name>` は registry のみを見る。
 - registry の更新は `atomic_write`。ディレクトリ公開と registry 更新は別操作なので、
   中断状態を次回の install / remove が回復する。
 

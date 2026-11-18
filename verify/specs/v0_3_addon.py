@@ -139,14 +139,14 @@ def build_addon(repo, key, name="smoke-addon", permissions=("repo.read", "worktr
     source = f"src-{name}"
     repo.write(f"{source}/metro.toml", addon_manifest(name, permissions))
     repo.write(f"{source}/addon.js", ADDON_JS)
-    archive = f"{name}.mpkg"
-    repo.ok("pkg", "build", source, "--key", key, "--out", archive)
+    archive = f"{name}.maps"
+    repo.ok("addon", "build", source, "--key", key, "--out", archive)
     return archive
 
 
 def install_addon(ctx, repo, key, name="smoke-addon", permissions=("repo.read", "worktree.read")):
     archive = build_addon(repo, key, name, permissions)
-    installed = repo.run("pkg", "install", archive, "--json")
+    installed = repo.run("addon", "install", archive, "--json")
     ctx.eq("install.exit", installed.code, 0, critical=True)
     return installed
 
@@ -170,8 +170,8 @@ def list_lifecycle(ctx):
     data_manifest = 'manifest = 1\n[package]\nname = "data-pkg"\nversion = "1.0.0"\n'
     repo.write("src-data/metro.toml", data_manifest)
     repo.write("src-data/readme.txt", "data\n")
-    repo.ok("pkg", "build", "src-data", "--key", key, "--out", "data.mpkg")
-    ctx.eq("data.install", repo.run("pkg", "install", "data.mpkg").code, 0)
+    repo.ok("addon", "build", "src-data", "--key", key, "--out", "data.maps")
+    ctx.eq("data.install", repo.run("addon", "install", "data.maps").code, 0)
 
     listed = repo.ok("addon", "list", "--json").json()["addons"]
     ctx.eq("list.count", len(listed), 1)
@@ -179,7 +179,7 @@ def list_lifecycle(ctx):
     ctx.eq("list.api", listed[0]["api"], 1)
     ctx.eq("list.permissions", listed[0]["permissions"], ["repo.read", "worktree.read"])
 
-    ctx.eq("remove.exit", repo.run("pkg", "remove", "smoke-addon").code, 0)
+    ctx.eq("remove.exit", repo.run("addon", "remove", "smoke-addon").code, 0)
     ctx.eq("after.remove", repo.ok("addon", "list", "--json").json()["addons"], [])
 
 
@@ -198,7 +198,7 @@ def run_readonly(ctx):
     repo.ok("add", "tracked.txt")
     repo.ok("commit", "-m", "base")
     install_addon(ctx, repo, key)
-    repo.ok("add", "src-smoke-addon", "smoke-addon.mpkg")
+    repo.ok("add", "src-smoke-addon", "smoke-addon.maps")
     repo.ok("commit", "-m", "addon package")
 
     ran = repo.run("addon", "run", "smoke-addon", "--json", "--", "read")
@@ -298,7 +298,7 @@ def permissions(ctx):
     repo, key = setup(ctx)
     repo.write("src-bad/metro.toml", addon_manifest("bad-addon", ("repo.read", "repo.write")))
     repo.write("src-bad/addon.js", ADDON_JS)
-    built = repo.run("pkg", "build", "src-bad", "--key", key, "--out", "bad.mpkg")
+    built = repo.run("addon", "build", "src-bad", "--key", key, "--out", "bad.maps")
     ctx.bad("bad-permission.build", built)
 
     install_addon(ctx, repo, key)
@@ -307,11 +307,11 @@ def permissions(ctx):
         'manifest = 1\n[package]\nname = "data-pkg"\nversion = "1.0.0"\n',
     )
     repo.write("src-data/readme.txt", "data\n")
-    repo.ok("pkg", "build", "src-data", "--key", key, "--out", "data.mpkg")
-    repo.ok("pkg", "install", "data.mpkg")
+    repo.ok("addon", "build", "src-data", "--key", key, "--out", "data.maps")
+    repo.ok("addon", "install", "data.maps")
 
     perm_archive = build_addon(repo, key, "perm-addon", ("repo.read",))
-    ctx.eq("perm.install", repo.run("pkg", "install", perm_archive).code, 0)
+    ctx.eq("perm.install", repo.run("addon", "install", perm_archive).code, 0)
     ran = repo.run("addon", "run", "perm-addon", "--json", "--", "perm")
     ctx.eq("perm.exit", ran.code, 0, critical=True)
     codes = ran.json()["result"]["permissions"]

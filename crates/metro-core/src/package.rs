@@ -909,7 +909,11 @@ impl PackageManager {
                 }
             }
         }
-        let _ = crate::audit::record(&self.metro_dir, "pkg.install", metro_domain::ObjectId::ZERO);
+        let _ = crate::audit::record(
+            &self.metro_dir,
+            "addon.install",
+            metro_domain::ObjectId::ZERO,
+        );
         Ok(InstallOutcome::Installed(InstalledPackageRecord {
             name,
             package: entry,
@@ -947,7 +951,11 @@ impl PackageManager {
             self.write_registry(&registry)?;
         }
         self.remove_name_dirs(name)?;
-        let _ = crate::audit::record(&self.metro_dir, "pkg.remove", metro_domain::ObjectId::ZERO);
+        let _ = crate::audit::record(
+            &self.metro_dir,
+            "addon.remove",
+            metro_domain::ObjectId::ZERO,
+        );
         Ok(())
     }
 

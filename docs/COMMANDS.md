@@ -354,8 +354,8 @@ metro addon cache reflash <name[@version|@latest]> [--json]
 ```
 
 - `.maps` を主形式とする。data package は `[addon]` を持たない `.maps`、addon は `[addon]` を持つ `.maps`。
-- `addon install/build/show/verify/remove` は `pkg` と共通の package 実装を使う。
-  `pkg ...` は互換 alias として残るが usage には出さない。
+- `addon install/build/show/verify/remove` は共通の package 実装を使う。
+  `pkg` コマンドは提供しない。旧 script は `addon` に移行する。
 - `addon list` は既定で addon のみ、`--all` で data package も `kind` 付きで出す。
 
 - `addon cache load` は archive を署名・trust・digest・compat まで検証してから

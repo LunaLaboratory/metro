@@ -290,7 +290,6 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "gc" => cmd_gc(&global, rest),
         "key" => cmd_key(&global, rest),
         "addon" => cmd_addon(&global, rest),
-        "pkg" => cmd_pkg(&global, rest),
         "verify" => cmd_verify(&global, rest),
         "merge" => cmd_merge(&global, rest),
         "view" => cmd_view(&global, rest),
@@ -2011,22 +2010,6 @@ fn addon_workdir() -> Result<PathBuf, CliError> {
     Ok(path)
 }
 
-fn cmd_pkg(global: &Global, args: &[String]) -> Result<u8, CliError> {
-    let action = args
-        .first()
-        .ok_or_else(|| usage("pkg requires install | list | show | verify | remove"))?;
-    let rest = &args[1..];
-    match action.as_str() {
-        "install" => cmd_pkg_install(global, rest),
-        "build" => cmd_pkg_build(global, rest),
-        "list" | "ls" => cmd_pkg_list(global, rest),
-        "show" => cmd_pkg_show(global, rest),
-        "verify" => cmd_pkg_verify(global, rest),
-        "remove" | "rm" => cmd_pkg_remove(global, rest),
-        other => Err(usage(format!("unknown pkg action: {other}"))),
-    }
-}
-
 fn cmd_pkg_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut path: Option<String> = None;
     let mut json = global.json;
@@ -2151,46 +2134,6 @@ fn cmd_pkg_build(global: &Global, args: &[String]) -> Result<u8, CliError> {
             built.digest,
             built.path.display()
         );
-    }
-    Ok(EXIT_OK)
-}
-
-fn cmd_pkg_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
-    let mut json = global.json;
-    for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
-            other => return Err(usage(format!("unknown pkg list option: {other}"))),
-        }
-    }
-    let repo = global.open()?;
-    let packages = repo.package_manager().list()?;
-    if json {
-        let entries: Vec<String> = packages
-            .iter()
-            .map(|record| {
-                format!(
-                    "{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"owner\":{},\"enabled\":{}}}",
-                    json_string(&record.name),
-                    json_string(&record.package.version),
-                    json_string(&record.package.digest),
-                    json_string(&record.package.key_id),
-                    json_string(&record.package.owner),
-                    record.package.enabled
-                )
-            })
-            .collect();
-        println!("{{\"packages\":[{}]}}", entries.join(","));
-    } else if packages.is_empty() {
-        println!("no packages");
-    } else {
-        for record in packages {
-            let short = &record.package.digest[..12.min(record.package.digest.len())];
-            println!(
-                "{}\t{}\t{}\t{}",
-                record.name, record.package.version, short, record.package.key_id
-            );
-        }
     }
     Ok(EXIT_OK)
 }
