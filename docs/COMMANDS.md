@@ -358,14 +358,16 @@ metro addon cache reflash <name[@version|@latest]> [--json]
 - `addon cache reflash` はまだ network fetch を実装していないため、
   `not implemented yet: network addon fetch (planned); ...` を返して終了コード 1 になる。
   cache / index の置換ロジックは後続で接続する。
-- `addon run` は install 済み package を対象にする。cache からの実行は未接続。
+- `addon run <name>` は installed を優先し、無ければ cache を解決する。
+  `name@version` の exact 指定、`name@latest` の latest 指定に対応する。
+  cache entry は実行前に digest / 署名 / trust / revoke / compat / 依存を再検証する。
 
 - `addon list` は install 済み package のうち `[addon]` を持つものだけを出す。
   出力: name / version / api / permissions / entry の platform 一覧。
 - `addon run` は次を順に検査する:
   1. package が `[addon]` を持つ（data package は拒否）
   2. `addon.api` が実装版（1）と一致
-  3. install 済み tree の digest / 署名 / trust / revoke / compat / 依存を再検証
+  3. installed または cache の tree を digest / 署名 / trust / revoke / compat / 依存で再検証
   4. `addon.entry` から実行 platform の entry を選ぶ（`any` を fallback）
   5. entry が package 内の通常ファイルであること（正規化・canonical 化）
   6. manifest の permission を超える method 呼び出しを `PERMISSION_DENIED` で拒否

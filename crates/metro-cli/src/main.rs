@@ -1731,34 +1731,87 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
             }
         }
     }
-    let name = name.ok_or_else(|| usage("addon run <name> [-- <args>...]"))?;
+    let target = name.ok_or_else(|| usage("addon run <name> [-- <args>...]"))?;
+    let (target_name, target_version) = match target.split_once('@') {
+        Some((name, version)) => (name.to_owned(), Some(version.to_owned())),
+        None => (target.clone(), None),
+    };
+    let version_filter = match target_version.as_deref() {
+        None | Some("latest") => None,
+        Some(version) => Some(version.to_owned()),
+    };
     let repo = global.open()?;
     let manager = repo.package_manager();
-    let view = manager.show(&name)?;
-    let addon = view
-        .manifest
+    let cache = AddonCache::with_default_size(repo.metro_dir());
+    let mut resolved: Option<(metro_package::Manifest, PathBuf, PackageVerification)> = None;
+
+    if let Some(record) = manager
+        .list()?
+        .into_iter()
+        .find(|record| record.name == target_name)
+    {
+        let matches = version_filter
+            .as_deref()
+            .map(|version| record.package.version == version)
+            .unwrap_or(true);
+        if matches {
+            let view = manager.show(&target_name)?;
+            let verification = manager.verify_installed(&target_name)?;
+            if !verification.ok() {
+                let issues = if verification.issues.is_empty() {
+                    "verification failed".to_owned()
+                } else {
+                    verification.issues.join("; ")
+                };
+                return Err(usage(format!("refusing to run {target_name}: {issues}")));
+            }
+            resolved = Some((view.manifest, view.path, verification));
+        }
+    }
+
+    if resolved.is_none() {
+        if let Some(cached) = cache.get(&target_name, version_filter.as_deref())? {
+            let extracted = manager.verify_extracted(
+                &cached.path,
+                &cached.entry.name,
+                &cached.entry.version,
+                &cached.entry.tar_digest,
+                &cached.entry.key_id,
+                &cached.entry.signature,
+            )?;
+            if !extracted.verification.ok() {
+                let issues = if extracted.verification.issues.is_empty() {
+                    "verification failed".to_owned()
+                } else {
+                    extracted.verification.issues.join("; ")
+                };
+                return Err(usage(format!(
+                    "refusing to run cached {target_name}: {issues}"
+                )));
+            }
+            cache.touch(&cached.entry.archive_digest)?;
+            resolved = Some((extracted.manifest, cached.path, extracted.verification));
+        }
+    }
+
+    let Some((manifest, package_dir, _verification)) = resolved else {
+        return Err(usage(format!(
+            "addon {target} is neither installed nor cached"
+        )));
+    };
+    let addon = manifest
         .addon
         .clone()
-        .ok_or_else(|| usage(format!("{name} is a data package, not an addon")))?;
+        .ok_or_else(|| usage(format!("{target_name} is a data package, not an addon")))?;
     if addon.api != addon::API_VERSION {
         return Err(usage(format!(
-            "{name} requires addon api {}, but metro implements {}",
+            "{target_name} requires addon api {}, but metro implements {}",
             addon.api,
             addon::API_VERSION
         )));
     }
-    let verification = manager.verify_installed(&name)?;
-    if !verification.ok() {
-        let issues = if verification.issues.is_empty() {
-            "verification failed".to_owned()
-        } else {
-            verification.issues.join("; ")
-        };
-        return Err(usage(format!("refusing to run {name}: {issues}")));
-    }
 
-    let package_dir = view
-        .path
+    let package_dir = package_dir
         .canonicalize()
         .map_err(|error| CliError::Addon(format!("package directory: {error}")))?;
     let platform = addon_platform();
@@ -1768,11 +1821,11 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .or_else(|| addon.entry.get("any"))
         .ok_or_else(|| {
             usage(format!(
-                "{name} has no entry for {platform} (available: {})",
+                "{target_name} has no entry for {platform} (available: {})",
                 addon.entry.keys().cloned().collect::<Vec<_>>().join(", ")
             ))
         })?;
-    let entry_file = view.path.join(entry);
+    let entry_file = package_dir.join(entry);
     let entry_file = if entry_file.is_absolute() {
         entry_file
     } else {
@@ -1833,13 +1886,13 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let outcome = outcome.map_err(|error| CliError::Addon(error.to_string()))?;
     if outcome.killed {
         return Err(CliError::Addon(format!(
-            "{name} did not exit within the shutdown timeout and was killed"
+            "{target_name} did not exit within the shutdown timeout and was killed"
         )));
     }
     if let Some(code) = outcome.exit_code {
         if code != 0 {
             return Err(CliError::Addon(format!(
-                "{name} exited with status {code}{}",
+                "{target_name} exited with status {code}{}",
                 if outcome.stderr.trim().is_empty() {
                     String::new()
                 } else {
@@ -1851,7 +1904,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
     if json {
         println!(
             "{{\"addon\":{},\"result\":{},\"killed\":{},\"exit_code\":{}}}",
-            json_string(&name),
+            json_string(&target_name),
             serde_json::to_string(&outcome.result).unwrap_or_else(|_| "null".to_owned()),
             outcome.killed,
             outcome
@@ -1862,7 +1915,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
     } else {
         println!(
             "{}: {}",
-            name,
+            target_name,
             serde_json::to_string(&outcome.result).unwrap_or_else(|_| "null".to_owned())
         );
     }

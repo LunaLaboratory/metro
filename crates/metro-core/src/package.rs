@@ -219,6 +219,13 @@ pub struct PackageVerification {
     pub issues: Vec<String>,
 }
 
+/// An extracted package tree verified against cache/registry metadata.
+#[derive(Clone, Debug)]
+pub struct ExtractedPackage {
+    pub manifest: Manifest,
+    pub verification: PackageVerification,
+}
+
 impl PackageVerification {
     pub fn ok(&self) -> bool {
         self.digest_valid
@@ -617,6 +624,113 @@ impl PackageManager {
             dependencies_ok: dependencies.iter().all(|check| check.ok) && cycle.is_none(),
             dependencies,
             issues,
+        })
+    }
+
+    /// Verify an extracted tree (cache or staging) against metadata recorded
+    /// by a previous archive verification. Dependencies are checked against
+    /// the current package registry.
+    pub fn verify_extracted(
+        &self,
+        path: &Path,
+        name: &str,
+        version: &str,
+        tar_digest: &str,
+        key_id: &str,
+        signature_hex: &str,
+    ) -> Result<ExtractedPackage, CoreError> {
+        validate_name(name).map_err(package_error)?;
+        let expected_version = Version::parse(version)
+            .map_err(|error| package_error(format!("{name}: version: {error}")))?
+            .to_string();
+        let registry = self.load_registry()?;
+        let keys = self.keys.list()?;
+        let (manifest, _tar, digest_hex) = read_installed_tree(path, &Limits::default())?;
+        let digest_valid = digest_hex == tar_digest;
+        let recorded_digest = parse_hex::<32>(tar_digest, "extracted digest")?;
+        let signature_bytes = parse_hex::<SIGNATURE_LEN>(signature_hex, "extracted signature")?;
+        let key_id_bytes = parse_hex::<8>(key_id, "extracted key id")?;
+        let signature = SignatureBlock::new(key_id_bytes, signature_bytes);
+        let key = keys.iter().find(|record| record.id == key_id).cloned();
+        let signature_valid = match &key {
+            Some(record) => metro_sign::verify(
+                &record.public,
+                &signing_message(&recorded_digest, &signature),
+                &signature.signature,
+            ),
+            None => false,
+        };
+        let compatible = manifest.accepts_metro(
+            &Version::parse(METRO_VERSION).unwrap_or_else(|_| Version::new(0, 0, 0)),
+        );
+        let (dependencies, cycle) = dependency_checks(&registry, &manifest, name, &keys);
+        let mut issues = Vec::new();
+        if !digest_valid {
+            issues.push("extracted files do not match the recorded digest".to_owned());
+        }
+        if manifest.package.name != name {
+            issues.push(format!(
+                "extracted manifest is for {}, not {name}",
+                manifest.package.name
+            ));
+        }
+        if manifest.package.version != expected_version {
+            issues.push(format!(
+                "extracted manifest is version {}, expected {}",
+                manifest.package.version, expected_version
+            ));
+        }
+        match &key {
+            None => issues.push(format!("unknown key {key_id}")),
+            Some(record) => {
+                if record.revoked {
+                    issues.push(format!("key {} is revoked", record.id));
+                }
+                if !record.trusted {
+                    issues.push(format!("key {} is not trusted", record.id));
+                }
+                if !signature_valid {
+                    issues.push(format!("signature does not verify with key {}", record.id));
+                }
+            }
+        }
+        if !compatible {
+            issues.push(format!(
+                "package requires metro {}, this metro is {METRO_VERSION}",
+                manifest.package.compat.metro
+            ));
+        }
+        for dependency in &dependencies {
+            if !dependency.ok {
+                issues.push(format!(
+                    "dependency {}: {}",
+                    dependency.name, dependency.message
+                ));
+            }
+        }
+        if let Some(cycle) = &cycle {
+            issues.push(format!("dependency cycle: {}", cycle.join(" -> ")));
+        }
+        Ok(ExtractedPackage {
+            manifest,
+            verification: PackageVerification {
+                name: name.to_owned(),
+                version: expected_version,
+                digest: digest_hex,
+                key_id: key_id.to_owned(),
+                owner: key
+                    .as_ref()
+                    .map(|record| record.owner.clone())
+                    .unwrap_or_default(),
+                digest_valid,
+                signature_valid,
+                key_trusted: key.as_ref().map(|record| record.trusted).unwrap_or(false),
+                key_revoked: key.as_ref().map(|record| record.revoked).unwrap_or(false),
+                compatible,
+                dependencies_ok: dependencies.iter().all(|check| check.ok) && cycle.is_none(),
+                dependencies,
+                issues,
+            },
         })
     }
 
@@ -1662,6 +1776,54 @@ mod tests {
         assert!(verdict.key_revoked);
         assert!(!verdict.ok());
         assert!(verdict.issues.iter().any(|issue| issue.contains("revoked")));
+    }
+
+    #[test]
+    fn verify_extracted_matches_installed_tree() {
+        let fixture = fixture();
+        let bytes = archive(
+            &fixture.key,
+            &manifest_text("demo", "1.0.0", &[], ""),
+            &[("a.txt", b"one")],
+        );
+        install_bytes(&fixture, "demo.mpkg", &bytes, &InstallOptions::default()).unwrap();
+        let entry = fixture
+            .manager
+            .load_registry()
+            .unwrap()
+            .packages
+            .get("demo")
+            .cloned()
+            .unwrap();
+        let dir = fixture.manager.package_dir("demo", "1.0.0").unwrap();
+        let extracted = fixture
+            .manager
+            .verify_extracted(
+                &dir,
+                "demo",
+                "1.0.0",
+                &entry.digest,
+                &entry.key_id,
+                &entry.signature,
+            )
+            .unwrap();
+        assert!(extracted.verification.ok());
+        assert_eq!(extracted.manifest.package.name, "demo");
+
+        fs::write(dir.join("a.txt"), b"tampered").unwrap();
+        let extracted = fixture
+            .manager
+            .verify_extracted(
+                &dir,
+                "demo",
+                "1.0.0",
+                &entry.digest,
+                &entry.key_id,
+                &entry.signature,
+            )
+            .unwrap();
+        assert!(!extracted.verification.digest_valid);
+        assert!(!extracted.verification.ok());
     }
 
     #[test]

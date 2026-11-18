@@ -1395,6 +1395,22 @@ rl.on("line", (line) => {
         &envs,
     );
     assert!(built.status.success(), "{}", stderr(&built));
+
+    // Without an install, `addon run` must fall back to the verified cache.
+    let cached = metro_env(
+        &dir,
+        &["addon", "cache", "load", archive.to_str().unwrap()],
+        &envs,
+    );
+    assert!(cached.status.success(), "{}", stderr(&cached));
+    let cached_run = metro_env(&dir, &["addon", "run", "smoke-addon", "--json"], &envs);
+    assert!(cached_run.status.success(), "{}", stderr(&cached_run));
+    assert!(
+        stdout(&cached_run).contains("\"ok\":true"),
+        "{}",
+        stdout(&cached_run)
+    );
+
     let installed = metro_env(&dir, &["pkg", "install", archive.to_str().unwrap()], &envs);
     assert!(installed.status.success(), "{}", stderr(&installed));
 

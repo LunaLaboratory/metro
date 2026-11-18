@@ -46,8 +46,9 @@ pub use index::{Index, IndexEntry};
 pub use line::{LineMeta, LineStore};
 pub use metro_storage::profile;
 pub use package::{
-    BuiltPackage, InstallOptions, InstallOutcome, InstalledPackage, InstalledPackageRecord,
-    InstalledPackageView, PackageManager, PackageRegistry, PackageVerification,
+    BuiltPackage, ExtractedPackage, InstallOptions, InstallOutcome, InstalledPackage,
+    InstalledPackageRecord, InstalledPackageView, PackageManager, PackageRegistry,
+    PackageVerification,
 };
 pub use pin::{PinEntry, PinStore};
 pub use reachability::{Reachability, ReachabilityError, Root, RootKind, Roots};
