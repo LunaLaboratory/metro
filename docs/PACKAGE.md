@@ -234,6 +234,7 @@ RPC は 1 行 1 JSON:
 |---|---|
 | manifest 形式 | `manifest = 1`（read-only）/ `manifest = 2`（capability）。未知は拒否 |
 | addon API | `addon.api = 1`（read-only、凍結）/ `api = 2`（capability、D32） |
+| RPC | Timetable v0.1（共通）/ MetroAPI v1（read-only）/ MetroAPI v2（write） |
 | metro 本体 | `package.compat.metro` の semver range。範囲外は install 時に拒否 |
 | package format | `.maps` version（フッターの前）を将来追加。v1 は tar + 署名 |
 

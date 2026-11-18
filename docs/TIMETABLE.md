@@ -19,8 +19,14 @@ Timetable と MetroAPI のバージョンは独立。
 
 ```text
 Timetable: timetable/0.1
-MetroAPI: 1
+MetroAPI: 1 / 2
 ```
+
+- MetroAPI v2（write）も **Timetable v0.1 のまま**使う。envelope / ID / JSONL は変えない。
+- `addon.api = 2` は `METRO_ADDON_API=2` で起動する。
+- `repo.apply` のような長い処理は、SDK が `addon.progress phase:"running"` を
+  10 秒以内ごとに送り、`addon.run` の 30 秒 deadline を延長する。
+- Timetable v0.2 は作らない。
 
 ## 2. Timetable v0.1
 

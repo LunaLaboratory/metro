@@ -383,8 +383,10 @@ metro addon cache reflash <name[@version|@latest]> [--json]
   4. `addon.entry` から実行 platform の entry を選ぶ（`any` を fallback）
   5. entry が package 内の通常ファイルであること（正規化・canonical 化）
   6. manifest の permission を超える method 呼び出しを `PERMISSION_DENIED` で拒否
-- 実行環境: 作業ディレクトリは空の一時ディレクトリ、環境変数は `METRO_ADDON_API` /
-  `METRO_ADDON_PROTOCOL` / `METRO_REPO_ROOT` と OS の最小変数のみ。`PATH` は渡さない。
+- 実行環境: 作業ディレクトリは空の一時ディレクトリ、環境変数は `METRO_ADDON_API`
+  （`1` / `2`）/ `METRO_ADDON_PROTOCOL` / `METRO_REPO_ROOT` / `METRO_ADDON_CAPABILITIES`
+  （grant 済みのみ、comma-separated）/ `METRO_ADDON_STAGING`（write 時のみ）と OS の最小変数のみ。
+  `PATH` は渡さない。
 - `runtime = "exec"`: entry を直接起動。Unix では実行ビットを付ける。
 - `runtime = "node"`: Metro が device config の `node.path`、`METRO_NODE`、`PATH` の順で
   `node` を解決して entry を起動する。設定パスが無効なら PATH へ fallback しない。

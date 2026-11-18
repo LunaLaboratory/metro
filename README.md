@@ -18,7 +18,7 @@ v0.1 のローカル最小核は実装済みです。`metro-format` の object e
 - `crates/metro-test-support`: crash/failure test support（dev only）
 - `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
 - `addon/` / `package/`: v0.2 以降の設計メモ（P1-P4 実装済み、daemon は v0.4）
-- `sdk/`: `@neko-makura/metro-addon-sdk`（TypeScript、Timetable v0.1 / MetroAPI v1 クライアント）
+- `sdk/`: `@neko-makura/metro-addon-sdk`（TypeScript、Timetable v0.1 / MetroAPI v1・v2 クライアント）
 
 ## ドキュメント
 
@@ -63,6 +63,7 @@ v0.1 の規範:
 - `docs/DURABILITY-UNSAFE.md`: durability unsafe の設定・CLI・警告仕様
 - `docs/READ-PATH-PERF.md`: status / diff / fsck の最適化仕様
 - `docs/METRO-API.md`: Addon 向け MetroAPI v1（読み取り専用、v1 凍結）
+- `docs/METRO-API-V2.md`: Addon 向け MetroAPI v2（write / capability、v2）
 - `docs/TIMETABLE.md`: Addon との stdio 双方向 RPC（Timetable v0.1、凍結）
 - `docs/bench/2026-11-10-pack.md`: loose vs packed の fsck / commit / storage
 - `docs/bench/2026-11-11-prune-packed.md`: `gc --prune-packed` 後の実運用状態の計測

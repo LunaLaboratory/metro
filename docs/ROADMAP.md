@@ -249,7 +249,7 @@
 #### v0.3 最適化 / VRW（D30–D33、2026-11-19 決定）
 
 機能追加を止め、write path の最適化と拡張性を先に固める。詳細は `docs/VRW.md` /
-`docs/VRW-API.md` / `docs/ADDON-V2.md` / `docs/OFFICIAL-TRUST.md` /
+`docs/VRW-API.md` / `docs/ADDON-V2.md` / `docs/METRO-API-V2.md` / `docs/OFFICIAL-TRUST.md` /
 `docs/DURABILITY-UNSAFE.md` / `docs/READ-PATH-PERF.md`。
 
 | フェーズ | 内容 | 完了条件 |

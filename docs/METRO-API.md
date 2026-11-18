@@ -4,6 +4,7 @@
 - 対象: Addon が Metro に呼び出す読み取り専用 API
 - Transport: Timetable v0.1（JSONL / stdio）
 - 関連: `docs/PACKAGE.md`（D23） / `.maps` / `@neko-makura/metro-addon-sdk`
+- write / capability は **MetroAPI v2**（`docs/METRO-API-V2.md`）。v1 は凍結のまま。
 
 ---
 

@@ -5,6 +5,7 @@
 - 詳細仕様:
   - `docs/VRW-API.md`（D33 の型・lock・path）
   - `docs/ADDON-V2.md`（D32 の manifest / grant / CLI）
+  - `docs/METRO-API-V2.md`（D32 の write RPC / MetroAPI v2）
   - `docs/OFFICIAL-TRUST.md`（D31 の official key / allowlist）
   - `docs/DURABILITY-UNSAFE.md`（D30 の config / CLI / 警告）
   - `docs/READ-PATH-PERF.md`（status / diff / fsck の最適化）
@@ -335,8 +336,8 @@ mode = "critical"   # default
 - `manifest = 2` / `api = 2`: capability 対応。
 - `api = 2` では `permissions` を使わず、`[addon.capabilities]` を正とする。
   `permissions` との併記は manifest 検証エラー。
-- MetroAPI v1 は凍結。write は **MetroWriteAPI v1** として別仕様。
-- Timetable v0.1 の wire format は変えない。method 名だけ追加する。
+- MetroAPI v1 は凍結。write は **MetroAPI v2** として追加する（`docs/METRO-API-V2.md`）。
+- Timetable v0.1 の wire format は変えない。write method と SDK の heartbeat だけ追加する。
 
 ```toml
 manifest = 2

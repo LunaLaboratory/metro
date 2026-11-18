@@ -1,17 +1,17 @@
 # Addon manifest v2 / capability / grant 仕様（D32）
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
-- 関連: `VRW.md` §7、`VRW-API.md`、`OFFICIAL-TRUST.md`、`PACKAGE.md`
+- 関連: `VRW.md` §7、`VRW-API.md`、`OFFICIAL-TRUST.md`、`METRO-API-V2.md`、`PACKAGE.md`
 - 目的: `manifest = 2` / `api = 2` の schema、grant、CLI UX、`repo.apply` を実装可能な粒度で固定する。
 
 ---
 
 ## 1. 版の関係
 
-| manifest | addon.api | 権限表現 | 状態 |
-|---|---|---|---|
-| `1` | `1` | `permissions = [...]` | 凍結。read-only |
-| `2` | `2` | `[addon.capabilities] allow = [...]` | 新規 |
+| manifest | addon.api | 権限表現 | RPC | 状態 |
+|---|---|---|---|---|
+| `1` | `1` | `permissions = [...]` | MetroAPI v1 / Timetable v0.1 | 凍結。read-only |
+| `2` | `2` | `[addon.capabilities] allow = [...]` | MetroAPI v2 / Timetable v0.1 | 新規 |
 
 - `manifest = 2` で `permissions` を書いた場合は **検証エラー**。
 - `manifest = 1` で `[addon.capabilities]` を書いた場合は **検証エラー**。

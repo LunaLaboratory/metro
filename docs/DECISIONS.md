@@ -365,6 +365,9 @@
 - **決定**:
   - `manifest = 1` / `api = 1` は read-only のまま凍結。
     `manifest = 2` / `api = 2` で capability を宣言できる。
+  - `api = 2` の RPC は **MetroAPI v2**（`docs/METRO-API-V2.md`）。
+    Timetable は v0.1 のまま。長い `repo.apply` は
+    `addon.progress phase:"running"` で 30 秒 deadline を延長する。
   - `api = 2` では `permissions` を使わず、`[addon.capabilities]` を正とする。
     併記は manifest 検証エラー。
   - capability: `worktree.write` / `worktree.delete` / `repo.stage` / `repo.commit`。
