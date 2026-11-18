@@ -53,7 +53,7 @@
 
 ## 3. 実行方法
 
-10 の spec がある（CI は remote CLI 無効化中につき `v0.3-remote` を除く 9 spec、**1,918 チェック**）。
+11 の spec がある（CI は remote CLI 無効化中につき `v0.3-remote` を除く 10 spec、**1,965 チェック**）。
 
 | spec | チェック | 点 | 合格ライン | 用途 |
 |---|---:|---:|---:|---|
@@ -66,7 +66,8 @@
 | `v0.3-remote` | 29 | 100 | 90 | fetch / push / pull / clone（CLI 無効化中は CI 対象外） |
 | `v0.3-reset` | 24 | 100 | 90 | `reset --hard` と crash 復旧 |
 | `v0.3-view` | 39 | 100 | 90 | sparse view / pinned |
-| `v0.3-package` | 55 | 100 | 90 | 署名済み `.mpkg` の install / trust / 依存 / registry |
+| `v0.3-package` | 55 | 100 | 90 | 署名済み `.maps` の install / trust / 依存 / registry |
+| `v0.3-addon` | 47 | 100 | 90 | addon run / Timetable / MetroAPI / cache / worktree guard |
 
 **満点は人為的に作らない。** 予約枠・上限・到達不能な検査は置かない。extreme は
 「正しい実装なら通るが、雑な実装は確実に落ちる」検査だけで構成し、参照実装は

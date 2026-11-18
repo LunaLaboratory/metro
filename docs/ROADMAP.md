@@ -37,7 +37,7 @@
 | ID | 課題 | 優先 |
 |---|---|---|
 | R1 | VM 電源断は QEMU + Ubuntu 24.04 でランダム 50 + 境界別 50 を完了（fsck 0 / untracked 消失 0） | 完了 |
-| R2 | WSL2 Ubuntu x86_64 の CI は実装・実行済み（ARM64 は対象外） | 完了 |
+| R2 | WSL2 Ubuntu x86_64 の CI は実装・実行済み（ARM64 はリリース前の release gate のみ、D27） | 完了 |
 | R3 | `objects/<xx>/` 新規作成時の親ディレクトリ fsync がない（M8） | 完了 |
 | R4 | 非 UTF-8 argv は `args_os` + `UnsupportedPathEncoding` で拒否（M9） | 完了 |
 | R5 | fault hook の production 混入 | v0.1.x は CI 検査で防止（D5）。v0.2 で crate 分離 | 完了（v0.1.x） |
@@ -283,7 +283,7 @@
 
 - format v1 freeze（object / tree / index / ref / config / Mount / chunklist / signature）
 - アップグレード・マイグレーション手順
-- サポート宣言: Windows 11 NTFS + WSL2 Ubuntu x86_64（ext4）。ARM64 は対象外
+- サポート宣言: Windows 11 NTFS + WSL2 Ubuntu x86_64（ext4）。ARM64 は release gate のみ（D27）
 - 電源断（VM）・fuzz・malicious repo の継続試験
 - 100k files / 10 GB の性能保証（WSL ext4 を含む）
 - バックアップ / 復元手順

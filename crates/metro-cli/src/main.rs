@@ -1354,12 +1354,12 @@ fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
     })?;
     let rest = &args[1..];
     match action.as_str() {
-        "build" => cmd_pkg_build(global, rest),
-        "install" => cmd_pkg_install(global, rest),
+        "build" => cmd_addon_build(global, rest),
+        "install" => cmd_addon_install(global, rest),
         "list" | "ls" => cmd_addon_list(global, rest),
-        "show" => cmd_pkg_show(global, rest),
-        "verify" => cmd_pkg_verify(global, rest),
-        "remove" | "rm" => cmd_pkg_remove(global, rest),
+        "show" => cmd_addon_show(global, rest),
+        "verify" => cmd_addon_verify(global, rest),
+        "remove" | "rm" => cmd_addon_remove(global, rest),
         "run" => cmd_addon_run(global, rest),
         "cache" => cmd_addon_cache(global, rest),
         other => Err(usage(format!("unknown addon action: {other}"))),
@@ -2149,7 +2149,7 @@ fn addon_workdir() -> Result<PathBuf, CliError> {
     Ok(path)
 }
 
-fn cmd_pkg_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
+fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut path: Option<String> = None;
     let mut json = global.json;
     let mut update = false;
@@ -2213,7 +2213,7 @@ fn cmd_pkg_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
     Ok(EXIT_OK)
 }
 
-fn cmd_pkg_build(global: &Global, args: &[String]) -> Result<u8, CliError> {
+fn cmd_addon_build(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut source: Option<String> = None;
     let mut key: Option<String> = None;
     let mut output: Option<String> = None;
@@ -2279,7 +2279,7 @@ fn cmd_pkg_build(global: &Global, args: &[String]) -> Result<u8, CliError> {
     Ok(EXIT_OK)
 }
 
-fn cmd_pkg_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
+fn cmd_addon_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut name: Option<String> = None;
     let mut json = global.json;
     for arg in args {
@@ -2345,7 +2345,7 @@ fn cmd_pkg_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
     Ok(EXIT_OK)
 }
 
-fn cmd_pkg_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
+fn cmd_addon_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut target: Option<String> = None;
     let mut json = global.json;
     for arg in args {
@@ -2385,7 +2385,7 @@ fn cmd_pkg_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
 }
 
-fn cmd_pkg_remove(global: &Global, args: &[String]) -> Result<u8, CliError> {
+fn cmd_addon_remove(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut name: Option<String> = None;
     let mut json = global.json;
     let mut force = false;

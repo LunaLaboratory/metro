@@ -31,7 +31,7 @@
 - 拡張子 `.maps`。中身は **決定的な tar** + 署名フッター。
   - data package: `[addon]` を持たない `.maps`
   - addon: `[addon]` を持つ `.maps`
-  - `.mpkg` は P2 互換の読み取り alias として当面受理する。
+- `.maps` 以外の拡張子は受理しない。
 - 圧縮は初期実装では行わない（zstd は後で追加可能）。
 - tar は metro 独自の canonical writer / reader（`crates/metro-package/src/tar.rs`）で扱う。
   OS の tar 実装には依存しない。

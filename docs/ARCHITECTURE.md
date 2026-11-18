@@ -57,7 +57,7 @@ metro-format ─────────┘
 4. `metro-core` の fsck / 状態ベース crash test / fault injection（完了）
 5. `metro-cli` の全 v0.1 コマンド（完了）
 6. status / log / diff / show / checkout / reset（完了）
-7. 実プロセス kill（完了）/ VM 電源断 / WSL2 Ubuntu x86_64 検証（未。ARM64 は対象外）
+7. 実プロセス kill（完了）/ VM 電源断 / WSL2 Ubuntu x86_64 検証（未。ARM64 はリリース前の cross/native build と RPi4 smoke のみ、D27）
 
 ## 5. 禁止事項
 

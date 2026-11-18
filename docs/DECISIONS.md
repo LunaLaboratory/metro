@@ -12,7 +12,7 @@
 | ID | 決定 | 影響 |
 |---|---|---|
 | A1 | **電源断試験は VM のみ**。物理機の電源断は行わない | 試験環境は Hyper-V / VirtualBox / QEMU のいずれか。実ストレージのファームウェア依存は対象外 |
-| A2 | **ARM64 は対象外**。v0.1〜v1.0 のサポート宣言・CI ゲートから外す | RPi4 / Apple Silicon は非サポート。必要になった時点で別マイルストーン |
+| A2 | **ARM64 は通常サポート/CI ゲートの対象外**（D27 で RPi4 release gate のみ追加） | RPi4 / Apple Silicon は通常サポート外。リリース前に aarch64 build + RPi4 smoke を行う |
 | A3 | **Linux は WSL2 Ubuntu x86_64 のみ**。ネイティブ Linux はゲートしない | CI は Windows 11 NTFS + WSL2 Ubuntu（ext4）の 2 環境。`/mnt/c` `/mnt/d` は 9p のため対象外 |
 | A4 | Git の wire / storage / index 互換は非ゴール | 独自 format を維持 |
 | A5 | v0.1 は single writer / multiple reader | 並列 write は writer lock で直列化。並列 commit の失敗は retryable |
@@ -214,7 +214,7 @@
     ref / lock を addon に渡さない。
   - 初期権限は **read-only**（`repo.read` / `worktree.read`）で default deny。
     `.metro` 内部・秘密鍵・trust・audit・store の生ファイルは RPC で公開しない。
-  - 配布は **`.mpkg`**（決定的 tar + Ed25519 署名）。署名は tar digest とフッター
+  - 配布は **`.maps`**（決定的 tar + Ed25519 署名）。署名は tar digest とフッター
     （version / alg / key id）を含む。展開前にパス安全性・重複・symlink/特殊ファイル・
     上限を検査し、署名検証前に実行・展開しない。
   - 署名は必須。**信頼は手動**（既存の `key trust` / `revoke`）。未知・失効鍵は拒否。
@@ -222,7 +222,7 @@
   - 互換性は manifest 版・addon API 版（api=1 を凍結）・metro semver の三段階。
     依存は検査のみ（存在・版・信頼・循環）。未解決は install / run を拒否。
   - 自動フックは初期実装なし（`addon run` のみ）。
-- 実装順: v0.2 の `remove` / orphan 検出を片付けた後、P1（manifest と `.mpkg`）→ P5。
+- 実装順: v0.2 の `remove` / orphan 検出を片付けた後、P1（manifest と `.maps`）→ P5。
 
 ### D24. branchline / sideline の remove と orphan 検出（決定済み 2026-11-16）
 
@@ -325,6 +325,7 @@
   - CI は 22 と最新 LTS（24）で確認する。26 はリリース後に追加を検討する。
   - `package.json` の `engines` は `>=22 <27`。
   - Node の場所は device config の `node.path`、`METRO_NODE`、`PATH` の順で解決する（D23 / PACKAGE §11.7）。
+  - 2026-11-19: Node 22.14.0 と 24.22.3 で `v0.3-addon` 47/47、full CI は 24.22.3 で green。
 
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 

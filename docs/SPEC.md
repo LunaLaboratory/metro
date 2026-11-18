@@ -8,7 +8,7 @@
 
 > **v0.1 再設計**: v0.1 の規範は `FORMAT.md` / `STORAGE.md` / `TRANSACTIONS.md` / `RECOVERY.md` / `COMMANDS.md`。本書はプロダクト構想と v0.2 以降の設計であり、v0.1 の wire format・永続化・transaction・CLI を再定義しない。v0.1 の実装範囲は `COMMANDS.md` §1。
 >
-> **サポート対象（2026-11-04 決議）**: Windows 11 NTFS と WSL2 Ubuntu x86_64（ext4）のみ。ARM64 は対象外。電源断試験は VM のみ。詳細は `DECISIONS.md`。
+> **サポート対象（2026-11-04 決議、2026-11-19 D27 更新）**: Windows 11 NTFS と WSL2 Ubuntu x86_64（ext4）のみ。ARM64 は通常サポート外だが、リリース前に aarch64 build と RPi4 smoke を行う。電源断試験は VM のみ。詳細は `DECISIONS.md`。
 
 ---
 

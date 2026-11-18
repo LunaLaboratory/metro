@@ -12,6 +12,7 @@ sh scripts/ci.sh
 
 - 10 spec / 1,965 チェックが strict で green であること。
 - Node 22 以上が必要（`v0.3-addon`）。22 未満は CI が起動時に拒否する。
+  2026-11-19 は Node 22.14.0 と 24.22.3 で確認済み。
 - `cargo-deny` / `cargo-audit` も green であること。
 
 ## 2. ARM64 ビルド確認（D27）

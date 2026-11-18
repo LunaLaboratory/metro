@@ -54,6 +54,7 @@ nightly（任意）: WSL cron / Windows タスク
   `METRO_CROSS=1 sh scripts/ci.sh`（cross gcc 必要）で実行する。手順は `docs/RELEASE.md`。
 - 検証実績（2026-11-19）: この環境で `scripts/ci.sh` が rc=0。10 spec（263 / 734 / 526 / 58 /
   182 / 37 / 24 / 39 / 55 / 47 = 1,965）、cargo-deny 全項目 ok、cargo-audit 0 件。
+  Node 22.14.0 と Node 24.22.3 の両方で `v0.3-addon` 47/47、full CI は 24.22.3 で green。
   `v0.3-remote` は CLI 無効化中で対象外。
 - nightly の smoke（2,000 files / 1 run）も `nightly-bench.sh` で完走を確認。
 

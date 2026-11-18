@@ -231,7 +231,7 @@
 | fsck / 状態 crash test / fault injection | OK | |
 | 実プロセス kill | OK | `tests/process_crash.rs` |
 | 電源断 | OK | QEMU + Ubuntu 24.04（`cache=unsafe`）でランダム 50 + 境界別 50 サイクル。全 100 サイクルで `fsck` 0、untracked sentinel 消失 0。`docs/VM-POWERLOSS.md` |
-| Linux / ARM64 実機 | PARTIAL | WSL2 Ubuntu x86_64 は全テスト通過。ARM64 は対象外（A2/A3） |
+| Linux / ARM64 実機 | PARTIAL | WSL2 Ubuntu x86_64 は全テスト通過。ARM64 は RPi4 で native release build + addon smoke が green（2026-11-19、D27）。通常 CI は x86_64 のみ |
 | 10 万ファイル性能 | PARTIAL | 100k cold（3 回中央値）: add 55.9 s（16w）/ 107.7 s（4w）、commit 0.73 s（pack 後）/ 2.9 s（loose）、status 1.7 s、fsck 1.56 s（pack 後）/ 15.5 s（loose）、`gc --pack` 3.30 s、`gc --prune-packed` 1.12 s。`docs/bench/2026-11-09-parallel-add.md` / `2026-11-11-prune-packed.md` / `2026-11-11-pack-build.md` |
 | malicious repo fuzz | PARTIAL | `metro-fuzz` で object / index / ref の decode を 1M 回（CI も 1M）。repo 全体（fsck / checkout / add の悪性入力）は v0.2 |
 
@@ -263,7 +263,7 @@ v0.1 の主要経路（init → add → commit → status → log → diff → s
 残る不足:
 
 1. **電源断 / ディスクキャッシュ消失**: QEMU + Ubuntu 24.04 でランダム 50 + 境界別 50 サイクルを完了（全 `fsck` 0）。`cache=unsafe` は近似であり、ハードウェア電源断そのものではない。
-2. **Linux**: WSL2 Ubuntu x86_64（ext4）は全テスト通過。ARM64 は対象外（A2/A3）。
+2. **Linux**: WSL2 Ubuntu x86_64（ext4）は全テスト通過。ARM64 は RPi4 で native build + addon smoke を確認済み（D27）。通常 CI は x86_64 のみ。
 3. **性能**: 10k files は D4 達成（status 0.95 s / commit 0.67 s on Windows、0.15 s / 0.53 s on WSL）。100k と初回 `add .` の改善は未対応。
 4. **Windows の細部**: long path (`\\?\`)、`ReplaceFileW` のメタデータ、directory fsync の保証。
 5. **file_id / stat cache**: 常にゼロで、racy 判定なし。
