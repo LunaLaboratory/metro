@@ -1,0 +1,322 @@
+# metro-vrw API 仕様（D33）
+
+- 状態: **仕様決定済み（2026-11-19）。実装前**
+- 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
+- 目的: `metro-vrw` の型・lock・path・transaction を実装可能な粒度で固定する。
+
+---
+
+## 1. crate と依存
+
+```text
+crates/metro-vrw
+  src/lib.rs
+  src/actor.rs      Actor / AddonIdentity
+  src/policy.rs     Durability / Policy
+  src/scope.rs      Scope
+  src/tx.rs         Tx / primitives
+  src/path.rs       RelPath / RepoPath / WritePath
+  src/backend.rs    Backend
+  src/lock.rs       lock 階層
+  src/staging.rs    addon staging
+  src/audit.rs      repo audit
+```
+
+依存方向:
+
+```text
+metro-core -> metro-vrw -> metro-storage -> metro-format -> metro-domain
+```
+
+- `metro-vrw` は `metro-core` に依存しない。
+- `metro-storage` は `metro-vrw` に依存しない。
+- `metro-core` は repo / worktree の write に `std::fs` を使わない。
+
+---
+
+## 2. 基本型
+
+```rust
+pub struct Vrw { /* repo root, policy, backend */ }
+
+pub struct AddonIdentity {
+    pub name: String,
+    pub version: String,
+    pub digest: String,
+    pub key_id: String,
+    pub session: String,
+}
+
+pub enum Actor {
+    Core,
+    Cli,
+    Addon(AddonIdentity),
+}
+
+pub enum Scope {
+    Line(LineId),
+    Repo,
+}
+
+pub enum Durability {
+    Critical,
+    Unsafe,
+}
+
+pub struct Policy {
+    pub durability: Durability,
+}
+
+pub enum VrwError {
+    Storage(metro_storage::StorageError),
+    PathDenied(String),
+    CapabilityDenied(String),
+    LockBusy,
+    Conflict(String),
+    Staging(String),
+    Audit(String),
+    Other(String),
+}
+```
+
+- `metro-vrw` は `metro-core` に依存しないため、独自の `VrwError` を持つ。
+- `metro-core` は `CoreError::Vrw(VrwError)` を追加し、`From<VrwError>` で写像する。
+- core の closure 内では `From<CoreError> for VrwError` を使えるよう、core 側で実装する。
+- `VrwError::Storage(StorageError::LockBusy)` は retryable。
+
+- `Actor::Core` は capability 検査を bypass するが、path / lock / audit / durability は通す。
+- `Actor::Cli` は core と同じ権限。audit に actor を残す。
+- `Actor::Addon` は grant を検査する。addon RPC 層でも同じ検査を行う。
+
+---
+
+## 3. transaction
+
+```rust
+impl Vrw {
+    pub fn open(repo: &Path, policy: Policy) -> Result<Self, VrwError>;
+
+    pub fn transaction<T>(
+        &self,
+        scope: Scope,
+        actor: Actor,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T, VrwError>,
+    ) -> Result<T, VrwError>;
+}
+```
+
+- `Tx` は transaction の外に持ち出せない。
+- `transaction` は scope に応じた lock を取り、成功時に audit を flush する。
+- 失敗時は `Tx` の Drop で lock を解放する。write の rollback は行わない。
+- `REPO_BUSY` は retryable。
+
+### 3.1 Tx
+
+```rust
+pub struct Tx<'a> { /* lock guard, backend, audit buffer */ }
+
+impl Tx<'_> {
+    // read（transaction 内の一貫性用）
+    pub fn read_index(&self) -> Result<Index, VrwError>;
+    pub fn read_index_next(&self) -> Result<Option<Index>, VrwError>;
+    pub fn read_object(&self, id: ObjectId) -> Result<Object, VrwError>;
+    pub fn object_type(&self, id: ObjectId) -> Result<ObjectType, VrwError>;
+    pub fn head(&self, line: LineId) -> Result<Option<ObjectId>, VrwError>;
+
+    // object
+    pub fn write_objects(&mut self, objects: &[Object]) -> Result<Vec<ObjectId>, VrwError>;
+
+    // index / ref
+    pub fn write_index_next(&mut self, index: &Index) -> Result<(), VrwError>;
+    pub fn cas_ref(
+        &mut self,
+        name: &str,
+        expected: Option<ObjectId>,
+        next: ObjectId,
+    ) -> Result<(), VrwError>;
+    pub fn commit_index(&mut self) -> Result<(), VrwError>;
+
+    // worktree
+    pub fn apply_worktree(&mut self, changes: &[WorktreeChange]) -> Result<(), VrwError>;
+    pub fn remove_worktree(&mut self, path: RelPath) -> Result<(), VrwError>;
+
+    // repo file
+    pub fn write_repo_file(&mut self, path: RepoPath, bytes: &[u8]) -> Result<(), VrwError>;
+    pub fn remove_repo_file(&mut self, path: RepoPath) -> Result<(), VrwError>;
+    pub fn mkdir_repo(&mut self, path: RepoPath) -> Result<(), VrwError>;
+    pub fn chmod(&mut self, path: WritePath, mode: u32) -> Result<(), VrwError>;
+
+    // audit
+    pub fn audit(&mut self, action: &str, detail: &str) -> Result<(), VrwError>;
+}
+```
+
+- `write_index_next` は `index.next` を書く。
+- `cas_ref` は ref 更新の commit point。
+- `commit_index` は `index.next` を `index` に置き換える。
+- commit の順序は `write_index_next` → `cas_ref` → `commit_index`。
+- `write_objects` は内容 hash を計算し、既存 object の再検証はしない（critical でも既存 object は信頼する）。
+- `apply_worktree` は per-file temp + rename。dir fsync は durability に従う。
+
+---
+
+## 4. path 型
+
+```rust
+pub struct RelPath(String);   // worktree 相対、'/'-区切り
+pub struct RepoPath(String);  // metro_dir 相対、'/'-区切り
+
+pub enum WritePath {
+    Worktree(RelPath),
+    Repo(RepoPath),
+}
+
+pub enum WorktreeChange {
+    Put { path: RelPath, bytes: Vec<u8> },
+    Delete { path: RelPath },
+    Rename { from: RelPath, to: RelPath },
+}
+```
+
+### 4.1 共通検証
+
+- UTF-8、NUL 禁止、空禁止。
+- 絶対パス禁止、`..` 禁止、`.` 禁止。
+- Windows 予約名（`CON`, `NUL`, `COM1` など）禁止。
+- 255 バイト上限（`max_path_bytes` に従う）。
+- symlink / reparse point を辿らない。
+
+### 4.2 RepoPath 許可リスト
+
+`Actor::Core` のみ。`write_repo_file` / `remove_repo_file` / `mkdir_repo` で使う。
+
+| prefix | 用途 | 備考 |
+|---|---|---|
+| `refs/` | ref / tag | `cas_ref` を優先 |
+| `index`, `index.next` | index | `write_index_next` / `commit_index` を優先 |
+| `config.toml` | repo config | 形式検証は core |
+| `line.toml`, `current` | line registry | repo lock |
+| `views/`, `view` | view | repo lock |
+| `pins.toml` | pin | repo lock |
+| `branchline.toml`, `sideline.toml` | sideline registry | repo lock |
+| `remotes.toml`, `merge.toml` | remote / merge state | repo lock |
+| `audit/` | audit | VRW の `audit()` を優先 |
+| `packages/` | addon package registry / tree | core / CLI のみ |
+| `cache/addons/` | addon cache | core / CLI のみ |
+| `keys/` | key trust / owners / policy | core / CLI のみ |
+| `packs/` | pack / index publish | core のみ。常に critical |
+
+- `objects/` は `write_objects` 専用。`write_repo_file` では許可しない。
+- `locks/` は lock 実装専用。`write_repo_file` では許可しない。
+- `tmp/` は VRW 内部専用。
+- `.maps` build の出力は `metro_dir` の外なので対象外。
+
+### 4.3 禁止
+
+- `.metro` 配下を `Worktree` path として扱うこと。
+- `RepoPath` に `objects/` / `locks/` / `tmp/` を指定すること。
+- addon が `Repo` path を書くこと（`Actor::Addon` は常に拒否）。
+- addon が `worktree.write` なしに `Put` / `Rename` を行うこと。
+- addon が `worktree.delete` なしに `Delete` を行うこと。
+
+---
+
+## 5. lock 階層
+
+### 5.1 順序
+
+```text
+repo-wide
+  → line
+    → nested repo
+      → packs
+```
+
+- 逆順取得は禁止。
+- 同一プロセス内でも lock を再取得しない。
+- `Scope::Line` は line lock のみ。`Scope::Repo` は repo-wide lock。
+- `gc` / pack / prune / compact / line registry / view / pin は `Scope::Repo`。
+- `add` / `commit` / `checkout` / `merge` / `reset` は `Scope::Line`。
+- `addon repo.apply` は run 時に pin した line の `Scope::Line`。
+- sideline / branchline は `Scope::Repo` + nested の `Vrw`。nested は親 lock の後に取る。
+
+### 5.2 pack shared lock
+
+- `metro-storage` の `ObjectReader` が `packs.lock` の shared lock を所有する。
+- `metro-vrw` は reader を借りる。独自の `ObjectStore` / pack cache を持たない。
+- `gc` の exclusive lock は、同一プロセス内の reader を drop してから取る。
+- exclusive 取得中は新しい reader を作らない。
+- `Tx` は pack の shared lock を保持しない。pack を読む必要がある場合は reader を明示的に渡す。
+
+### 5.3 失敗時
+
+- lock timeout は `StorageError::LockBusy`（retryable）。
+- lock 取得後の再検証で変化を検出した場合は `VrwError::Conflict` とし、core 側で `CoreError::RefConflict` などに写像する。
+- 部分 write は rollback しない。index / ref は最後。
+
+---
+
+## 6. transaction の観測状態
+
+commit の commit point は `cas_ref`。
+
+| 時点 | 観測される状態 |
+|---|---|
+| `write_objects` 後 | object は存在するが ref から未到達 |
+| `write_index_next` 後 | `index.next` が新しい。`index` は古い |
+| `cas_ref` 後 | HEAD は新しい。`index` は古い |
+| `commit_index` 後 | HEAD / index が一致 |
+
+- `status` は `index.next` が存在する場合、「commit 適用中」として警告してよい。
+- addon apply は transaction marker を置き、crash 時に部分適用を検出する。
+- `fsck` は `index.next` を orphan として扱わない（既存仕様に従う）。
+
+---
+
+## 7. backend
+
+```rust
+enum Backend {
+    Critical,
+    Unsafe,
+    Fault(FaultPlan),
+    Memory,
+}
+```
+
+- `Critical` / `Unsafe` は同じコード。`Policy.durability` で fsync だけ分岐。
+- `Unsafe` は D30 の範囲だけを省略する。commit 検証と gc/pack は critical。
+- `Fault` は test feature。production crate に fault feature を残さない（D5）。
+- `Memory` は unit test 用。path / lock / audit のテストに使う。
+
+---
+
+## 8. core からの移行対応
+
+| 現行 | VRW |
+|---|---|
+| `ObjectStore::write` / `write_deferred` | `Tx::write_objects` |
+| `flush_pending_dirs` | transaction 終了時の flush（critical のみ） |
+| `atomic_write(index)` | `write_index_next` + `commit_index` |
+| `atomic_write(ref)` | `cas_ref` |
+| `atomic_write(config / line / view / pin / registry)` | `write_repo_file` |
+| `atomic_write(audit)` | `Tx::audit` |
+| `write_worktree_file` | `apply_worktree` |
+| `fsync_directory` | VRW backend 内部 |
+| `prune_temp_files` | `Tx::remove_repo_file` / 内部 |
+| `fs::copy`（sideline backup） | `Tx::write_repo_file` に置換、または VRW の copy primitive |
+
+---
+
+## 9. 受入テスト
+
+1. `Tx` が transaction 外に漏れない（コンパイルテスト）。
+2. `Scope::Line` で 2 line の並列 commit が成功する。
+3. `Scope::Repo` と `Scope::Line` の lock 順序が守られる。
+4. pack shared lock と gc exclusive が自己 deadlock しない。
+5. `RepoPath` の許可リスト外を拒否する。
+6. addon actor が `RepoPath` を書けない。
+7. `write_index_next` → `cas_ref` → `commit_index` の中断で `fsck` が回復できる。
+8. `Unsafe` で fsync カウンタが 0、critical で >0。
+9. `Unsafe` でも commit の object 検証が走る。
+10. `Memory` backend で transaction の unit test が動く。

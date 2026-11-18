@@ -1,0 +1,194 @@
+# Durability unsafe 仕様（D30）
+
+- 状態: **仕様決定済み（2026-11-19）。実装前**
+- 関連: `VRW.md` §6、`VRW-API.md`、`BENCHMARK.md`
+- 目的: `durability.mode = "unsafe"` の設定・CLI・警告・不変条件を固定する。
+
+---
+
+## 1. 設定
+
+```toml
+# .metro/config.toml
+[durability]
+mode = "critical"   # default
+# mode = "unsafe"
+```
+
+- `critical`: object fsync、ref 前 dir flush、gc/pack/checkout の耐久性を維持。
+- `unsafe`: ベンチマーク / プレゼン専用。明示 opt-in。
+- 環境変数では有効化できない。
+- device config では設定できない（repo 単位）。
+
+### 1.1 `.metro/config.toml` の形式
+
+```toml
+format_version = 2
+line_id = "..."
+
+[durability]
+mode = "unsafe"
+```
+
+- 既存 config の `durability.mode` を `critical` / `unsafe` の 2 値に拡張する。
+- 未知の値は `CoreError::Config`。
+- `unsafe` は repo の config に残るため、`status` / `fsck` が常に検出できる。
+
+---
+
+## 2. CLI
+
+### 2.1 新規 repo
+
+```sh
+metro init --durability unsafe
+```
+
+- `--durability` は `critical` / `unsafe`。
+- `unsafe` の場合は次の警告を stderr に出す。
+
+```text
+warning: durability.mode=unsafe
+  fsync is disabled. A power loss or crash can lose recent writes.
+  commit verification and gc/pack durability remain enabled.
+  This mode is intended for benchmarks and presentations only.
+```
+
+- 確認プロンプトは出さない（フラグが明示同意）。
+- `--yes` とは独立。
+
+### 2.2 既存 repo
+
+```sh
+metro config get durability.mode
+metro config set durability.mode unsafe
+metro config set durability.mode critical
+```
+
+- `set unsafe` は警告を出し、`--yes` を要求する。
+- `set critical` は即時。
+- config の書込みは VRW 経由（`RepoPath::config`）。
+
+### 2.3 CLI 出力
+
+- `status --json`:
+
+```json
+{
+  "line": "central",
+  "head": "b3:...",
+  "durability": "unsafe",
+  "staged": [],
+  "unstaged": [],
+  "untracked": []
+}
+```
+
+- `status`（人間向け）は先頭に `durability: unsafe` を出す。
+- `commit` は stderr に 1 回だけ警告を出す。`--quiet` でも警告は出す。
+- `fsck` は結果に `durability=unsafe` を含め、warning を 1 件追加する。
+- `addon` / `cache` の出力は変えない。
+
+---
+
+## 3. unsafe が省略するもの
+
+| 対象 | critical | unsafe |
+|---|---|---|
+| object temp file の `sync_all` | あり | なし |
+| object fanout / objects / metro dir の fsync | あり | なし |
+| index / index.next の fsync | あり | なし |
+| ref の fsync / dir fsync | あり | なし |
+| repo config / line / view / pin / registry の fsync | あり | なし |
+| worktree checkout の dir fsync | あり | なし |
+| audit の fsync | あり | なし |
+| commit 時の object 存在・型検証 | あり | **あり** |
+| pack の file / dir fsync | あり | **あり** |
+| pack publish 後の再読み | あり | **あり** |
+| gc / pack / prune | critical | **critical** |
+
+- `temp + rename` は残す。
+- hash / 署名 / trust / compat / lock / 依存検査 / path 検証は残す。
+
+---
+
+## 4. 不変条件
+
+1. unsafe でも、メモリ上の検証を通過した操作の内容は正しい。
+2. commit は存在しない object を指す ref を作らない（D15）。
+3. gc / pack / prune は unsafe でも耐久性を保つ。
+4. 異常終了・電源断では、fsync 前の write を失う可能性がある。
+5. 失われた write は `fsck` が検出できる。
+6. unsafe の結果を critical の結果として表示しない。
+7. unsafe の repo を critical に戻しても、過去の write の耐久性は保証されない。
+
+---
+
+## 5. 障害時の挙動
+
+| 事象 | unsafe の挙動 |
+|---|---|
+| プロセス kill（fsync 前） | 直近 object / ref / index を失う可能性 |
+| 電源断（fsync 前） | 直近 write を失う可能性。fsck で検出 |
+| commit 中の kill | ref が更新されていなければ旧 HEAD。更新後なら新 HEAD |
+| checkout 中の kill | worktree が部分更新。`status` / `checkout` で回復 |
+| gc / pack 中の kill | critical と同じ。publish 前なら旧 pack が残る |
+| audit の kill | audit 末尾が欠ける可能性。D20 の修復に従う |
+
+- `fsck` は unsafe 由来の欠落と本物の破損を区別しない。どちらも error/warning として報告する。
+- unsafe の repo では `fsck` の警告を無視しない。
+
+---
+
+## 6. プラットフォーム
+
+- `fsync_dir` は Windows で no-op（既存実装）。
+- unsafe の速度差は主に Linux / WSL ext4。
+- Windows の rename / flush 挙動は別途計測する。
+- ベンチ表には platform を明記する。
+
+---
+
+## 7. ベンチ比較
+
+- critical vs Git `core.fsync=all`
+- unsafe vs Git `default`
+- 同じ表で混ぜない。
+- Git `default` を「fsync なし」と表現しない。
+- スライドには `unsafe (fsync off)` と明記する。
+
+### 7.1 期待効果
+
+- add / commit / checkout の fsync コストが減る。
+- diff / fsck / status は変わらない（読み取り・走査コスト）。
+- gc / pack は変わらない（critical 固定）。
+
+### 7.2 目標
+
+- unsafe add: critical 35.52 s から短縮（Git default 22.96 s を視野）
+- unsafe commit: critical 0.551 s から短縮（Git default 0.361 s を視野）
+- critical の 100k を退行させない
+
+---
+
+## 8. D13 / D15 / D1 との関係
+
+- D13: critical の既定と「bulk durability 不採用」を維持する。
+- D15: commit の存在＋型検証、hash は fsck、を維持する。
+- D1: 電源断の合格条件は critical のみ。unsafe には適用しない。
+- D30 は D13 の代替ではなく、ベンチ専用の明示 opt-in。
+
+---
+
+## 9. 受入テスト
+
+1. `init --durability unsafe` が警告を出し、config に保存する。
+2. `config set durability.mode unsafe` が `--yes` なしで失敗する。
+3. `status --json` に `"durability":"unsafe"` が出る。
+4. `commit` / `fsck` が警告を出す。
+5. unsafe で fsync カウンタが 0、critical で >0。
+6. unsafe でも commit の object 検証が走る（欠落 index の commit が失敗）。
+7. unsafe でも gc / pack / prune の fsync が走る。
+8. unsafe × 電源断（VM）で、コミット済み object が失われない（critical 部分）。
+9. critical に戻した後、`status` / `fsck` が動く。
+10. Windows / WSL で挙動が文書どおり。

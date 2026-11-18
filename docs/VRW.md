@@ -2,6 +2,12 @@
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
+- 詳細仕様:
+  - `docs/VRW-API.md`（D33 の型・lock・path）
+  - `docs/ADDON-V2.md`（D32 の manifest / grant / CLI）
+  - `docs/OFFICIAL-TRUST.md`（D31 の official key / allowlist）
+  - `docs/DURABILITY-UNSAFE.md`（D30 の config / CLI / 警告）
+  - `docs/READ-PATH-PERF.md`（status / diff / fsck の最適化）
 - 目的: 機能追加を止め、書き込み経路の最適化・安全性・拡張性を 1 つの設計に固定する。
 
 ---

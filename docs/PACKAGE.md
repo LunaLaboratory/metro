@@ -142,6 +142,10 @@ permissions = ["repo.read", "worktree.read"]
 # runtime = "node" の場合は JS の入口を置く（例: "any" = "dist/index.js"）
 ```
 
+- `manifest = 2` / `addon.api = 2` では `permissions` を使わず、
+  `[addon.capabilities] allow = [...]` を使う。詳細は `docs/ADDON-V2.md`。
+- `api = 1` は read-only のまま凍結する。
+
 - `runtime = "exec"`: entry を直接起動する。tar の mode は 0644 のため、run 時に
   Unix では実行ビットを付ける。
 - `runtime = "node"`: Metro が `node`（または `METRO_NODE` の絶対パス）で entry を起動する。

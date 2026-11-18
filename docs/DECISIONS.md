@@ -343,7 +343,7 @@
   - `status` / `fsck` / `commit` は unsafe を明示する。CI は critical のみ。
   - ベンチは critical vs Git `core.fsync=all`、unsafe vs Git `default` を混ぜない。
   - D13 の critical 既定と D15 は維持。D1 の電源断合格条件は critical のみ。
-- 詳細: `docs/VRW.md` §6。
+- 詳細: `docs/VRW.md` §6 / `docs/DURABILITY-UNSAFE.md`。
 
 ### D31. official native `.maps` profile（決定済み 2026-11-19、レビュー反映）
 
@@ -357,7 +357,7 @@
   - 完全一致 platform entry 必須。`any` fallback は禁止。
   - official でも D32 の consent は必須。
   - `addon verify` は `profile = "official-native"` を表示する。
-- 詳細: `docs/VRW.md` §8。
+- 詳細: `docs/VRW.md` §8 / `docs/OFFICIAL-TRUST.md`。
 
 ### D32. addon capability grant（D23 改訂、決定済み 2026-11-19、レビュー反映）
 
@@ -379,7 +379,7 @@
   - write capability を持つ addon は、起動時に展開ツリーの digest を再検証する。
   - `repo.commit` は run 開始時に pin した line にだけ許可する。初期版は official-only。
   - OS sandbox は D32 に含めない。現状は API 契約であり、直接 FS 書き込みは防げない。
-- 詳細: `docs/VRW.md` §7。
+- 詳細: `docs/VRW.md` §7 / `docs/ADDON-V2.md`。
 
 ### D33. `metro-vrw` 完全分割（決定済み 2026-11-19、レビュー反映）
 
@@ -399,7 +399,7 @@
   - `metro-core` から repo / worktree への直接 `std::fs` write を禁止する。
   - 移行は fsync のみの unsafe プロトタイプ → VRW 骨格 → ref/index/object →
     worktree → 境界チェックの順。境界チェックには負例テストを置く。
-- 詳細: `docs/VRW.md` §3–§11。
+- 詳細: `docs/VRW.md` §3–§11 / `docs/VRW-API.md`。
 
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
