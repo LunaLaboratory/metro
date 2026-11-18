@@ -1,6 +1,6 @@
 # package / addon 仕様（D23 決定済み）
 
-- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）は実装済み。P4 の cache / index / reflash 配線も実装済み（HTTP fetch は無効化）。daemon・自動実行・書き込み API は未実装**
+- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）は実装済み。P4 の cache / index / reflash 配線も実装済み（HTTP fetch は無効化）。daemon・自動実行・書き込み API は D25 により v0.4 へ延期**
 - 日付: 2026-11-16
 - 関連: `DECISIONS.md` D23 / `V0.2.5-SIGNING.md` / `REMOTE.md`
 
@@ -272,6 +272,10 @@ metro addon cache reflash <name[@version|@latest]>
 - addon run は compat / 信頼 / 権限を再検証し、子プロセスを起動して RPC を中継する。
 - enable / disable は初期実装では「addon run の可否」だけ。自動フックは無い。
 - フック（pre-commit 等）は v0.3 では実装しない。必要になった時点で別決議。
+- daemon / addon 自動実行 / install 時の自動実行許可は **v0.4 まで実装しない**（D25）。
+  v0.3 の実行は明示的な `addon run` のみ。
+- install 済み package の registry は **project-local**（`.metro/packages`）を維持する（D26）。
+  device 側は artifact cache のみを共有し、device-scope registry は作らない。
 
 ## 8. セキュリティ上の非保証
 

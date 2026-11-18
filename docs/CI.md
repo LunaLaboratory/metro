@@ -50,6 +50,9 @@ nightly（任意）: WSL cron / Windows タスク
 - `node` 22 以上も必須。`v0.3-addon` は実 Node addon を起動するため、
   未導入なら CI は起動時に失敗する（skip で緑にしない）。
 - 実行環境は WSL2 + ext4 を前提とする。`/mnt/*`（9p）は対象外。
+- ARM64 cross-check はリリースゲート（D27）。通常 CI には含めず、
+  `METRO_CROSS=1 sh scripts/ci.sh` または `sh scripts/cross-check.sh` で実行する。
+  手順は `docs/RELEASE.md`。
 - 検証実績（2026-11-19）: この環境で `scripts/ci.sh` が rc=0。10 spec（263 / 734 / 526 / 58 /
   182 / 37 / 24 / 39 / 55 / 47 = 1,965）、cargo-deny 全項目 ok、cargo-audit 0 件。
   `v0.3-remote` は CLI 無効化中で対象外。

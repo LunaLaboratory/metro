@@ -266,6 +266,62 @@
     SIGKILL を注入し、再実行で整合性が回復することを確認する。
 - 実装順: branchline remove → sideline remove → orphan 検出 → v0.2 完了判定。
 
+### D25. daemon / addon 自動実行（決定済み 2026-11-19）
+
+- 背景: install 時の自動実行許可と常駐監視を v0.3 に含めるか。
+- **決定**:
+  - v0.3 では daemon・自動実行・install 時の自動実行許可を**実装しない**。
+    実行は明示的な `addon run` のみ。
+  - v0.4 で書き込み API / hooks / daemon / 自動実行許可を**まとめて**設計する。
+    manifest に `auto_run` 等の予約フィールドを先行追加しない。
+  - daemon を入れる場合は、監視対象・起動条件・再起動・停止・権限・監査を
+    `docs/PACKAGE.md` の read-only 境界と同時に固定する。
+- 理由: 常駐プロセスと自動実行は権限・監査・障害時の責務が大きく、
+  read-only addon の境界が固まる前に個別実装すると後で破壊的になる。
+
+### D26. addon package の保存単位（決定済み 2026-11-19）
+
+- 背景: install 済み package を project 単位と device 単位のどちらで持つか。
+- **決定**:
+  - `.metro/packages/installed.toml` と `.metro/packages/<name>/<version>/` を
+    **唯一の install registry** とする（project-local）。
+  - device 側は `.metro/cache/addons` の **artifact cache のみ**を共有する。
+  - device-scope の install registry は採用しない。
+- 理由: trust・版・依存・有効/無効を repository 単位で固定でき、
+  監査と再現性が保ちやすい。重複 artifact は cache で吸収できる。
+
+### D27. RPI4 / ARM64 の検証（決定済み 2026-11-19）
+
+- 背景: RPI4 は共用機で、常用の CI 実行環境にはできない。
+- **決定**:
+  - 通常 CI は x86_64 のまま。
+  - **リリース前に aarch64 cross-check** を実行する:
+    `cargo check --target aarch64-unknown-linux-gnu --workspace --all-targets --locked`。
+    前提は Rust 1.80 toolchain の target と `aarch64-linux-gnu-gcc`。
+  - RPI4 実機の smoke は**リリース前のみ**、共用機の空き時間に手動で行う。
+    通常 CI に実機を入れない。
+  - cross-check は `scripts/cross-check.sh`、手順は `docs/RELEASE.md` に固定する。
+
+### D28. SDK の npm 公開（決定済み 2026-11-19）
+
+- 背景: `@neko-makura/metro` 本体の公開は保留が決まっている。
+- **決定**:
+  - **`@neko-makura/metro-addon-sdk` のみ npm 公開**する。
+  - `@neko-makura/metro` 本体は当面公開しない。
+  - SDK は platform package を持たず、Timetable v0.1 / MetroAPI v1 は凍結済みのため、
+    本体の release と独立に公開できる。
+  - 実際の publish は npm 認証と 2FA を伴うため人間が実行する。
+    手順と確認項目は `docs/RELEASE.md` に置く。
+  - `engines` は `>=22 <27` とし、Node 26 までを視野に入れる。
+
+### D29. Node の対応範囲（決定済み 2026-11-19）
+
+- **決定**:
+  - 下限は **Node 22**。22 未満は CI で拒否する。
+  - CI は 22 と最新 LTS（24）で確認する。26 はリリース後に追加を検討する。
+  - `package.json` の `engines` は `>=22 <27`。
+  - Node の場所は device config の `node.path`、`METRO_NODE`、`PATH` の順で解決する（D23 / PACKAGE §11.7）。
+
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
 - **決定**:
@@ -425,6 +481,7 @@
 | v0.3 view / pinned | D22（**2026-11-16 決定済み**。`docs/VIEW.md`） |
 | addon / package 実装前 | D23（**2026-11-16 決定済み**。`docs/PACKAGE.md`） |
 | v0.2 残課題 | D24（**2026-11-16 決定済み**。remove / orphan 検出） |
+| v0.3 addon 残り | D25（**2026-11-19 決定済み**。daemon / 自動実行は v0.4）, D26（**2026-11-19 決定済み**。project-local registry）, D27（**2026-11-19 決定済み**。ARM64 は release gate）, D28（**2026-11-19 決定済み**。SDK のみ公開）, D29（**2026-11-19 決定済み**。Node 22 下限） |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 | v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |

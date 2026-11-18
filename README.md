@@ -6,18 +6,18 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 v0.1 のローカル最小核は実装済みです。`metro-format` の object encode/decode、`metro-storage` の loose object store / writer lock、`metro-core` の init / ref / index / commit pipeline / status / diff / checkout / reset / fsck / fault injection、`metro-cli` の全 v0.1 コマンドが動きます。
 
-サポート対象は **Windows 11 NTFS** と **WSL2 Ubuntu x86_64（ext4）** です。ARM64 は対象外、電源断試験は VM のみです（`docs/DECISIONS.md`）。
+サポート対象は **Windows 11 NTFS** と **WSL2 Ubuntu x86_64（ext4）** です。ARM64 はリリース前の cross-check と RPI4 実機 smoke のみ対象です（`docs/DECISIONS.md` D27 / `docs/RELEASE.md`）。
 
 - `crates/metro-domain`: 型・不変条件（std のみ）
 - `crates/metro-format`: wire format（blake3）
 - `crates/metro-storage`: loose object store / zstd / writer lock
 - `crates/metro-core`: repository / index / ref / commit / status / diff / worktree / recovery / fsck
 - `crates/metro-sign`: Ed25519 adapter
-- `crates/metro-package`: package / addon の manifest と `.mpkg`（D23 P1/P2 の形式層）
+- `crates/metro-package`: package / addon の manifest と `.maps`（D23 P1/P2 の形式層）
 - `crates/metro-cli`: `metro` バイナリ
 - `crates/metro-test-support`: crash/failure test support（dev only）
 - `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
-- `addon/` / `package/`: v0.2 以降の設計メモ（P1-P3 実装済み）
+- `addon/` / `package/`: v0.2 以降の設計メモ（P1-P4 実装済み、daemon は v0.4）
 - `sdk/`: `@neko-makura/metro-addon-sdk`（TypeScript、Timetable v0.1 / MetroAPI v1 クライアント）
 
 ## ドキュメント
@@ -53,8 +53,9 @@ v0.1 の規範:
 - `docs/GC.md`: 到達可能性 GC の仕様（root 集合・repack 削除・D19 決定済み）
 - `docs/REMOTE.md`: remote プロトコル v1（SSH / fetch / push / pull / clone、D12）
 - `docs/CI.md`: CI/CD（local runner / PR CI / nightly benchmark）
+- `docs/RELEASE.md`: リリース手順（ARM64 cross-check / RPI4 smoke / SDK publish、D27-D29）
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
-- `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1/P2 実装済み）
+- `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1-P4 実装済み）
 - `docs/METRO-API.md`: Addon 向け MetroAPI v1（読み取り専用、v1 凍結）
 - `docs/TIMETABLE.md`: Addon との stdio 双方向 RPC（Timetable v0.1、凍結）
 - `docs/bench/2026-11-10-pack.md`: loose vs packed の fsck / commit / storage

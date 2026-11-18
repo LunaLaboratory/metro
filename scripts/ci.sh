@@ -78,6 +78,13 @@ cargo run --release -p metro-fuzz --locked -- 1000000
 step "performance gate (2k)"
 sh scripts/perf-gate.sh 2000
 
+# Cross-check is a release gate (D27), not part of every CI run: it needs the
+# aarch64 target and gcc-aarch64-linux-gnu. Set METRO_CROSS=1 before a release.
+if [ "${METRO_CROSS:-0}" = "1" ]; then
+    step "aarch64 cross-check"
+    sh scripts/cross-check.sh
+fi
+
 step "verification specs"
 # v0.3-remote is paused while the remote/origin CLI is disabled
 # (REMOTE_CLI_ENABLED = false in metro-cli). Re-enable both together.
