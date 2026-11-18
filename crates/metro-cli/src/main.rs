@@ -11,9 +11,9 @@ use metro_core::addon::{self, AddonCommand, MethodError, MethodHandler, SessionO
 use metro_core::addon_api::AddonApi;
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
-    unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, InstallOptions,
-    InstallOutcome, KeyRecord, LineMeta, LogEntry, MergeOutcome, PackageVerification, Repository,
-    Status, StatusEntry,
+    unified_diff, AddonCache, CacheMetadata, ChangeKind, CoreError, DiffOutput, FsckReport,
+    IndexEntry, InstallOptions, InstallOutcome, KeyRecord, LineMeta, LogEntry, MergeOutcome,
+    PackageVerification, Repository, Status, StatusEntry,
 };
 use metro_domain::{Commit, LineId, Object, ObjectId};
 
@@ -76,6 +76,8 @@ commands:
   verify [<rev>] [--all]
   addon list
   addon run <name> [-- <args>...]
+  addon cache list | load <file> | unload <name[@version]|digest> | prune [--max-mib N] | clear
+  addon cache reflash <name[@version|@latest]>
   pkg install <file> [--update] [--force]
   pkg build <dir> --key <id> --out <file>
   pkg list
@@ -1348,11 +1350,12 @@ impl MethodHandler for AddonPermissions<'_> {
 fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let action = args
         .first()
-        .ok_or_else(|| usage("addon requires list | run"))?;
+        .ok_or_else(|| usage("addon requires list | run | cache"))?;
     let rest = &args[1..];
     match action.as_str() {
         "list" | "ls" => cmd_addon_list(global, rest),
         "run" => cmd_addon_run(global, rest),
+        "cache" => cmd_addon_cache(global, rest),
         other => Err(usage(format!("unknown addon action: {other}"))),
     }
 }
@@ -1417,6 +1420,291 @@ fn cmd_addon_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     }
     Ok(EXIT_OK)
+}
+
+fn cmd_addon_cache(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let action = args.first().ok_or_else(|| {
+        usage("addon cache requires list | load | unload | prune | clear | reflash")
+    })?;
+    let rest = &args[1..];
+    match action.as_str() {
+        "list" | "ls" => cmd_addon_cache_list(global, rest),
+        "load" | "add" => cmd_addon_cache_load(global, rest),
+        "unload" | "remove" | "rm" | "offload" => cmd_addon_cache_unload(global, rest),
+        "prune" => cmd_addon_cache_prune(global, rest),
+        "clear" => cmd_addon_cache_clear(global, rest),
+        "reflash" | "refresh" => cmd_addon_cache_reflash(global, rest),
+        other => Err(usage(format!("unknown addon cache action: {other}"))),
+    }
+}
+
+fn cmd_addon_cache_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value => return Err(usage(format!("unknown addon cache list option: {value}"))),
+        }
+    }
+    let repo = global.open()?;
+    let cache = AddonCache::with_default_size(repo.metro_dir());
+    let entries = cache.list()?;
+    if json {
+        let items: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{{\"name\":{},\"version\":{},\"archive_digest\":{},\"tar_digest\":{},\"key_id\":{},\"source\":{},\"cached_ns\":{},\"last_used_ns\":{}}}",
+                    json_string(&entry.name),
+                    json_string(&entry.version),
+                    json_string(&entry.archive_digest),
+                    json_string(&entry.tar_digest),
+                    json_string(&entry.key_id),
+                    json_string(&entry.source),
+                    entry.cached_ns,
+                    entry.last_used_ns
+                )
+            })
+            .collect();
+        println!("{{\"cache\":[{}]}}", items.join(","));
+    } else if entries.is_empty() {
+        println!("addon cache is empty");
+    } else {
+        for entry in entries {
+            println!(
+                "{}\t{}\t{}\t{}",
+                entry.name, entry.version, entry.archive_digest, entry.source
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_addon_cache_load(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut path: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown addon cache load option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("addon cache load takes one archive"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("addon cache load <file>"))?;
+    let bytes =
+        std::fs::read(&path).map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    let package = metro_package::PackageReader::read(&bytes)
+        .map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    package
+        .manifest
+        .addon
+        .as_ref()
+        .ok_or_else(|| usage(format!("{path} is a data package, not an addon")))?;
+    let repo = global.open()?;
+    let manager = repo.package_manager();
+    let verification = manager.verify_archive(Path::new(&path))?;
+    if !verification.ok() {
+        let issues = if verification.issues.is_empty() {
+            "verification failed".to_owned()
+        } else {
+            verification.issues.join("; ")
+        };
+        return Err(CliError::Addon(format!(
+            "refusing to cache {path}: {issues}"
+        )));
+    }
+    let metadata = CacheMetadata {
+        archive_digest: blake3::hash(&bytes).to_hex().to_string(),
+        tar_digest: verification.digest.clone(),
+        key_id: verification.key_id.clone(),
+        signature: hex_lower(&package.signature.signature),
+        source: path.clone(),
+    };
+    let cache = AddonCache::with_default_size(repo.metro_dir());
+    let cached = cache.store(&package, &metadata)?;
+    if json {
+        println!(
+            "{{\"cached\":{{\"name\":{},\"version\":{},\"archive_digest\":{},\"path\":{}}}}}",
+            json_string(&cached.entry.name),
+            json_string(&cached.entry.version),
+            json_string(&cached.entry.archive_digest),
+            json_string(&cached.path.display().to_string())
+        );
+    } else {
+        println!(
+            "cached {} {} ({})",
+            cached.entry.name, cached.entry.version, cached.entry.archive_digest
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_addon_cache_unload(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut target: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown addon cache unload option: {value}")))
+            }
+            value => {
+                if target.is_some() {
+                    return Err(usage("addon cache unload takes one target"));
+                }
+                target = Some(value.to_owned());
+            }
+        }
+    }
+    let target = target.ok_or_else(|| usage("addon cache unload <name[@version]|digest>"))?;
+    let repo = global.open()?;
+    let cache = AddonCache::with_default_size(repo.metro_dir());
+    let removed = if target.len() == 64
+        && target
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        cache.unload(&target)?;
+        1
+    } else {
+        let (name, version) = match target.split_once('@') {
+            Some((name, version)) => (name, Some(version)),
+            None => (target.as_str(), None),
+        };
+        if let Some(version) = version {
+            if version == "latest" {
+                cache.unload_name(name, None)?
+            } else {
+                cache.unload_name(name, Some(version))?
+            }
+        } else {
+            let mut removed = 0;
+            for entry in cache.list()? {
+                if entry.name == name {
+                    cache.unload(&entry.archive_digest)?;
+                    removed += 1;
+                }
+            }
+            removed
+        }
+    };
+    if json {
+        println!(
+            "{{\"unloaded\":{},\"removed\":{}}}",
+            json_string(&target),
+            removed
+        );
+    } else {
+        println!(
+            "unloaded {removed} cache entr{} for {target}",
+            if removed == 1 { "y" } else { "ies" }
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_addon_cache_prune(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut max_mib: u64 = 256;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--max-mib" | "--max-size" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| usage("--max-mib requires a value"))?;
+                max_mib = value
+                    .parse()
+                    .map_err(|_| usage(format!("invalid --max-mib: {value}")))?;
+            }
+            value => return Err(usage(format!("unknown addon cache prune option: {value}"))),
+        }
+        index += 1;
+    }
+    let repo = global.open()?;
+    let mut cache = AddonCache::with_default_size(repo.metro_dir());
+    cache.set_max_bytes(max_mib.saturating_mul(1024 * 1024));
+    let removed = cache.prune()?;
+    if json {
+        println!("{{\"pruned\":{},\"max_mib\":{}}}", removed, max_mib);
+    } else {
+        println!(
+            "pruned {removed} cache entr{} (max {max_mib} MiB)",
+            if removed == 1 { "y" } else { "ies" }
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_addon_cache_clear(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => return Err(usage(format!("unknown addon cache clear option: {other}"))),
+        }
+    }
+    let repo = global.open()?;
+    let cache = AddonCache::with_default_size(repo.metro_dir());
+    cache.clear()?;
+    if json {
+        println!("{{\"cleared\":true}}");
+    } else {
+        println!("addon cache cleared");
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_addon_cache_reflash(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut target: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!(
+                    "unknown addon cache reflash option: {value}"
+                )))
+            }
+            value => {
+                if target.is_some() {
+                    return Err(usage("addon cache reflash takes one target"));
+                }
+                target = Some(value.to_owned());
+            }
+        }
+    }
+    let target = target.ok_or_else(|| usage("addon cache reflash <name[@version|@latest]>"))?;
+    let _ = global.open()?;
+    if json {
+        println!(
+            "{{\"reflash\":{{\"target\":{},\"status\":\"not-implemented\",\"message\":\"network addon fetch is not implemented yet; cached index is used\"}}}}",
+            json_string(&target)
+        );
+    } else {
+        eprintln!(
+            "not implemented yet: network addon fetch (planned); current build stops here; cached index is used"
+        );
+    }
+    Ok(EXIT_GENERAL)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {

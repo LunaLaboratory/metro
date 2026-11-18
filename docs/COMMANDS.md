@@ -340,7 +340,25 @@ metro recover
 ```text
 metro addon list [--json]
 metro addon run <name> [--json] [-- <args>...]
+metro addon cache list [--json]
+metro addon cache load <file> [--json]
+metro addon cache unload <name[@version]|digest> [--json]
+metro addon cache prune [--max-mib N] [--json]
+metro addon cache clear [--json]
+metro addon cache reflash <name[@version|@latest]> [--json]
 ```
+
+- `addon cache load` は archive を署名・trust・digest・compat まで検証してから
+  `.metro/cache/addons/<archive-digest>/` に展開する。reflash の cache 置換も同じ entry を使う。
+- `addon cache list` は name / version / archive digest / source を出す。
+- `addon cache unload` は `name` / `name@version` / archive digest を受け付ける。
+  `name` だけならその addon の全 cache entry を削除する。
+- `addon cache prune` は `last_used_ns` → `cached_ns` → digest の順で LRU 削除する。
+  既定上限は 256 MiB。
+- `addon cache reflash` はまだ network fetch を実装していないため、
+  `not implemented yet: network addon fetch (planned); ...` を返して終了コード 1 になる。
+  cache / index の置換ロジックは後続で接続する。
+- `addon run` は install 済み package を対象にする。cache からの実行は未接続。
 
 - `addon list` は install 済み package のうち `[addon]` を持つものだけを出す。
   出力: name / version / api / permissions / entry の platform 一覧。

@@ -1006,6 +1006,74 @@ fn remote_cli_is_disabled() {
 }
 
 #[test]
+fn addon_cache_load_list_unload_and_reflash_stub() {
+    let dir = TestDir::new();
+    let init = metro(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+    let generated = metro_env(&dir, &["key", "generate"], &envs);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let id = stdout(&generated)
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .strip_prefix("key ")
+        .unwrap()
+        .to_owned();
+    let secret_path = PathBuf::from(
+        stdout(&generated)
+            .lines()
+            .find(|line| line.starts_with("secret "))
+            .unwrap()
+            .trim_start_matches("secret ")
+            .trim_end_matches(" (0600)"),
+    );
+    let trusted = metro_env(&dir, &["key", "trust", &id, "--owner", "alice"], &envs);
+    assert!(trusted.status.success(), "{}", stderr(&trusted));
+
+    let archive = dir.path().join("demo.mpkg");
+    fs::write(
+        &archive,
+        build_package(
+            &secret_path,
+            &package_manifest("demo", "1.0.0"),
+            &[("bin/demo", b"#!/bin/sh\necho demo\n")],
+        ),
+    )
+    .unwrap();
+    let loaded = metro(&dir, &["addon", "cache", "load", archive.to_str().unwrap()]);
+    assert!(loaded.status.success(), "{}", stderr(&loaded));
+    assert!(stdout(&loaded).contains("cached demo 1.0.0"));
+
+    let listed = metro(&dir, &["addon", "cache", "list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert!(stdout(&listed).contains("\"name\":\"demo\""));
+    let cache_root = dir.path().join(".metro/cache/addons");
+    let entry = fs::read_dir(&cache_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name() != ".staging" && entry.file_type().unwrap().is_dir())
+        .expect("cache entry");
+    assert!(entry.path().join("bin/demo").is_file());
+
+    let unloaded = metro(&dir, &["addon", "cache", "unload", "demo"]);
+    assert!(unloaded.status.success(), "{}", stderr(&unloaded));
+    let listed = metro(&dir, &["addon", "cache", "list", "--json"]);
+    assert!(stdout(&listed).contains("\"cache\":[]"));
+
+    let reflash = metro(&dir, &["addon", "cache", "reflash", "demo@latest"]);
+    assert_eq!(reflash.status.code(), Some(1));
+    assert!(
+        stderr(&reflash).contains("not implemented yet"),
+        "{}",
+        stderr(&reflash)
+    );
+}
+
+#[test]
 fn signed_commit_and_verify() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

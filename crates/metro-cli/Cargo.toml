@@ -11,11 +11,11 @@ name = "metro"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = { workspace = true }
 metro-core = { workspace = true }
 metro-domain = { workspace = true }
+metro-package = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-blake3 = { workspace = true }
-metro-package = { workspace = true }
 metro-sign = { workspace = true }
