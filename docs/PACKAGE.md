@@ -32,8 +32,8 @@
   - data package: `[addon]` を持たない `.maps`
   - addon: `[addon]` を持つ `.maps`
 - `.maps` 以外の拡張子は受理しない。
-  - 例外: `.nmaps` は `.maps` の **official native profile** を表す配布マーカーとしてのみ受理する。
-    コンテナ形式は `.maps` と同じ。条件は D31 / `docs/VRW.md` §8。
+  - official native profile は `.maps` の manifest と official key で表現する（D31）。
+    `.nmaps` 拡張子は採用しない。
 - 圧縮は初期実装では行わない（zstd は後で追加可能）。
 - tar は metro 独自の canonical writer / reader（`crates/metro-package/src/tar.rs`）で扱う。
   OS の tar 実装には依存しない。
@@ -185,9 +185,12 @@ RPC は 1 行 1 JSON:
 | `net` | 後日 |
 
 - 権限は **default deny**。未知の権限名は manifest の検証エラー。
-- `api = 1` は read-only のまま凍結する。write は `api = 2` の capability でのみ許可する。
+- `manifest = 1` / `api = 1` は read-only のまま凍結する。write は
+  `manifest = 2` / `api = 2` の capability でのみ許可する。
+- `api = 2` では `permissions` を使わず、`[addon.capabilities]` を正とする。
+  併記は manifest 検証エラー。
 - write は host-mediated API のみ。addon は `.metro` の store / ref / lock / config を直接触れない。
-- grant は repo-local、package digest / version 単位、明示同意。
+- grant は repo-local、package digest / version / repo / device 単位、明示同意。
 - method は addon API 版で固定。未知 method はエラー。
 - 各 method の params / result / ページング / サイズ制限は `docs/METRO-API.md` を正とする。
 - write API の詳細は `docs/VRW.md` §7 を正とする。
@@ -225,7 +228,7 @@ RPC は 1 行 1 JSON:
 
 | 版 | 管理 |
 |---|---|
-| manifest 形式 | `manifest = 1`。未知は拒否 |
+| manifest 形式 | `manifest = 1`（read-only）/ `manifest = 2`（capability）。未知は拒否 |
 | addon API | `addon.api = 1`（read-only、凍結）/ `api = 2`（capability、D32） |
 | metro 本体 | `package.compat.metro` の semver range。範囲外は install 時に拒否 |
 | package format | `.maps` version（フッターの前）を将来追加。v1 は tar + 署名 |
@@ -531,5 +534,6 @@ addons_max_mib = 256           # 省略時 256
 - `metro-storage` は read-only の物理層、`metro-core` は VRW のクライアントになる。
 - VRW が transaction、lock、durability（D30）、capability（D32）、audit、path 検証、
   addon staging / apply を持つ。
-- device config / keys / addon cache / official index cache は VRW の対象外。
+- `.metro` 配下は原則すべて VRW の対象（addon cache / package registry / keys / audit を含む）。
+  除外は `metro_dir` 外の device state と `.maps` build 出力のみ。
 - 詳細: `docs/VRW.md`。

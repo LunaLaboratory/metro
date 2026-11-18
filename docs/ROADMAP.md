@@ -253,24 +253,26 @@
 | フェーズ | 内容 | 完了条件 |
 |---|---|---|
 | O0 | 現 HEAD の再ベースライン | 100k の add / commit / status / diff / fsck / gc / checkout を再測し、`docs/bench/` に記録 |
-| V1 | `metro-vrw` crate の骨格 | `Actor` / `Policy` / `WriteRequest` / `Backend`。Critical backend は既存処理の薄いラッパー |
+| U0 | fsync のみの unsafe プロトタイプ | storage policy で fsync を切る。100k add / commit の効果を測定 |
+| V1 | `metro-vrw` crate の骨格 | `Actor` / `Scope` / `Policy` / `Tx` / `Backend`。Critical backend は既存処理の薄いラッパー |
 | V2 | ref / index / object write を VRW へ | 挙動不変。既存テスト / perf gate green |
-| V3 | worktree / checkout / pack write を VRW へ | checkout / pack の構造カウンタと crash test green |
-| V4 | 境界チェック | `metro-core` の直接 write を検出。CI に追加 |
+| V3 | worktree / checkout / repo file write を VRW へ | checkout の構造カウンタと crash test green |
+| V4 | 境界チェック | `metro-core` の直接 write を検出。負例テスト付きで CI に追加 |
 | V5 | `metro-storage` を read-only 化 | write API を VRW に移し、storage から削除 |
-| U1 | unsafe durability | fsync 全廃。100k で critical と比較。`fsck` は破損検出可能 |
-| U2 | unsafe 再検証省略 | commit / pack の再読みを省略。効果を測定して採否決定 |
 | A1 | addon capability（api=2） | grant / audit / `addon list` 表示。write はまだなし |
-| A2 | `worktree.write` + staging + `repo.apply` | path / symlink / サイズ / lock / crash テスト green |
-| A3 | `repo.stage` + `repo.commit`（official-only） | grant なし拒否、audit、revoke、再同意 |
+| A2 | `worktree.write` / `worktree.delete` + staging + `repo.apply` | dirty / untracked 拒否、rollback、path / symlink / サイズ / lock / crash テスト green |
+| A3 | `repo.stage` + `repo.commit`（official-only） | grant なし拒否、起動時 digest、line pin、audit、revoke、再同意 |
 | A4 | OS sandbox（D34 候補） | 必要になった時点で別決議 |
+| R1 | status / diff / fsck の読み取り最適化 | fsync と独立したトラック。100k の退行を許さない |
 
 暫定目標（critical を退行させない）:
 
 - unsafe add: critical 35.52 s から明確に短縮（Git default 22.96 s を視野）
 - unsafe commit: critical 0.551 s から短縮（Git default 0.361 s を視野）
+- commit 検証は維持（100k でも約 0.1 秒）。gc / pack / prune は critical 固定
 - critical の 100k: 2026-11-15 の値から退行しない
-- diff / fsck / status は fsync では改善しないため、別途最適化する
+- diff / fsck / status は fsync では改善しないため、R1 で別途最適化する
+- D31 official native profile は A3 後に再承認する
 
 #### D14-G 実装フェーズ
 

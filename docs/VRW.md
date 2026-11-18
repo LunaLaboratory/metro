@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 状態: **仕様決定済み（2026-11-19）。実装前**
+- 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
 - 目的: 機能追加を止め、書き込み経路の最適化・安全性・拡張性を 1 つの設計に固定する。
 
@@ -10,10 +10,10 @@
 
 | ID | 決定 | 要約 |
 |---|---|---|
-| D30 | `durability.mode = "unsafe"` | ベンチ専用。fsync と一部再検証を省略 |
-| D31 | official native `.maps` profile | `.nmaps` は新形式にせず `.maps` の制約付きプロファイル |
-| D32 | addon capability grant（D23 改訂） | api=2 で write capability を明示・同意・host 経由で許可 |
-| D33 | `metro-vrw` 完全分割 | repo / worktree の write をすべて VRW に集約 |
+| D30 | `durability.mode = "unsafe"` | ベンチ専用。fsync のみ省略。commit 検証と gc/pack は critical 固定 |
+| D31 | official native `.maps` profile | `.nmaps` 拡張子は採用しない。`.maps` + manifest + official key で表現 |
+| D32 | addon capability grant（D23 改訂） | `manifest = 2` / `api = 2` で write capability を明示・同意・host 経由で許可 |
+| D33 | `metro-vrw` 完全分割 | repo / worktree の write をすべて VRW の transaction に集約 |
 
 ---
 
@@ -21,9 +21,10 @@
 
 - 読み取りまで VRW に通す VFS にはしない。
 - addon に `.metro` の store / ref / lock / config を直接触らせない。
-- `.nmaps` を新しいコンテナ形式にしない。
+- `.nmaps` を新しいコンテナ形式にも拡張子にもしない。
 - OS レベルの sandbox を D33 に含めない（別決議）。
 - unsafe を既定にしない。CI は critical のみ。
+- commit の意味論（tree / parent / merge / 署名）を VRW に移さない。
 
 ---
 
@@ -32,9 +33,11 @@
 ```text
 metro-domain / metro-format
         ↑
-metro-storage        物理レイアウトの読み取り、object / pack reader、decode
+metro-storage        物理レイアウトの読み取り、object / pack reader、decode、
+                     reader 用 pack shared lock
         ↑
-metro-vrw            すべての repo / worktree write、lock、durability、capability、audit
+metro-vrw            すべての repo / worktree write、lock、durability、
+                     capability、audit、path 検証、staging
         ↑
 metro-core           add / commit / checkout / merge / reset / gc などの意味論
         ↑
@@ -45,8 +48,8 @@ metro-cli / daemon / addon RPC
 
 | 層 | 責務 | 持たないもの |
 |---|---|---|
-| `metro-storage` | object / pack の読み取り、layout、decode、検証用 reader | repo / worktree の write、lock、audit、capability |
-| `metro-vrw` | write transaction、atomic write、lock、fsync policy、path 検証、audit、addon staging/apply | VCS の意味論（commit の作り方など） |
+| `metro-storage` | object / pack の読み取り、layout、decode、検証用 reader、**reader 用 pack shared lock** | writer lock、transaction、audit、capability、VCS 意味論 |
+| `metro-vrw` | write transaction、atomic write、writer lock、fsync policy、path 検証、audit、addon staging/apply | commit / tree / merge / index の意味論 |
 | `metro-core` | commit / tree / index / checkout / merge / gc の意味論 | 生のファイル write |
 | `metro-cli` | 引数、表示、addon 起動 | 生の repo write |
 
@@ -55,36 +58,46 @@ metro-cli / daemon / addon RPC
 ```text
 crates/metro-domain
 crates/metro-format
+crates/metro-package
+crates/metro-sign
 crates/metro-storage     # read-only physical layer を目標
 crates/metro-vrw         # 新規。完全分割
 crates/metro-core
 crates/metro-cli
+crates/metro-test-support
 ```
 
 - `metro-core` は `metro-vrw` に依存する。
 - `metro-vrw` は `metro-storage` の reader / layout に依存する。
 - `metro-storage` は `metro-vrw` に依存しない。
-- device config / keys / addon cache / official index cache は repo write ではないため VRW の対象外。
-  必要なら別の `DeviceStore` に分ける。
+- `.maps` の build / sign は repo write ではないため VRW の対象外。
+  `metro-sign` の device key 書き込みも対象外。
 
 ### 3.3 「完全分割」の意味
 
-- object write、pack write、ref / index / repo config の atomic write、worktree write、
-  lock、audit write は `metro-vrw` に移す。
+- object write、ref / index / repo config の atomic write、worktree write、
+  writer lock、repo 内 audit write は `metro-vrw` に移す。
 - `metro-storage` は read-only の物理層にする。
-- `metro-core` から `std::fs` の write 系 API を直接呼ばない。
-- 例外は device-scope（鍵、device config、cache）と、`.maps` の build / install など
-  repo 外のファイル操作。
-
-> Rust の `pub(crate)` は crate を跨げないため、移行期は `#[doc(hidden)]` と
-> `scripts/check-write-boundary.sh` で境界を検査する。最終的には write 関数を
-> `metro-vrw` に移し、`metro-storage` から write API を消す。
+- **`.metro` 配下は原則すべて VRW の対象**。addon cache（`.metro/cache/addons`）、
+  package registry（`.metro/packages`）、key trust（`.metro/keys`）、audit も含む。
+- VRW の対象外は **`metro_dir` の外にある device state** のみ:
+  - device config（`%LOCALAPPDATA%` / `$XDG_CONFIG_HOME`）
+  - device key（`~/.config/metro/keys` など）
+  - official index cache（device cache）
+  - `.maps` build の出力ファイル
+- `metro-core` から repo / worktree への直接 `std::fs` write を禁止する。
+- Rust の `pub(crate)` は crate を跨げないため、移行期は `#[doc(hidden)]` と
+  `scripts/check-write-boundary.sh` で境界を検査する。最終的には write 関数を
+  `metro-vrw` に移し、`metro-storage` から write API を消す。
 
 ---
 
 ## 4. VRW API
 
-### 4.1 公開 API
+### 4.1 公開 API（transaction + primitives）
+
+VRW は **VCS の意味論を持たない**。core が transaction の中で意味論を実行し、
+VRW が lock / path / durability / audit を外側で強制する。
 
 ```rust
 pub struct Vrw { /* ... */ }
@@ -95,10 +108,9 @@ pub enum Actor {
     Addon(AddonIdentity),
 }
 
-pub struct Policy {
-    pub durability: Durability,       // Critical | Unsafe
-    pub commit_verification: bool,
-    pub pack_verification: bool,
+pub enum Scope {
+    Line(LineId),
+    Repo,
 }
 
 pub enum Durability {
@@ -106,38 +118,65 @@ pub enum Durability {
     Unsafe,
 }
 
-pub struct WriteRequest {
-    pub changes: Vec<Change>,
-    pub stage: bool,
-    pub commit: Option<CommitRequest>,
-    pub pack: Option<PackRequest>,
-}
-
-pub struct Change {
-    pub op: ChangeOp,                 // Put | Delete | Rename
-    pub path: PathBuf,
-    pub staging: Option<PathBuf>,
-    pub from: Option<PathBuf>,
-}
-
-pub struct WriteOutcome {
-    pub changed: Vec<PathBuf>,
-    pub commit: Option<CommitId>,
-    pub warnings: Vec<String>,
+pub struct Policy {
+    pub durability: Durability,
 }
 
 impl Vrw {
     pub fn open(repo: &Path, policy: Policy) -> Result<Self>;
-    pub fn apply(&self, actor: Actor, request: WriteRequest) -> Result<WriteOutcome>;
-    pub fn write_objects(&self, actor: Actor, objects: &[Object]) -> Result<Vec<ObjectId>>;
-    pub fn update_ref(&self, actor: Actor, update: RefUpdate) -> Result<()>;
+
+    pub fn transaction<T>(
+        &self,
+        scope: Scope,
+        actor: Actor,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError>;
+}
+
+pub struct Tx<'a> { /* ... */ }
+
+impl Tx<'_> {
+    // 一貫性のための最小 read
+    pub fn read_index(&self) -> Result<Index, CoreError>;
+    pub fn read_object(&self, id: ObjectId) -> Result<Object, CoreError>;
+    pub fn head(&self, line: LineId) -> Result<Option<ObjectId>, CoreError>;
+
+    // write primitives
+    pub fn write_objects(&mut self, objects: &[Object]) -> Result<Vec<ObjectId>, CoreError>;
+    pub fn replace_index(&mut self, index: &Index) -> Result<(), CoreError>;
+    pub fn cas_ref(
+        &mut self,
+        name: &str,
+        expected: Option<ObjectId>,
+        next: ObjectId,
+    ) -> Result<(), CoreError>;
+    pub fn apply_worktree(&mut self, changes: &[WorktreeChange]) -> Result<(), CoreError>;
+    pub fn remove_worktree(&mut self, path: RelPath) -> Result<(), CoreError>;
+    pub fn write_repo_file(&mut self, path: RepoPath, bytes: &[u8]) -> Result<(), CoreError>;
+    pub fn remove_repo_file(&mut self, path: RepoPath) -> Result<(), CoreError>;
+    pub fn mkdir_repo(&mut self, path: RepoPath) -> Result<(), CoreError>;
+    pub fn chmod(&mut self, path: WritePath, mode: u32) -> Result<(), CoreError>;
+}
+
+pub enum WritePath {
+    Worktree(RelPath),
+    Repo(RepoPath), // Actor::Core のみ。許可リストで制限
+}
+
+pub enum WorktreeChange {
+    Put { path: RelPath, bytes: Vec<u8> },
+    Delete { path: RelPath },
+    Rename { from: RelPath, to: RelPath },
 }
 ```
 
-- API は小さく保つ。read は VRW の公開 API にしない。
-- `Actor::Core` は capability 検査を bypass するが、durability / audit / path 検証は通す。
-- `Actor::Addon` は grant を検査する。
-- `Actor::Cli` は core と同じ権限だが audit に actor を残す。
+- `Tx` は transaction の外に持ち出せない（ライフタイムで保証）。
+- `Scope::Line` は line lock、`Scope::Repo` は repo-wide lock を取る。
+- lock 順序は **repo → line → nested → packs** を固定する。
+- `write_objects` / `replace_index` / `cas_ref` / `apply_worktree` はバッチ API。
+- `commit` / `tree` / `merge` は core が `Tx` の上で実行する。
+- addon の `repo.apply` は core / addon RPC 層が `Vrw::transaction` を使って実装する。
+  VRW 自体は `stage` / `commit` を知らない。
 
 ### 4.2 Backend
 
@@ -152,15 +191,27 @@ enum Backend {
 
 - ホットパスで trait object を使わない。
 - `Critical` / `Unsafe` は同じコードを通し、policy だけで分岐する。
-- `Fault` / `Memory` はテスト用。
-- 将来の sandbox backend は別 enum variant として追加できる。
+- `Fault` / `Memory` はテスト用。production crate に fault feature を残さない（D5）。
+  fault は `metro-vrw-test` feature / test crate に隔離する。
+- 将来の sandbox backend は別 variant として追加できる。
 
-### 4.3 read
+### 4.3 read と pack shared lock
 
 - `repo.head` / `log` / `show` / `status` / `diff` / `tags` / `lines` は
-  既存の reader / core を使う。
-- `fsck` の読み取り検証も VRW を通さない。
-- VRW は write の直前・直後の検証に必要な read だけを持つ。
+  既存の reader / core を使う。VRW は read の公開 API を持たない。
+- `PackSet` の shared lock は **`metro-storage` の reader が所有**する。
+  VRW は reader を借りるだけで、独自の `ObjectStore` / pack cache を持たない。
+- `gc` の exclusive lock は、同一プロセス内の reader を drop してから取得する。
+  VRW の API 契約として「exclusive 取得前に reader を手放す」を明記する。
+- これにより同一プロセス内の flock 自己競合を避ける。
+
+### 4.4 lock と TOCTOU
+
+- transaction 開始時に scope に応じた lock を取得する。
+- lock 後の再検証は **変更対象 path の mtime / size / existence** に限定する。
+  100k add で全ファイルを再 hash しない。
+- read-after-write は `Tx` の read API で transaction 内の一貫性を保つ。
+- transaction 外の read が観測する中間状態は許容リストで定義する（§5.3）。
 
 ---
 
@@ -170,24 +221,30 @@ enum Backend {
 
 ```text
 1. request の構文・capability・path・staging を検証
-2. repo-wide lock を取得
-3. lock 後に状態を再検証（TOCTOU）
-4. worktree を temp + rename で反映
-5. index を更新
-6. commit を作成
-7. ref を atomic に更新
-8. audit を記録
-9. unlock
+2. scope に応じた lock を取得
+3. 変更対象の mtime / size / existence を再検証
+4. worktree を per-file temp + rename で反映
+5. index を replace
+6. ref を CAS で更新
+7. audit を記録
+8. unlock
 ```
 
-### 5.2 原子性
+### 5.2 原子性と部分適用
 
-- object / pack / ref / index は atomic write。
+- object / ref / index / repo file は atomic write。
 - worktree は per-file temp + rename。完全 rollback はしない。
 - index / ref は最後に更新する。
 - 失敗時は `status` で差分が見え、`checkout` で修復できる。
-- lock timeout は `REPO_BUSY`。
-- addon の `repo.apply` も同じ transaction を通る。
+- addon の `repo.apply` は §7.5 の追加保護を持つ。
+- lock timeout は `REPO_BUSY`。retry 方針は core の既存契約に従う。
+
+### 5.3 観測される中間状態
+
+ref 更新後・index 適用前に `status` を読むと「新 HEAD × 旧 index」が見える。
+これは既存挙動であり、transaction の commit point は ref 更新とする。
+unsafe で worktree の dir fsync を切る場合も、index は最後に更新する。
+部分適用を検出できるよう、addon apply では transaction marker を置く。
 
 ---
 
@@ -209,80 +266,98 @@ mode = "critical"   # default
 - `status --json` に `"durability":"unsafe"` を出す。
 - `fsck` と `commit` は unsafe の warning を出す。
 - CI は critical のみ。unsafe はベンチ専用。
+- 名前は Rust の `unsafe` と衝突するため、内部型は `Durability::Unsafe` とし、
+  コードコメントで「Rust の unsafe ではない」と明記する。
 
 ### 6.2 unsafe が省略するもの
 
 - object temp file の `sync_all`
-- object / ref / index / repo config / registry の directory fsync
-- pack の file / directory fsync
-- checkout の directory fsync
+- object / ref / index / repo config の directory fsync
+- worktree checkout の directory fsync
 - audit の fsync
-- commit 時の object 存在・型の再検証（D15 の緩和）
-- pack publish 後の再読み・再検証（G8 の緩和）
-- Phase 2/3 で効果を測ってから、zstd level と worker 既定値の調整を追加する
 
-### 6.3 unsafe でも残すもの
+### 6.3 unsafe でも省略しないもの
 
+- commit 時の object 存在・型の検証（D15 の保証を維持。100k でも約 0.1 秒）
+- pack の file / directory fsync、pack publish 後の再読み
+- **gc / pack / prune は durability 設定に関係なく常に critical**
 - temp file + rename の原子性
 - object ID のための hash 計算
 - 署名・trust・compat の検証
-- lock（single writer）
+- writer lock（single writer）
 - 依存検査
 - `fsck` の完全検証（明示実行時）
 - path 検証、`.metro` への直接アクセス禁止
 
 ### 6.4 不変条件
 
-- unsafe でも、正常終了した操作の内容は正しい。
-- 異常終了・電源断では、直近の write を失う可能性がある。
+- unsafe でも、メモリ上の検証を通過した操作の内容は正しい。
+- commit は存在しない object を指す ref を作らない（D15 を維持）。
+- 異常終了・電源断では、直近の fsync 前 write を失う可能性がある。
+- gc / pack / prune は unsafe でも耐久性を保つ。
 - 異常終了後に `fsck` が破損を検出できること。
 - unsafe の結果を critical の結果として表示しない。
 
-### 6.5 ベンチ比較
+### 6.5 D13 / D15 との関係
+
+- D13 の「bulk durability は採用しない」は critical の既定として維持する。
+- D30 は D13 の代替ではなく、ベンチ専用の明示 opt-in。
+- D15 の「commit は存在＋型を検証、hash は fsck」は unsafe でも維持する。
+- D1 の電源断合格条件は critical にのみ適用する。unsafe には適用しない。
+
+### 6.6 プラットフォーム
+
+- `fsync_dir` は Windows で no-op（既存実装）。unsafe の速度差は主に Linux / WSL ext4。
+- ベンチ表にはプラットフォームを明記する。
+- Windows の rename / flush 挙動は別途計測する。
+
+### 6.7 ベンチ比較
 
 - 耐久性を揃えた比較: metro `critical` vs Git `core.fsync=all`
 - 最大速比較: metro `unsafe` vs Git `default`
 - 混ぜない。スライドには `unsafe (fsync off)` と明記する。
-- unsafe は add / commit に効く。diff / fsck / status は別の最適化が必要。
+- Git `default` を「fsync なし」と表現しない（一部メタデータは fsync し得る）。
+- unsafe は add / commit / checkout に効く。diff / fsck / status は別の最適化が必要。
 
 ---
 
 ## 7. Addon capability（D32）
 
-### 7.1 API 版
+### 7.1 API 版と manifest
 
-- `api = 1`: read-only のまま凍結。
-- `api = 2`: capability 対応。
-- MetroAPI v1 は凍結。write は **MetroWriteAPI v1**（または MetroAPI v2）として別仕様。
+- `manifest = 1` / `api = 1`: read-only。凍結。
+- `manifest = 2` / `api = 2`: capability 対応。
+- `api = 2` では `permissions` を使わず、`[addon.capabilities]` を正とする。
+  `permissions` との併記は manifest 検証エラー。
+- MetroAPI v1 は凍結。write は **MetroWriteAPI v1** として別仕様。
 - Timetable v0.1 の wire format は変えない。method 名だけ追加する。
 
-### 7.2 manifest
-
 ```toml
+manifest = 2
+
 [addon]
 api = 2
 runtime = "exec"
 
 [addon.capabilities]
-worktree = "write"        # none | read | write
-repo = "stage-commit"     # none | read | stage-commit
-net = false
+allow = ["worktree.write", "worktree.delete", "repo.stage", "repo.commit"]
 ```
 
-### 7.3 capability
+### 7.2 capability
 
 | capability | できること | 危険度 | 初期提供 |
 |---|---|---|---|
 | `repo.read` | 既存 MetroAPI v1 | 低 | 全 addon |
 | `worktree.read` | worktree 読み取り | 低 | 全 addon |
-| `worktree.write` | staging 経由で worktree を変更 | 中 | signed + consent |
+| `worktree.write` | staging 経由で worktree の作成・更新・rename | 中 | signed + consent |
+| `worktree.delete` | worktree の削除 | 中 | signed + consent（個別） |
 | `repo.stage` | index 更新 | 中 | signed + consent |
-| `repo.commit` | current line に commit | 高 | official-only |
+| `repo.commit` | pinned line への commit | 高 | official-only |
 | `repo.ref` | ref / tag 操作 | 重大 | 禁止 |
 | `repo.gc` | gc / prune | 重大 | 禁止 |
 | `net` | 外部通信 | 高 | 後日 |
 
-### 7.4 grant
+### 7.3 grant
 
 ```toml
 # .metro/addons/grants.toml
@@ -292,23 +367,38 @@ version = 1
 digest = "<BLAKE3>"
 version = "1.2.3"
 key_id = "<16 hex>"
-capabilities = ["worktree.write", "repo.stage-commit"]
+repo_id = "<repo identifier>"
+granted_by = "<user identifier>"
+granted_on = "<device installation id>"
+capabilities = ["worktree.write", "repo.stage"]
 granted_ns = 123456789
-granted_by = "user"
 ```
 
 - repo-local。device config には置かない（D26）。
 - package digest / version に一致する場合だけ有効。
+- `repo_id` / `granted_by` / `granted_on` が一致しない場合は再同意。
+  `.metro` ごとコピーされた grant をそのまま信頼しない。
 - install 時に明示同意。`--yes` だけでは RW を付与しない。
 - version / digest 変更で失効し、再同意。
 - `addon remove` / `addon revoke` / `key revoke` で失効。
 - 依存 addon に capability を継承しない。
-- grant ファイルは addon から触れない。
+- grant ファイルは **API 経由では** addon から触れない（OS レベルでは §7.9）。
+- grant の更新は atomic write。破損時は fail closed（全 grant 無効）。
+
+### 7.4 install と run
+
+- install は capability を表示し、明示同意を取る。
+- `addon run` は起動前に grant を再検証する。
+- **write capability を持つ addon は、起動直前に展開ツリーの digest を再構築し、
+  registry と照合する**。不一致なら実行拒否。
+- `addon.run` 開始時の line id を pin し、`repo.commit` はその line にだけ許可する。
+  途中で `metro change` されても別 line に commit しない。
+- staging dir は `metro_dir` の外に private に作る（§7.5）。
 
 ### 7.5 staging + `repo.apply`
 
 ```text
-METRO_ADDON_STAGING=/tmp/metro-addon-<session>/
+METRO_ADDON_STAGING=<private temp dir>/metro-addon-<session>/
 ```
 
 ```json
@@ -325,14 +415,23 @@ METRO_ADDON_STAGING=/tmp/metro-addon-<session>/
 }
 ```
 
-- `changes` は `worktree.write`、`stage` は `repo.stage`、`commit` は `repo.commit` を要求する。
+- `changes.put` / `rename` は `worktree.write`、`delete` は `worktree.delete`、
+  `stage` は `repo.stage`、`commit` は `repo.commit` を要求する。
 - 1 つでも未 grant なら transaction 全体を拒否する。
-- staging は repo の外に置き、host が通常ファイルだけを受理する。
+- **dirty / untracked の保護**:
+  - 対象 path に unstaged 変更または untracked file がある場合、全体を拒否する。
+  - ユーザーの `checkout --force` 相当の明示 opt-in なしに上書きしない。
+  - 適用前に旧内容を `.metro/addons/apply/<txid>/` に退避する。
+  - `metro addon apply --rollback <txid>` を提供する。
+- staging は private dir（0700）に作り、host が通常ファイルだけを受理する。
+  - `O_NOFOLLOW` 相当で open し、stat→open の差し替えを避ける。
+  - 読み取り中にサイズ上限を強制する。
+  - Windows は `%TEMP%` 配下 + reparse point 拒否。
 - path は相対 UTF-8。絶対パス、`..`、`.metro`、NUL、Windows 予約名を拒否する。
 - 既存パスの symlink 経由の escape を拒否する。
-- 初期版では mode / symlink 変更を禁止する。
-- 削除は tracked file のみ。
-- host が lock 下で検証・適用し、audit に記録する。
+- 既存ファイルの mode は保持する。mode 変更は初期版では禁止。
+- `repo.apply` の timeout は 300 秒。部分 commit はしない。
+- 適用前に transaction marker を置き、crash 時は部分適用を検出できるようにする。
 
 ### 7.6 official-only
 
@@ -340,26 +439,43 @@ METRO_ADDON_STAGING=/tmp/metro-addon-<session>/
 
 - official key_id に一致
 - digest が official allowlist に一致
-- manifest が `official = true`
+- manifest が `[addon.native] official = true`
 - それでも user consent は必須
 - official key の revoke / rotation / digest revoke を用意
+
+official key 集合:
+
+- metro バイナリに埋め込んだ official 公開鍵セットを正とする。
+- ユーザー上書きは device config の明示設定のみ。
+- 更新は metro リリースに同梱する。
+- `metro official revoke <key_id>` と有効期限を持つ。
+- official key 集合が未定義・空の場合、`repo.commit` は許可しない（fail closed）。
 
 ### 7.7 失敗時の扱い
 
 | 事象 | 挙動 |
 |---|---|
-| grant なし | `PERMISSION_DENIED`、部分適用なし |
+| grant なし / 不一致 | `PERMISSION_DENIED`、部分適用なし |
 | capability 不足 | transaction 全体を拒否 |
 | path traversal | 全体拒否 |
 | symlink / 特殊ファイル | 全体拒否 |
 | staging 上限超過 | 全体拒否 |
+| dirty / untracked 対象 | 全体拒否 |
 | lock timeout | `REPO_BUSY`、変更なし |
-| apply 中の crash | index / ref は未更新。worktree は `status` / `checkout` で回復 |
+| apply 中の crash | marker で検出。index / ref は未更新。rollback 可能 |
 | addon の途中終了 | staging 破棄、変更なし |
-| version / digest 変更 | grant 失効、再同意 |
+| 展開ツリー digest 不一致 | 実行拒否 |
+| version / digest / repo / device 変更 | grant 失効、再同意 |
 | key revoke | 即時拒否 |
+| audit 書込み失敗（addon write） | apply を中止（core の通常操作は D20 のまま） |
 
-### 7.8 OS sandbox の注意
+### 7.8 audit
+
+- `addon.grant` / `addon.revoke` / `addon.apply` / `addon.rollback` を記録する。
+- audit は commit point ではない（D20）。ただし addon write では audit 失敗時に
+  apply を中止する。grant の失効判断を audit に依存させない。
+
+### 7.9 OS sandbox の注意
 
 現状の addon はユーザー権限の外部プロセスであり、API で read-only と言っても
 OS 的には worktree や `.metro` を直接書ける。D32 の capability は API 契約・監査・
@@ -370,18 +486,19 @@ job object / 専用ユーザーなどを導入する。
 
 ---
 
-## 8. Official native `.maps` profile（D31）
+## 8. Official native profile（D31）
 
 ### 8.1 形式
 
-- `.nmaps` は**新しいコンテナ形式ではない**。
-- 中身は `.maps` と同じ tar + footer + Ed25519。
-- `.nmaps` は official native profile の配布マーカーとしてのみ使う。
-- 通常の `.maps` は今までどおり。
+- **`.maps` のみを受理する。`.nmaps` 拡張子は採用しない。**
+- official native は `.maps` の manifest と official key で表現する。
+- 中身は同じ tar + footer + Ed25519。
 
 ### 8.2 条件
 
 ```toml
+manifest = 2
+
 [addon]
 api = 2
 runtime = "exec"
@@ -390,8 +507,7 @@ runtime = "exec"
 official = true
 
 [addon.capabilities]
-worktree = "write"
-repo = "stage-commit"
+allow = ["worktree.write", "repo.stage", "repo.commit"]
 
 [addon.entry]
 linux-x86_64 = "bin/tool"
@@ -410,38 +526,47 @@ linux-aarch64 = "bin/tool"
 ## 9. VRW の境界強制
 
 - `metro-core` は repo / worktree の write に `std::fs` を使わない。
-- `metro-storage` の write API は最終的に `metro-vrw` に移す。
+- `.metro` 配下は原則すべて VRW。addon cache / package registry / keys / audit を含む。
+- 除外は **`metro_dir` の外の device state** と `.maps` build 出力のみ。
 - 移行期は `#[doc(hidden)]` + `scripts/check-write-boundary.sh` で検査する。
-- 許可する例外:
+- 境界チェックには**負例テスト**を置く。`metro-core` に `fs::write` を 1 行入れたら
+  CI が落ちることを確認する。
+- 許可例外:
   - `metro-vrw` 内部
-  - device config / keys / addon cache / official index cache
-  - `.maps` build / install など repo 外のファイル
-- CI に境界チェックを追加する。
+  - device config / device keys / official index cache
+  - `.maps` build / sign の出力
+  - tests の一時ディレクトリ
 
 ---
 
 ## 10. 性能設計
 
-- `write_objects(&[Object])` / `repo.apply` のバッチ API を必須にする。
+- `write_objects(&[Object])` / `apply_worktree` のバッチ API を必須にする。
 - per-object の trait object / 仮想呼び出しをしない。
 - `Backend` は enum。
 - profile のスロットは VRW 内で維持する。
+  `[count] file_fsync` / `worktree_dir_fsync` の移設先を明記する。
 - critical / unsafe で同じコードを通す。
 - VRW 導入前後で 2k perf gate と 100k ベースラインを比較する。
+- lock 階層（repo → line → nested → packs）を型とテストで固定する。
+- pack shared lock の所有者を storage に固定し、VRW は reader を借りる。
 
 ---
 
 ## 11. 移行手順
 
-1. `metro-vrw` crate の骨格（Actor / Policy / WriteRequest / Backend）
-2. `Critical` backend を既存処理の薄いラッパーとして実装
-3. ref / index / object write を VRW 経由に（挙動は変えない）
-4. worktree / checkout / pack write を VRW 経由に
-5. `Unsafe` backend を追加し、100k で critical と比較
-6. addon `repo.apply` / capability grant を追加
-7. `Memory` / `Fault` backend を追加し、crash test を VRW に集約
-8. 境界チェックを CI に追加
-9. `metro-storage` から write API を削除（完全分割）
+1. **O0**: 現 HEAD の 100k 再ベースライン
+2. **U0**: fsync のみの unsafe プロトタイプを storage policy で実装し、効果を測定
+3. **V1**: `metro-vrw` crate の骨格（Actor / Scope / Policy / Tx / Backend）
+4. **V2**: ref / index / object write を VRW へ（挙動不変）
+5. **V3**: worktree / checkout / repo file write を VRW へ
+6. **V4**: 境界チェックを CI に追加（負例テスト付き）
+7. **V5**: `metro-storage` から write API を削除
+8. **A1**: capability schema / grant / audit / `addon list` 表示
+9. **A2**: `worktree.write` / `worktree.delete` + staging + `repo.apply`
+10. **A3**: `repo.stage` / `repo.commit`（official-only）
+11. **D31**: official native profile は A3 の後に再承認
+12. **並行**: status / diff / fsck の読み取り最適化を別トラックで進める
 
 ---
 
@@ -463,6 +588,7 @@ linux-aarch64 = "bin/tool"
 - unsafe vs Git `default`
 - 同じ表で混ぜない
 - unsafe の数値を通常性能として表示しない
+- Git の版と `core.fsync` / `core.fsyncMethod` を表に併記する
 
 ### 12.3 既知の最新値（2026-11-15、100k）
 
@@ -479,13 +605,21 @@ linux-aarch64 = "bin/tool"
 
 fsck 再測（G7/G8 後、warm）: loose 4.550 s / packed 2.815 s。
 
-### 12.4 受入
+### 12.4 受入テスト
 
-- critical の性能を退行させない。
-- unsafe で add / commit が明確に改善する。
-- `fsck` は unsafe でも破損を検出できる。
-- CI は critical のみで green。
-- 100k の結果を docs/bench に記録する。
+1. **unsafe × 電源断**: add / commit / checkout の各境界で 10 サイクル。
+   コミット済み object が失われないこと。
+2. **commit 不変条件**: unsafe でも object 欠落 index の commit が失敗すること。
+3. **gc / pack**: unsafe でも pack publish / prune が critical で動くこと。
+4. **addon apply のデータ保護**: dirty / untracked 拒否、crash 後の rollback、byte 一致。
+5. **grant の非移送**: repo コピー / device 変更で再同意。
+6. **同意後の改ざん検出**: 展開ツリー変更で `addon run` 拒否。
+7. **lock**: 2 line の並列 commit、repo→line→nested の順序、自己 deadlock なし。
+8. **境界チェックの負例**: `metro-core` に `fs::write` を入れたら CI が落ちる。
+9. **path / staging 敵対試験**: `..`、絶対パス、`.metro`、NUL、予約名、symlink 差し替え。
+10. **API 版の相互運用**: api=1 が新 metro で動く、api=2 + permissions 併記を拒否。
+11. **性能パリティ**: V2/V3 前後で 2k 構造カウンタと 100k が退行しない。
+12. **profile counters**: `file_fsync` / `worktree_dir_fsync` の移設後も perf gate が通る。
 
 ---
 
@@ -495,8 +629,9 @@ fsck 再測（G7/G8 後、warm）: loose 4.550 s / packed 2.815 s。
 - `repo.ref` / `net` capability
 - zstd level / worker 既定値の unsafe 最適化
 - `repo.checkout` など高レベル write API
-- `.nmaps` 拡張子を正式採用するか（現時点は profile 名）
+- `.nmaps` 拡張子（現時点では採用しない）
 - 別バイナリ `metro-unsafe` の要否
+- status / diff / fsck の読み取り最適化
 
 ---
 
@@ -505,23 +640,28 @@ fsck 再測（G7/G8 後、warm）: loose 4.550 s / packed 2.815 s。
 ### D30
 
 `durability.mode = "unsafe"` を追加する。ベンチマーク専用の明示 opt-in とし、
-fsync 全廃、commit / pack の再検証省略を行う。既定は `critical`、CI は critical のみ。
-fail 時は fsck で検出できることを条件とする。
+object / ref / index / repo config / worktree / audit の fsync を省略する。
+commit 時の object 存在・型検証、pack の fsync と再読み、gc / pack / prune は
+critical 固定とする。既定は `critical`、CI は critical のみ。
+D15 の commit 検証と D1 の critical 合格条件は維持する。
 
 ### D31
 
-`.nmaps` は新しいコンテナ形式にしない。`.maps` の official native profile とし、
-同じ tar + footer + Ed25519、`runtime = "exec"`、official key、完全一致 platform を要求する。
+official native は `.maps` の manifest と official key で表現する。
+`.nmaps` 拡張子は採用しない。`runtime = "exec"`、official key、完全一致 platform、
+`[addon.native] official = true` を要求する。official でも D32 の consent は必須。
 
 ### D32
 
-D23 を改訂し、`api = 2` の capability model を追加する。既定 deny、repo-local grant、
-package digest/version 一致、明示同意、host-mediated write、staging + `repo.apply`、
-audit、revoke を必須とする。`repo.commit` は初期版 official-only。
-raw `.metro` アクセスは禁止する。
+D23 を改訂し、`manifest = 2` / `api = 2` の capability model を追加する。
+既定 deny、repo-local grant、digest / version / repo / device 一致、明示同意、
+host-mediated write、staging + `repo.apply`、audit、revoke を必須とする。
+`repo.commit` は初期版 official-only。raw `.metro` アクセスは禁止する。
+dirty / untracked の保護、rollback、起動時 digest 再検証を含む。
 
 ### D33
 
-`metro-vrw` を新設し、repo / worktree の write をすべて VRW に集約する。
+`metro-vrw` を新設し、repo / worktree の write をすべて VRW の transaction に集約する。
+VRW は VCS の意味論を持たず、core が transaction closure の中で意味論を実行する。
 `metro-storage` は read-only の物理層、`metro-core` は VRW のクライアントとする。
 D30 / D32 は VRW の policy として実装する。

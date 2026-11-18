@@ -278,8 +278,9 @@ sudo python3 scripts/baseline.py --vcs metro --sizes 1000,10000,100000
 mode = "unsafe"
 ```
 
-- object / ref / index / pack / checkout / audit の fsync を省略する。
-- commit 時の object 存在・型の再検証、pack publish 後の再読みも省略する。
+- object / ref / index / repo config / worktree / audit の fsync を省略する。
+- commit 時の object 存在・型の検証（D15）は **unsafe でも維持**する。
+- **pack の fsync・publish 後の再読み、gc / pack / prune は critical 固定**。
 - temp + rename、hash、署名・trust・compat、lock、path 検証は残す。
 - 異常終了・電源断では直近の write を失う可能性がある。
 - CI は critical のみ。unsafe の結果を通常性能として表示しない。
@@ -292,14 +293,16 @@ mode = "unsafe"
 | `unsafe` | Git `default` | 最大速比較（両者 fsync なし） |
 
 同じ表で両者を混ぜない。スライドには `unsafe (fsync off)` と明記する。
+Git `default` を「fsync なし」と表現しない。Git の版と `core.fsync` 設定を併記する。
 
-- unsafe は add / commit に効く。
+- unsafe は add / commit / checkout に効く。
 - diff / fsck / status は fsync ではなく読み取り・走査コストなので、別途最適化する。
+- unsafe は Windows では fsync_dir が no-op のため、主な効果は Linux / WSL ext4。
 - 詳細: `docs/VRW.md` §6。
 
 ## 18. 最適化前の再基準（D33）
 
-VRW 導入と unsafe の前に、現 HEAD で次を再測する。
+最適化・unsafe・VRW の前に、現 HEAD で次を再測する。
 
 ```sh
 sudo python3 scripts/baseline.py --vcs both --sizes 1000,10000,100000 \

@@ -328,55 +328,77 @@
   - Node の場所は device config の `node.path`、`METRO_NODE`、`PATH` の順で解決する（D23 / PACKAGE §11.7）。
   - 2026-11-19: Node 22.14.0 と 24.22.3 で `v0.3-addon` 47/47、full CI は 24.22.3 で green。
 
-### D30. durability `unsafe`（決定済み 2026-11-19）
+### D30. durability `unsafe`（決定済み 2026-11-19、レビュー反映）
 
 - 背景: 機能追加を止め、最適化とプレゼン用の最大速モードが必要になった。
 - **決定**:
   - repo config に `[durability] mode = "critical" | "unsafe"` を追加する。既定は `critical`。
   - `unsafe` はベンチマーク / プレゼン専用の明示 opt-in。環境変数では有効化しない。
-  - fsync 全廃（object / ref / index / repo config / pack / checkout / audit）、
-    commit 時の object 存在・型の再検証、pack publish 後の再読みを省略する。
+  - unsafe が省略するのは **fsync のみ**:
+    object / ref / index / repo config / worktree / audit。
+  - commit 時の object 存在・型の検証（D15）は **unsafe でも維持**する。
+    100k でも約 0.1 秒で、ホットパスではない。
+  - pack の fsync・publish 後の再読み、**gc / pack / prune は durability 設定に関係なく critical 固定**。
   - temp + rename、hash、署名・trust・compat、lock、依存検査、path 検証は残す。
   - `status` / `fsck` / `commit` は unsafe を明示する。CI は critical のみ。
   - ベンチは critical vs Git `core.fsync=all`、unsafe vs Git `default` を混ぜない。
+  - D13 の critical 既定と D15 は維持。D1 の電源断合格条件は critical のみ。
 - 詳細: `docs/VRW.md` §6。
 
-### D31. official native `.maps` profile（決定済み 2026-11-19）
+### D31. official native `.maps` profile（決定済み 2026-11-19、レビュー反映）
 
-- 背景: 公式の Rust バイナリ addon を配りたいが、新しいコンテナ形式は増やしたくない。
+- 背景: 公式の Rust バイナリ addon を配りたいが、新しいコンテナ形式も拡張子も増やしたくない。
 - **決定**:
-  - `.nmaps` は新しい形式にしない。`.maps` の **official native profile** とする。
-  - 中身は同じ tar + footer + Ed25519。`runtime = "exec"` 必須。
-  - `[addon.native] official = true`、official key_id、完全一致 platform entry を要求する。
-  - `any` fallback は禁止。official でも D32 の consent は必須。
+  - **`.maps` のみを受理する。`.nmaps` 拡張子は採用しない。**
+  - official native は `.maps` の manifest と official key で表現する。
+  - `manifest = 2` / `api = 2`、`runtime = "exec"`、`[addon.native] official = true` を要求する。
+  - official key 集合は metro バイナリに埋め込み、リリースで更新する。
+    未定義・空なら `repo.commit` は許可しない（fail closed）。
+  - 完全一致 platform entry 必須。`any` fallback は禁止。
+  - official でも D32 の consent は必須。
   - `addon verify` は `profile = "official-native"` を表示する。
 - 詳細: `docs/VRW.md` §8。
 
-### D32. addon capability grant（D23 改訂、決定済み 2026-11-19）
+### D32. addon capability grant（D23 改訂、決定済み 2026-11-19、レビュー反映）
 
 - 背景: 今後の addon 開発では write が必要になるが、D23 の read-only 境界は維持したい。
 - **決定**:
-  - `api = 1` は read-only のまま凍結。`api = 2` で capability を宣言できる。
-  - capability: `worktree.write` / `repo.stage` / `repo.commit`。
+  - `manifest = 1` / `api = 1` は read-only のまま凍結。
+    `manifest = 2` / `api = 2` で capability を宣言できる。
+  - `api = 2` では `permissions` を使わず、`[addon.capabilities]` を正とする。
+    併記は manifest 検証エラー。
+  - capability: `worktree.write` / `worktree.delete` / `repo.stage` / `repo.commit`。
     `repo.ref` / `repo.gc` / `device` は禁止。`net` は後日。
   - 既定 deny。repo-local grant に package digest / version と一致して記録された場合だけ有効。
+  - grant は `repo_id` / `granted_by` / `granted_on` に束縛する。
+    不一致なら再同意。`.metro` ごとコピーされた grant を信頼しない。
   - install 時に明示同意。`--yes` だけでは RW を付与しない。
   - write は host-mediated API のみ。raw `.metro` アクセスは禁止。
   - staging + `repo.apply`。path 検証、lock、audit、revoke、version/digest 変更時の再同意を必須とする。
-  - `repo.commit` は初期版 official-only。
+  - dirty / untracked の対象は全体拒否。旧内容を退避し、`addon apply --rollback` を提供する。
+  - write capability を持つ addon は、起動時に展開ツリーの digest を再検証する。
+  - `repo.commit` は run 開始時に pin した line にだけ許可する。初期版は official-only。
   - OS sandbox は D32 に含めない。現状は API 契約であり、直接 FS 書き込みは防げない。
 - 詳細: `docs/VRW.md` §7。
 
-### D33. `metro-vrw` 完全分割（決定済み 2026-11-19）
+### D33. `metro-vrw` 完全分割（決定済み 2026-11-19、レビュー反映）
 
 - 背景: D30 / D32 の policy と write 経路が core / storage に散らばるのを避ける。
 - **決定**:
   - 新 crate `crates/metro-vrw` を作り、repo / worktree の write をすべて集約する。
   - `metro-storage` は read-only の物理層、`metro-core` は VRW のクライアントにする。
-  - `metro-vrw` が transaction、lock、durability、capability、audit、path 検証、staging を持つ。
-  - read は VRW を通さない。device config / keys / addon cache / official index cache は対象外。
+  - VRW は VCS の意味論を持たない。`transaction(scope, actor, closure)` と
+    `write_objects` / `replace_index` / `cas_ref` / `apply_worktree` などの
+    primitive だけを公開し、commit / tree / merge は core が closure 内で実行する。
+  - `Scope::Line` / `Scope::Repo` で line lock / repo-wide lock を選ぶ。
+    lock 順序は repo → line → nested → packs。
+  - pack の reader 用 shared lock は `metro-storage` が所有する。
+    VRW は独自の `ObjectStore` / pack cache を持たない。
+  - `.metro` 配下は原則すべて VRW の対象（addon cache / package registry / keys / audit を含む）。
+    除外は `metro_dir` 外の device state と `.maps` build 出力のみ。
   - `metro-core` から repo / worktree への直接 `std::fs` write を禁止する。
-  - 移行は薄いラッパーから始め、境界チェックを CI に追加する。
+  - 移行は fsync のみの unsafe プロトタイプ → VRW 骨格 → ref/index/object →
+    worktree → 境界チェックの順。境界チェックには負例テストを置く。
 - 詳細: `docs/VRW.md` §3–§11。
 
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
