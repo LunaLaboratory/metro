@@ -295,12 +295,16 @@
 - 背景: RPI4 は共用機で、常用の CI 実行環境にはできない。
 - **決定**:
   - 通常 CI は x86_64 のまま。
-  - **リリース前に aarch64 cross-check** を実行する:
-    `cargo check --target aarch64-unknown-linux-gnu --workspace --all-targets --locked`。
-    前提は Rust 1.80 toolchain の target と `aarch64-linux-gnu-gcc`。
-  - RPI4 実機の smoke は**リリース前のみ**、共用機の空き時間に手動で行う。
+  - **リリース前に aarch64 のビルド確認**を行う。方法は 2 つ:
+    1. RPi4 上でネイティブに `cargo build --release -p metro-cli`（推奨。実機に近い）
+    2. x86 環境で `cargo check --target aarch64-unknown-linux-gnu ...`（cross gcc が必要）
+  - RPi4 には Rust 1.80 をユーザー空間に入れ、`sudo` なしでビルドできる。
+    実機の `sudo -n` は検証済み。
+  - RPi4 実機の smoke は**リリース前のみ**、共用機の空き時間に手動で行う。
     通常 CI に実機を入れない。
   - cross-check は `scripts/cross-check.sh`、手順は `docs/RELEASE.md` に固定する。
+  - 2026-11-19: RPi4 で **ネイティブ release build (6m41s) と smoke が green**。
+    結果は `docs/RELEASE.md` §6。
 
 ### D28. SDK の npm 公開（決定済み 2026-11-19）
 

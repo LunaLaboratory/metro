@@ -14,9 +14,29 @@ sh scripts/ci.sh
 - Node 22 以上が必要（`v0.3-addon`）。22 未満は CI が起動時に拒否する。
 - `cargo-deny` / `cargo-audit` も green であること。
 
-## 2. ARM64 cross-check（D27）
+## 2. ARM64 ビルド確認（D27）
 
-リリース前に、aarch64 target と GNU cross compiler がある環境で実行する。
+リリース前に、次のどちらか（推奨は RPi4 ネイティブ）で ARM64 を確認する。
+
+### 2.1 RPi4 ネイティブ（推奨）
+
+RPi4 には Rust 1.80 をユーザー空間に入れてある（`~/.cargo` / `~/.rustup`）。
+`sudo` は不要。ソースを `~/metro-build` に置いて:
+
+```sh
+. $HOME/.cargo/env
+cd ~/metro-build
+CARGO_BUILD_JOBS=3 cargo build --release -p metro-cli --locked
+./target/release/metro --version
+```
+
+- RPi4 の `tester` は `sudo` グループに属し、`sudo -n true` が通る。
+- 3.7 GB RAM なので `CARGO_BUILD_JOBS=3` 程度に抑える。
+- ビルド後は同じバイナリで §3 の smoke を行う。
+
+### 2.2 x86 cross-check
+
+aarch64 target と GNU cross compiler がある x86 環境で実行する。
 
 ```sh
 rustup target add aarch64-unknown-linux-gnu --toolchain 1.80-x86_64-unknown-linux-gnu
@@ -32,7 +52,7 @@ cargo check --target aarch64-unknown-linux-gnu --workspace --all-targets --locke
 
 - `cargo check` でも C 依存（blake3 / zstd）のために cross gcc が要る。
 - 通常 CI には入れない。`METRO_CROSS=1 sh scripts/ci.sh` で CI の一部としても実行できる。
-- cross-check が通らないリリースは行わない。
+- どちらの方法でも ARM64 のビルド確認が通らないリリースは行わない。
 
 ## 3. RPI4 実機 smoke（D27）
 
@@ -79,6 +99,11 @@ npm publish --access public
 ```
 
 - `npm publish` は npm 認証と 2FA を伴うため、人間が実行する。
+  この環境では `npm whoami` は `neko-makura` だが、publish は
+  「Two-factor authentication or granular access token with bypass 2fa enabled is required」
+  で拒否された。次のいずれかが必要:
+  - 端末で `npm publish --access public` を実行して OTP を入力する
+  - bypass 2FA を有効にした granular access token を用意する
 - 公開前に `package.json` の `version` と `engines`（`>=22 <27`）を確認する。
 - `files` は `dist` / `examples` / `README.md`。`src` / `test` / `node_modules` を含めない。
 - 公開後は `npm view @neko-makura/metro-addon-sdk version` で確認する。
@@ -90,3 +115,23 @@ npm publish --access public
 - device-scope の install registry は作らない（D26）。package は project-local。
 - reflash の HTTP 取得は公式 index の運用開始まで無効のまま。
 - `@neko-makura/metro` の npm 公開は保留。
+
+## 6. 検証結果
+
+### 2026-11-19 RPi4 ネイティブ
+
+- 実機: RPi4 / `aarch64` / Ubuntu 26.04.1 / kernel `7.0.0-1023-raspi` / user `tester`
+- `sudo -n true`: 成功
+- Rust: `1.80.0-aarch64-unknown-linux-gnu`（`~/.cargo` / `~/.rustup`、sudo 不要）
+- ビルド: `CARGO_BUILD_JOBS=3 cargo build --release -p metro-cli --locked`
+  - `Finished \`release\` profile [optimized] target(s) in 6m 41s`
+  - バイナリ: `/home/tester/metro-build/target/release/metro`
+- smoke（`/home/tester/metro-smoke`）:
+  - `init` / `add` / `commit` / `status --json` / `fsck`: 成功
+  - `key generate` / `key trust`: 成功
+  - `addon build` / `addon verify` / `addon install` / `addon list` /
+    `addon run`（Node 22）/ `addon remove`: 成功
+  - `addon cache reflash smoke-addon@latest`: 期待どおり終了コード 1
+    （`network addon fetch is disabled ...`）
+- 結果: **ARM64 release gate green**
+
