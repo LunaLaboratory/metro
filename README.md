@@ -54,6 +54,7 @@ v0.1 の規範:
 - `docs/CI.md`: CI/CD（local runner / PR CI / nightly benchmark）
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
 - `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1/P2 実装済み）
+- `docs/METRO-API.md`: Addon 向け MetroAPI v1（読み取り専用、v1 凍結）
 - `docs/bench/2026-11-10-pack.md`: loose vs packed の fsck / commit / storage
 - `docs/bench/2026-11-11-prune-packed.md`: `gc --prune-packed` 後の実運用状態の計測
 - `docs/bench/2026-11-11-pack-build.md`: 並列 pack 構築と compaction
