@@ -1,6 +1,9 @@
 # metro-addon-sdk 実装ハンドオフ
 
 - 日付: 2026-11-18
+- 状態: **実装済み（2026-11-19、[suzuran](.agents/registry/suzuran.md)）**。
+  `sdk/` に `@neko-makura/metro-addon-sdk@0.1.0`。`npm test` 48 件、Node 22/24/26、
+  `npm pack` 検証済み。Metro 側の `addon run` との E2E も確認。
 - 対象: 別エージェント
 - パッケージ: `@neko-makura/metro-addon-sdk`
 - 配置: `projects/software/metro/sdk/`（この worktree 内）
@@ -156,3 +159,24 @@ export interface AddonContext {
 - 完了時は commit し、`docs/handover/metro-addon-sdk.md` の状態を更新する。
 - Metro 側の担当は `hibari`。Timetable / MetroAPI の変更は勝手に入れず、
   まず `agentschat.md` で相談する。
+
+## 10. 完了記録（2026-11-19）
+
+- 実装: `projects/software/metro/sdk/`（`src/` 11 ファイル、`test/` 5 + helpers、example、README）。
+- 依存: 実行時依存なし。devDependency は `typescript` と `@types/node`（Node 22 API 面）。
+- 検証:
+  - `npm run build` clean
+  - `npm test` **48/48**（Node 24.19.0）
+  - `npx node@22` / `npx node@26` でも 48/48
+  - `npm pack` 23 エントリ（dist / README / examples のみ。src / test / node_modules / .ts なし）
+  - tarball を一時プロジェクトへ install し、同梱 example を mock Metro に対して実行
+  - `src` / `dist` に `child_process` / `net` / `fs` なし
+  - Metro 本体の `metro addon run`（`runtime = "node"`）と E2E 成功:
+    `{"result":{"ok":true},"killed":false,"exit_code":0}`
+- 仕様判断:
+  - `worktree.read` のデータ列は凍結 `METRO-API.md` の `data` を採用
+    （`TIMETABLE.md` §3.3 の `data_base64` は古い記載）。
+  - 不正な `addon.run` params は `INVALID_PARAMS`（started を送らない）。
+  - 重複 `addon.run` は `PROTOCOL_INVALID_MESSAGE` で終了。
+  - 10 回/秒を超える `addon.progress` は drop。
+- 残り: publish はまだしない。`.maps` / registry URL は Metro 側 P4 以降。
