@@ -286,6 +286,7 @@ dependencies = [
  "metro-domain",
  "metro-package",
  "metro-sign",
+ "serde_json",
 ]
 
 [[package]]

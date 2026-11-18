@@ -4,6 +4,7 @@
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod addon_cache;
 pub mod audit;
 pub mod branchline;
 pub mod chunk;
@@ -28,6 +29,7 @@ pub mod tree;
 pub mod view;
 pub mod worktree;
 
+pub use addon_cache::{AddonCache, CacheMetadata, CachedAddon, CachedAddonView};
 pub use branchline::{BranchlineConfig, BranchlineEntry, Branchlines};
 pub use diff::{unified_diff, DiffOutput};
 pub use error::CoreError;
