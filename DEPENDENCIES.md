@@ -12,6 +12,7 @@
 | `zstd` | `0.13.4` | object payload の圧縮 | MIT OR BSD-3-Clause OR GPL-2.0 | `zstd-sys` の C ビルド。C コンパイラ必須 |
 | `fs4` | `0.12.0` | `write.lock` の OS ファイルロック | MIT OR Apache-2.0 | persistent lock file。`fs2` は保守停滞のため不採用 |
 | `serde` | `1.0.229` | `config.toml` のシリアライズ | MIT OR Apache-2.0 | derive |
+| `serde_json` | `1.0.154` | Timetable JSONL / MetroAPI の JSON | MIT OR Apache-2.0 | Addon RPC。推移依存 `zmij` / `itoa` |
 | `toml` | `0.8.23` | `config.toml` の読み書き | MIT OR Apache-2.0 | 0.8 系に固定 |
 | `ed25519-dalek` | `=2.1.1` | v0.2.5 の commit 署名 / 検証 | BSD-3-Clause | `metro-sign` だけがリンクする。`rand_core` feature |
 | `rand_core` | `=0.6.4` | 鍵生成（OS RNG） | MIT OR Apache-2.0 | `getrandom` feature |

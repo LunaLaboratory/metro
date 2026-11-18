@@ -23,6 +23,7 @@ pub mod remote;
 pub mod repository;
 pub mod sideline;
 pub mod signing;
+pub mod timetable;
 pub mod tree;
 pub mod view;
 pub mod worktree;
@@ -47,4 +48,5 @@ pub use repository::{
 };
 pub use sideline::{PackMeta, SidelineEntry, Sidelines};
 pub use signing::{CommitVerification, GeneratedKey, KeyRecord, KeyStore};
+pub use timetable::{ErrorObject, Message as TimetableMessage, Sender, TimetableError};
 pub use view::View;
