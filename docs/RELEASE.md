@@ -108,15 +108,17 @@ npm publish --access public
 - `files` は `dist` / `examples` / `README.md`。`src` / `test` / `node_modules` を含めない。
 - 公開後は `npm view @neko-makura/metro-addon-sdk version` で確認する。
 - 本体 `@neko-makura/metro` の platform package / 認証 / publish は保留のまま。
-- **2026-11-19 の現状**:
-  - npm には `0.0.0-stage` の **holding version のみ**が公開されている
-    （description: `Temporary package placeholder for staged publishing`）。
-  - `0.1.0` は npm の staged release 審査待ちで、`npm view` は 404、
-    `npm stage list` も空。`npm install @neko-makura/metro-addon-sdk@0.1.0` はまだ失敗する。
-  - npm のパッケージページには
-    「An operational version to replace this has been submitted for review and is awaiting a staged release.」
-    と表示される。審査完了後に `npm stage list` / `npm stage approve <stage-id>` を確認する。
-  - 審査を待たずに別名で出す場合は、D28 の「SDK のみ公開」の範囲で名前を再決定する。
+- **2026-11-19 公開完了**:
+  - `0.1.0` が `latest`。`npm view` は `0.1.0`、`engines` は `>=22 <27`。
+  - tarball: `https://registry.npmjs.org/@neko-makura/metro-addon-sdk/-/metro-addon-sdk-0.1.0.tgz`
+  - Node 22.14.0 で `npm install @neko-makura/metro-addon-sdk@0.1.0` と ESM import を確認。
+    export: `defineAddon` / `serve` / `RpcError` / `TIMETABLE_VERSION`（`timetable/0.1`）/
+    `METRO_API_VERSION` / 各上限値。
+  - `0.0.0-stage` は staged publishing の placeholder として残る。`latest` は `0.1.0` なので
+    通常の install には影響しない。不要なら `npm deprecate @neko-makura/metro-addon-sdk@0.0.0-stage "..."`
+    で非推奨表示にできる（削除はしない）。
+- **staged publishing は毎回必須ではない**。`npm stage publish` を選んだ場合だけ、
+  各バージョンに maintainer の approve（2FA）が必要。通常の `npm publish` は OTP で直接公開できる。
 
 ## 5. リリース後にやらないこと
 
