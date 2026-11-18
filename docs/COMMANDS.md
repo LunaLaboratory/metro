@@ -312,6 +312,7 @@ metro recover
 - `key` / `verify` / `owners` / `policy`
 - `gc`
 - `view` / `pinned`
+- `addon list` / `addon run <name> [-- <args>...]`（D23 P3）
 - `general.jsonc` と設定コンパイル
 - editor / `shell-init`
 
@@ -331,3 +332,29 @@ metro recover
 - `status` は毎回 working tree をハッシュするため、大規模 repo では遅い。
 - retryable（exit 4）: writer lock busy、ref CAS conflict。
 - integrity（exit 3）: 破損 ref / index / object、未対応 format。
+
+---
+
+## 11. addon（v0.3 / D23 P3）
+
+```text
+metro addon list [--json]
+metro addon run <name> [--json] [-- <args>...]
+```
+
+- `addon list` は install 済み package のうち `[addon]` を持つものだけを出す。
+  出力: name / version / api / permissions / entry の platform 一覧。
+- `addon run` は次を順に検査する:
+  1. package が `[addon]` を持つ（data package は拒否）
+  2. `addon.api` が実装版（1）と一致
+  3. install 済み tree の digest / 署名 / trust / revoke / compat / 依存を再検証
+  4. `addon.entry` から実行 platform の entry を選ぶ（`any` を fallback）
+  5. entry が package 内の通常ファイルであること（正規化・canonical 化）
+  6. manifest の permission を超える method 呼び出しを `PERMISSION_DENIED` で拒否
+- 実行環境: 作業ディレクトリは空の一時ディレクトリ、環境変数は `METRO_ADDON_API` /
+  `METRO_ADDON_PROTOCOL` / `METRO_REPO_ROOT` と OS の最小変数のみ。`PATH` は渡さない。
+- `runtime = "exec"`: entry を直接起動。Unix では実行ビットを付ける。
+- `runtime = "node"`: Metro が `node`（`METRO_NODE` があればその絶対パス）で entry を起動。
+- stdout は Timetable の JSONL 専用。stderr は診断として扱い、失敗時はエラーへ含める。
+- 終了コードが 0 以外、または shutdown timeout（2 秒）で kill した場合は失敗。
+- `-- <args>...` はプロセスの引数ではなく `addon.run.params.args` として渡す。

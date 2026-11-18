@@ -1,6 +1,6 @@
 # package / addon 仕様（D23 決定済み）
 
-- 状態: **決定済み。P1（manifest / `.mpkg`）と P2（検証・install registry）は実装済み。P3 以降は未実装**
+- 状態: **決定済み。P1（manifest / `.mpkg`）・P2（検証・install registry）・P3（addon RPC / `addon run`）は実装済み。P4 以降は未実装**
 - 日付: 2026-11-16
 - 関連: `DECISIONS.md` D23 / `V0.2.5-SIGNING.md` / `REMOTE.md`
 
@@ -129,12 +129,18 @@ metro = ">=0.3.0,<1.0.0"
 # addon の場合だけ存在する
 [addon]
 api = 1
-runtime = "exec"
+runtime = "exec"            # "exec" | "node"
 permissions = ["repo.read", "worktree.read"]
 [addon.entry]
 "linux-x86_64" = "bin/metro-fmt"
 "windows-x86_64" = "bin/metro-fmt.exe"
+# runtime = "node" の場合は JS の入口を置く（例: "any" = "dist/index.js"）
 ```
+
+- `runtime = "exec"`: entry を直接起動する。tar の mode は 0644 のため、run 時に
+  Unix では実行ビットを付ける。
+- `runtime = "node"`: Metro が `node`（または `METRO_NODE` の絶対パス）で entry を起動する。
+  `PATH` は addon に渡さない。Node が見つからなければ run を拒否する。
 
 - `manifest` は manifest 形式の版。未知の版は明示的に拒否する。
 - package の同一性は `name` + `version` + archive digest で扱う。registry は name ごとに
@@ -274,7 +280,7 @@ metro addon run <name> [-- <args>...]
 |---|---|
 | P1 | manifest の解析・検証、`.mpkg` の読み書き・安全な展開（`crates/metro-package`、**実装済み**） |
 | P2 | 署名・digest・信頼の検証、`pkg build/install/list/show/verify/remove`（`metro-core::package`、**実装済み**） |
-| P3 | addon RPC（read-only API）、`addon run`、権限検査 |
+| P3 | addon RPC（read-only API）、`addon run`、権限検査（`metro-core::addon` / `addon_api` / `addon_cache`、**実装済み**） |
 | P4 | 障害試験（破損 archive、パストラバーサル、署名改ざん、compat 違反） |
 | P5 | 仕様の再評価（書き込み API / hooks / registry） |
 

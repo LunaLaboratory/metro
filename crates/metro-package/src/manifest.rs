@@ -123,7 +123,7 @@ impl Manifest {
                     addon.api
                 )));
             }
-            if addon.runtime != "exec" {
+            if addon.runtime != "exec" && addon.runtime != "node" {
                 return Err(PackageError::Unsupported(format!(
                     "addon runtime {:?} is not supported",
                     addon.runtime

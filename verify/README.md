@@ -58,6 +58,7 @@ Current specs:
 | `v0.3-reset` | 24 | 100 | 90 | `reset --hard` and crash recovery |
 | `v0.3-view` | 39 | 100 | 90 | sparse views and immutable pins |
 | `v0.3-package` | 55 | 100 | 90 | signed `.mpkg` install, trust, dependencies and registry |
+| `v0.3-addon` | 47 | 100 | 90 | `addon run`, Timetable lifecycle, MetroAPI read-only, permissions and worktree guards（node 必須。CI 追加は node を持つ環境で） |
 
 The extreme gate is hard but not rigged: every check is an observable
 behaviour or invariant, and the reference implementation scores 500/500. There

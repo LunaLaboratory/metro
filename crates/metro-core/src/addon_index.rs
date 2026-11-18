@@ -219,7 +219,7 @@ pub fn official_archive_url(name: &str, version: &str) -> Result<String, IndexEr
     let tag = if version == "latest" {
         "latest".to_owned()
     } else {
-        version_tag(&parse_version(version).map_err(|error| invalid(error))?)
+        version_tag(&parse_version(version).map_err(invalid)?)
     };
     Ok(format!("{OFFICIAL_BASE}/v1/addon/{name}_{tag}.maps"))
 }
@@ -347,7 +347,7 @@ pub fn device_official_cache_dir() -> Result<PathBuf, IndexError> {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .ok_or_else(|| invalid("LOCALAPPDATA is not set"))?;
-        return Ok(base.join("metro").join("cache").join("official"));
+        Ok(base.join("metro").join("cache").join("official"))
     }
     #[cfg(not(windows))]
     {

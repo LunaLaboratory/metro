@@ -25,6 +25,7 @@ SPEC_MODULES = {
     "v0.3-reset": "specs.v0_3_reset",
     "v0.3-view": "specs.v0_3_view",
     "v0.3-package": "specs.v0_3_package",
+    "v0.3-addon": "specs.v0_3_addon",
 }
 
 

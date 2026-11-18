@@ -4,6 +4,8 @@
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod addon;
+pub mod addon_api;
 pub mod addon_cache;
 pub mod addon_index;
 pub mod audit;
@@ -30,6 +32,10 @@ pub mod tree;
 pub mod view;
 pub mod worktree;
 
+pub use addon::{
+    AddonCommand, AddonError, AddonOutcome, MethodError, MethodHandler, SessionOptions,
+};
+pub use addon_api::{AddonApi, ApiError};
 pub use addon_cache::{AddonCache, CacheMetadata, CachedAddon, CachedAddonView};
 pub use addon_index::{AddonIndex, GlobalIndex, HostTrust, IndexError};
 pub use branchline::{BranchlineConfig, BranchlineEntry, Branchlines};

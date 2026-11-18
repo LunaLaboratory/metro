@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::Duration;
 
+use metro_core::addon::{self, AddonCommand, MethodError, MethodHandler, SessionOptions};
+use metro_core::addon_api::AddonApi;
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
     unified_diff, ChangeKind, CoreError, DiffOutput, FsckReport, IndexEntry, InstallOptions,
@@ -72,6 +74,8 @@ commands:
   pin add <name> <rev|id> | pin list | pin show <name> | pin remove <name>
   key generate | key list | key trust <id> --owner <name> | key revoke <id>
   verify [<rev>] [--all]
+  addon list
+  addon run <name> [-- <args>...]
   pkg install <file> [--update] [--force]
   pkg build <dir> --key <id> --out <file>
   pkg list
@@ -114,6 +118,7 @@ fn main() -> ExitCode {
 enum CliError {
     Usage(String),
     Core(CoreError),
+    Addon(String),
 }
 
 impl From<CoreError> for CliError {
@@ -126,6 +131,7 @@ impl CliError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Usage(_) => EXIT_USAGE,
+            Self::Addon(_) => EXIT_GENERAL,
             Self::Core(error) => {
                 if error.is_retryable() || error.is_unsupported() {
                     EXIT_RETRYABLE
@@ -143,6 +149,7 @@ fn report_error(error: &CliError, json: bool) {
     if json {
         let (code, retryable) = match error {
             CliError::Usage(_) => ("usage", false),
+            CliError::Addon(_) => ("addon", false),
             CliError::Core(core) => (
                 if core.is_retryable() {
                     "retryable"
@@ -165,6 +172,7 @@ fn report_error(error: &CliError, json: bool) {
     match error {
         CliError::Usage(message) => eprintln!("metro: {message}\n\n{USAGE}"),
         CliError::Core(error) => eprintln!("metro: {error}"),
+        CliError::Addon(message) => eprintln!("metro: {message}"),
     }
 }
 
@@ -173,6 +181,7 @@ impl std::fmt::Display for CliError {
         match self {
             Self::Usage(message) => f.write_str(message),
             Self::Core(error) => write!(f, "{error}"),
+            Self::Addon(message) => f.write_str(message),
         }
     }
 }
@@ -279,6 +288,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "tag" => cmd_tag(&global, rest),
         "gc" => cmd_gc(&global, rest),
         "key" => cmd_key(&global, rest),
+        "addon" => cmd_addon(&global, rest),
         "pkg" => cmd_pkg(&global, rest),
         "verify" => cmd_verify(&global, rest),
         "merge" => cmd_merge(&global, rest),
@@ -1297,6 +1307,347 @@ fn print_keys_json(keys: &[KeyRecord]) {
     }
     out.push_str("]}");
     println!("{out}");
+}
+
+/// Enforces the addon manifest's permission list (default deny).
+struct AddonPermissions<'a> {
+    api: AddonApi<'a>,
+    repo_read: bool,
+    worktree_read: bool,
+}
+
+impl MethodHandler for AddonPermissions<'_> {
+    fn call(
+        &mut self,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, MethodError> {
+        let allowed = if method == "worktree.read" {
+            self.worktree_read
+        } else if method.starts_with("repo.") {
+            self.repo_read
+        } else {
+            false
+        };
+        if !allowed {
+            return Err(MethodError::new(
+                "PERMISSION_DENIED",
+                format!("the addon does not declare permission for {method}"),
+            ));
+        }
+        self.api
+            .dispatch(method, params)
+            .map_err(|error| MethodError {
+                code: error.code,
+                message: error.message,
+                data: error.data,
+            })
+    }
+}
+
+fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let action = args
+        .first()
+        .ok_or_else(|| usage("addon requires list | run"))?;
+    let rest = &args[1..];
+    match action.as_str() {
+        "list" | "ls" => cmd_addon_list(global, rest),
+        "run" => cmd_addon_run(global, rest),
+        other => Err(usage(format!("unknown addon action: {other}"))),
+    }
+}
+
+fn cmd_addon_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown addon list option: {value}")))
+            }
+            value => return Err(usage(format!("addon list takes no arguments: {value}"))),
+        }
+    }
+    let repo = global.open()?;
+    let manager = repo.package_manager();
+    let mut addons = Vec::new();
+    for record in manager.list()? {
+        let view = manager.show(&record.name)?;
+        if let Some(addon) = view.manifest.addon {
+            addons.push((record, addon));
+        }
+    }
+    if json {
+        let items: Vec<String> = addons
+            .iter()
+            .map(|(record, addon)| {
+                format!(
+                    "{{\"name\":{},\"version\":{},\"api\":{},\"permissions\":[{}],\"platforms\":[{}]}}",
+                    json_string(&record.name),
+                    json_string(&record.package.version),
+                    addon.api,
+                    addon
+                        .permissions
+                        .iter()
+                        .map(|value| json_string(value))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    addon
+                        .entry
+                        .keys()
+                        .map(|value| json_string(value))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })
+            .collect();
+        println!("{{\"addons\":[{}]}}", items.join(","));
+    } else if addons.is_empty() {
+        println!("no addons installed");
+    } else {
+        for (record, addon) in addons {
+            println!(
+                "{} {} api={} permissions={} platforms={}",
+                record.name,
+                record.package.version,
+                addon.api,
+                addon.permissions.join(","),
+                addon.entry.keys().cloned().collect::<Vec<_>>().join(",")
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut name: Option<String> = None;
+    let mut addon_args: Vec<String> = Vec::new();
+    let mut json = global.json;
+    let mut after_separator = false;
+    for arg in args {
+        if after_separator {
+            addon_args.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_separator = true,
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown addon run option: {value}")))
+            }
+            value => {
+                if name.is_some() {
+                    return Err(usage("addon run takes one package name"));
+                }
+                name = Some(value.to_owned());
+            }
+        }
+    }
+    let name = name.ok_or_else(|| usage("addon run <name> [-- <args>...]"))?;
+    let repo = global.open()?;
+    let manager = repo.package_manager();
+    let view = manager.show(&name)?;
+    let addon = view
+        .manifest
+        .addon
+        .clone()
+        .ok_or_else(|| usage(format!("{name} is a data package, not an addon")))?;
+    if addon.api != addon::API_VERSION {
+        return Err(usage(format!(
+            "{name} requires addon api {}, but metro implements {}",
+            addon.api,
+            addon::API_VERSION
+        )));
+    }
+    let verification = manager.verify_installed(&name)?;
+    if !verification.ok() {
+        let issues = if verification.issues.is_empty() {
+            "verification failed".to_owned()
+        } else {
+            verification.issues.join("; ")
+        };
+        return Err(usage(format!("refusing to run {name}: {issues}")));
+    }
+
+    let package_dir = view
+        .path
+        .canonicalize()
+        .map_err(|error| CliError::Addon(format!("package directory: {error}")))?;
+    let platform = addon_platform();
+    let entry = addon
+        .entry
+        .get(platform)
+        .or_else(|| addon.entry.get("any"))
+        .ok_or_else(|| {
+            usage(format!(
+                "{name} has no entry for {platform} (available: {})",
+                addon.entry.keys().cloned().collect::<Vec<_>>().join(", ")
+            ))
+        })?;
+    let entry_file = view.path.join(entry);
+    let entry_file = if entry_file.is_absolute() {
+        entry_file
+    } else {
+        std::env::current_dir()
+            .map_err(|error| CliError::Addon(format!("addon entry: {error}")))?
+            .join(entry_file)
+    };
+    // Canonicalize only for the containment check and the Unix exec bit.
+    // Windows extended paths (`\\?\C:\...`) are not accepted by Node's loader.
+    let entry_real = entry_file
+        .canonicalize()
+        .map_err(|error| CliError::Addon(format!("addon entry {entry}: {error}")))?;
+    if !entry_real.starts_with(&package_dir) || !entry_real.is_file() {
+        return Err(CliError::Addon(format!(
+            "addon entry {entry} is not a regular file inside the package"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&entry_real)
+            .map_err(|error| CliError::Addon(format!("addon entry: {error}")))?
+            .permissions()
+            .mode();
+        std::fs::set_permissions(&entry_real, std::fs::Permissions::from_mode(mode | 0o755))
+            .map_err(|error| CliError::Addon(format!("addon entry: {error}")))?;
+    }
+
+    let workdir = addon_workdir()?;
+    let command = match addon.runtime.as_str() {
+        "exec" => AddonCommand::new(&entry_real),
+        "node" => AddonCommand::new(resolve_node()?).arg(entry_file.to_string_lossy().to_string()),
+        other => {
+            return Err(CliError::Addon(format!(
+                "unsupported addon runtime: {other}"
+            )))
+        }
+    }
+    .cwd(&workdir)
+    .env("METRO_ADDON_API", addon::API_VERSION.to_string())
+    .env("METRO_ADDON_PROTOCOL", addon::PROTOCOL_VERSION)
+    .env("METRO_REPO_ROOT", repo.root().display().to_string());
+    let options = SessionOptions {
+        args: addon_args,
+        ..SessionOptions::default()
+    };
+    let mut handler = AddonPermissions {
+        api: AddonApi::new(&repo),
+        repo_read: addon.permissions.iter().any(|value| value == "repo.read"),
+        worktree_read: addon
+            .permissions
+            .iter()
+            .any(|value| value == "worktree.read"),
+    };
+    let outcome = addon::run_child(&command, &options, &mut handler);
+    let _ = std::fs::remove_dir_all(&workdir);
+
+    let outcome = outcome.map_err(|error| CliError::Addon(error.to_string()))?;
+    if outcome.killed {
+        return Err(CliError::Addon(format!(
+            "{name} did not exit within the shutdown timeout and was killed"
+        )));
+    }
+    if let Some(code) = outcome.exit_code {
+        if code != 0 {
+            return Err(CliError::Addon(format!(
+                "{name} exited with status {code}{}",
+                if outcome.stderr.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", outcome.stderr.trim())
+                }
+            )));
+        }
+    }
+    if json {
+        println!(
+            "{{\"addon\":{},\"result\":{},\"killed\":{},\"exit_code\":{}}}",
+            json_string(&name),
+            serde_json::to_string(&outcome.result).unwrap_or_else(|_| "null".to_owned()),
+            outcome.killed,
+            outcome
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "null".to_owned())
+        );
+    } else {
+        println!(
+            "{}: {}",
+            name,
+            serde_json::to_string(&outcome.result).unwrap_or_else(|_| "null".to_owned())
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn resolve_node() -> Result<PathBuf, CliError> {
+    if let Some(value) = std::env::var_os("METRO_NODE") {
+        let path = PathBuf::from(value);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(CliError::Addon(format!(
+            "METRO_NODE does not point at a file: {}",
+            path.display()
+        )));
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["node.exe", "node.cmd", "node.bat"]
+    } else {
+        &["node"]
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err(CliError::Addon(
+        "addon runtime \"node\" requires a node binary on PATH or METRO_NODE".to_owned(),
+    ))
+}
+
+fn addon_platform() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "windows-aarch64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-aarch64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x86_64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-aarch64"
+    }
+}
+
+fn addon_workdir() -> Result<PathBuf, CliError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("metro-addon-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&path)
+        .map_err(|error| CliError::Addon(format!("addon work directory: {error}")))?;
+    Ok(path)
 }
 
 fn cmd_pkg(global: &Global, args: &[String]) -> Result<u8, CliError> {

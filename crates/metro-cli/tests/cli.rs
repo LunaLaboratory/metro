@@ -1245,3 +1245,107 @@ fn gc_pack_publishes_a_pack_and_keeps_loose_objects() {
     let output = metro(&dir, &["fsck"]);
     assert!(output.status.success(), "{}", stderr(&output));
 }
+
+#[test]
+fn addon_list_and_run_node_addon() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new();
+    let init = metro(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+    let generated = metro_env(&dir, &["key", "generate"], &envs);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let text = stdout(&generated);
+    let id = text
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .strip_prefix("key ")
+        .unwrap()
+        .to_owned();
+    assert!(
+        metro_env(&dir, &["key", "trust", &id, "--owner", "alice"], &envs)
+            .status
+            .success()
+    );
+
+    fs::write(dir.path().join("tracked.txt"), b"head\n").unwrap();
+    assert!(metro(&dir, &["add", "tracked.txt"]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "base"]).status.success());
+
+    let source = dir.path().join("smoke");
+    fs::create_dir_all(source.join("bin")).unwrap();
+    fs::write(
+        source.join("metro.toml"),
+        "manifest = 1\n[package]\nname = \"smoke-addon\"\nversion = \"1.0.0\"\n[addon]\napi = 1\nruntime = \"node\"\npermissions = [\"repo.read\"]\n[addon.entry]\nany = \"bin/addon.js\"\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("bin/addon.js"),
+        r#"
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+process.stderr.write("diagnostic\n");
+rl.on("line", (line) => {
+  if (line === "") return;
+  const message = JSON.parse(line);
+  if (message.type === "request" && message.method === "addon.run") {
+    send({ type: "notification", method: "addon.progress", params: { phase: "started" } });
+    send({ type: "request", id: "a-1", method: "repo.head", params: {} });
+    return;
+  }
+  if (message.type === "response" && message.id === "a-1") {
+    send({ type: "response", id: "m-1", result: { ok: true, head: message.result.head, line: message.result.line } });
+    return;
+  }
+  if (message.type === "notification" && message.method === "addon.shutdown") {
+    process.exit(0);
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let archive = dir.path().join("smoke.mpkg");
+    let built = metro_env(
+        &dir,
+        &[
+            "pkg",
+            "build",
+            "smoke",
+            "--key",
+            &id,
+            "--out",
+            archive.to_str().unwrap(),
+        ],
+        &envs,
+    );
+    assert!(built.status.success(), "{}", stderr(&built));
+    let installed = metro_env(&dir, &["pkg", "install", archive.to_str().unwrap()], &envs);
+    assert!(installed.status.success(), "{}", stderr(&installed));
+
+    let listed = metro(&dir, &["addon", "list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let body = stdout(&listed);
+    assert!(body.contains("\"name\":\"smoke-addon\""), "{body}");
+    assert!(body.contains("\"api\":1"), "{body}");
+
+    let ran = metro_env(&dir, &["addon", "run", "smoke-addon", "--json"], &envs);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let body = stdout(&ran);
+    assert!(body.contains("\"ok\":true"), "{body}");
+    assert!(body.contains("\"head\":\"b3:"), "{body}");
+    assert!(body.contains("\"line\":\"central\""), "{body}");
+    assert!(!body.contains("diagnostic"), "{body}");
+
+    let unknown = metro(&dir, &["addon", "run", "nope"]);
+    assert!(!unknown.status.success());
+    let data = metro(&dir, &["pkg", "list"]);
+    assert!(data.status.success());
+}
