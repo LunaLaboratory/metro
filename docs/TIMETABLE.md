@@ -328,6 +328,9 @@ MetroAPI v1 は `docs/METRO-API.md` で凍結済み。
 
 ## 6. 残タスク
 
-1. Timetable を `docs/TIMETABLE.md` に配置
-2. SDK 実装資料を `docs/METRO-API.md` に合わせて更新
-3. SDK 実装
+1. ~~Timetable を `docs/TIMETABLE.md` に配置~~（2026-11-18 完了）
+2. ~~SDK 実装資料を `docs/METRO-API.md` に合わせて更新~~（2026-11-18 完了）
+3. ~~SDK 実装~~（`sdk/`、2026-11-19）
+4. Metro 本体の addon cache / index を `addon run` に統合（`metro-core::addon_cache` /
+   `addon_index` は実装済み）
+5. `.maps` の生成・署名と package registry の URL 取得（P4 以降）

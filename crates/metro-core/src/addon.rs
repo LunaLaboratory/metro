@@ -282,10 +282,20 @@ pub fn run_child<H: MethodHandler>(
     let _ = reader.join();
     let _ = writer.join();
 
-    let exit_code = match child.try_wait() {
+    let mut exit_code = match child.try_wait() {
         Ok(Some(status)) => status.code(),
         _ => None,
     };
+    if exit_code.is_none() && matches!(&result, Ok(outcome) if !outcome.killed) {
+        // The peer may close stdout just before the process is reapable.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while exit_code.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            if let Ok(Some(status)) = child.try_wait() {
+                exit_code = status.code();
+            }
+        }
+    }
     if exit_code.is_none() {
         let _ = child.kill();
         let _ = child.wait();

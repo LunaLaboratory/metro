@@ -17,7 +17,8 @@ v0.1 のローカル最小核は実装済みです。`metro-format` の object e
 - `crates/metro-cli`: `metro` バイナリ
 - `crates/metro-test-support`: crash/failure test support（dev only）
 - `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
-- `addon/` / `package/`: v0.2 以降（README のみ）
+- `addon/` / `package/`: v0.2 以降の設計メモ（P1-P3 実装済み）
+- `sdk/`: `@neko-makura/metro-addon-sdk`（TypeScript、Timetable v0.1 / MetroAPI v1 クライアント）
 
 ## ドキュメント
 
