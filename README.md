@@ -56,6 +56,7 @@ v0.1 の規範:
 - `docs/RELEASE.md`: リリース手順（ARM64 cross-check / RPI4 smoke / SDK publish、D27-D29）
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
 - `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1-P4 実装済み）
+- `docs/VRW.md`: VRW / unsafe / addon capability / official native の仕様（D30–D33、実装前）
 - `docs/METRO-API.md`: Addon 向け MetroAPI v1（読み取り専用、v1 凍結）
 - `docs/TIMETABLE.md`: Addon との stdio 双方向 RPC（Timetable v0.1、凍結）
 - `docs/bench/2026-11-10-pack.md`: loose vs packed の fsck / commit / storage

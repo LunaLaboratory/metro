@@ -222,6 +222,7 @@
   - 互換性は manifest 版・addon API 版（api=1 を凍結）・metro semver の三段階。
     依存は検査のみ（存在・版・信頼・循環）。未解決は install / run を拒否。
   - 自動フックは初期実装なし（`addon run` のみ）。
+  - D32（2026-11-19）で `api = 2` の capability を追加。`api = 1` は read-only のまま凍結する。
 - 実装順: v0.2 の `remove` / orphan 検出を片付けた後、P1（manifest と `.maps`）→ P5。
 
 ### D24. branchline / sideline の remove と orphan 検出（決定済み 2026-11-16）
@@ -326,6 +327,57 @@
   - `package.json` の `engines` は `>=22 <27`。
   - Node の場所は device config の `node.path`、`METRO_NODE`、`PATH` の順で解決する（D23 / PACKAGE §11.7）。
   - 2026-11-19: Node 22.14.0 と 24.22.3 で `v0.3-addon` 47/47、full CI は 24.22.3 で green。
+
+### D30. durability `unsafe`（決定済み 2026-11-19）
+
+- 背景: 機能追加を止め、最適化とプレゼン用の最大速モードが必要になった。
+- **決定**:
+  - repo config に `[durability] mode = "critical" | "unsafe"` を追加する。既定は `critical`。
+  - `unsafe` はベンチマーク / プレゼン専用の明示 opt-in。環境変数では有効化しない。
+  - fsync 全廃（object / ref / index / repo config / pack / checkout / audit）、
+    commit 時の object 存在・型の再検証、pack publish 後の再読みを省略する。
+  - temp + rename、hash、署名・trust・compat、lock、依存検査、path 検証は残す。
+  - `status` / `fsck` / `commit` は unsafe を明示する。CI は critical のみ。
+  - ベンチは critical vs Git `core.fsync=all`、unsafe vs Git `default` を混ぜない。
+- 詳細: `docs/VRW.md` §6。
+
+### D31. official native `.maps` profile（決定済み 2026-11-19）
+
+- 背景: 公式の Rust バイナリ addon を配りたいが、新しいコンテナ形式は増やしたくない。
+- **決定**:
+  - `.nmaps` は新しい形式にしない。`.maps` の **official native profile** とする。
+  - 中身は同じ tar + footer + Ed25519。`runtime = "exec"` 必須。
+  - `[addon.native] official = true`、official key_id、完全一致 platform entry を要求する。
+  - `any` fallback は禁止。official でも D32 の consent は必須。
+  - `addon verify` は `profile = "official-native"` を表示する。
+- 詳細: `docs/VRW.md` §8。
+
+### D32. addon capability grant（D23 改訂、決定済み 2026-11-19）
+
+- 背景: 今後の addon 開発では write が必要になるが、D23 の read-only 境界は維持したい。
+- **決定**:
+  - `api = 1` は read-only のまま凍結。`api = 2` で capability を宣言できる。
+  - capability: `worktree.write` / `repo.stage` / `repo.commit`。
+    `repo.ref` / `repo.gc` / `device` は禁止。`net` は後日。
+  - 既定 deny。repo-local grant に package digest / version と一致して記録された場合だけ有効。
+  - install 時に明示同意。`--yes` だけでは RW を付与しない。
+  - write は host-mediated API のみ。raw `.metro` アクセスは禁止。
+  - staging + `repo.apply`。path 検証、lock、audit、revoke、version/digest 変更時の再同意を必須とする。
+  - `repo.commit` は初期版 official-only。
+  - OS sandbox は D32 に含めない。現状は API 契約であり、直接 FS 書き込みは防げない。
+- 詳細: `docs/VRW.md` §7。
+
+### D33. `metro-vrw` 完全分割（決定済み 2026-11-19）
+
+- 背景: D30 / D32 の policy と write 経路が core / storage に散らばるのを避ける。
+- **決定**:
+  - 新 crate `crates/metro-vrw` を作り、repo / worktree の write をすべて集約する。
+  - `metro-storage` は read-only の物理層、`metro-core` は VRW のクライアントにする。
+  - `metro-vrw` が transaction、lock、durability、capability、audit、path 検証、staging を持つ。
+  - read は VRW を通さない。device config / keys / addon cache / official index cache は対象外。
+  - `metro-core` から repo / worktree への直接 `std::fs` write を禁止する。
+  - 移行は薄いラッパーから始め、境界チェックを CI に追加する。
+- 詳細: `docs/VRW.md` §3–§11。
 
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
@@ -487,6 +539,7 @@
 | addon / package 実装前 | D23（**2026-11-16 決定済み**。`docs/PACKAGE.md`） |
 | v0.2 残課題 | D24（**2026-11-16 決定済み**。remove / orphan 検出） |
 | v0.3 addon 残り | D25（**2026-11-19 決定済み**。daemon / 自動実行は v0.4）, D26（**2026-11-19 決定済み**。project-local registry）, D27（**2026-11-19 決定済み**。ARM64 は release gate）, D28（**2026-11-19 決定済み**。SDK のみ公開）, D29（**2026-11-19 決定済み**。Node 22 下限） |
+| v0.3 最適化 / VRW | D30（**2026-11-19 決定済み**。unsafe）, D31（**2026-11-19 決定済み**。official native profile）, D32（**2026-11-19 決定済み**。addon capability）, D33（**2026-11-19 決定済み**。`metro-vrw` 完全分割） |
 | v0.3 性能作業前 | D13, D14（**2026-11-10 決定済み**） |
 | D14-G7/G8 着手前 | D19（**2026-11-15 決定済み**。`docs/GC.md`） |
 | v0.2.5 実装前 | D20（**2026-11-15 決定済み**。`docs/V0.2.5-SIGNING.md`） |

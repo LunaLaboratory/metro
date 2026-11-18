@@ -1,6 +1,6 @@
 # package / addon 仕様（D23 決定済み）
 
-- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）は実装済み。P4 の cache / index / reflash 配線も実装済み（HTTP fetch は無効化）。daemon・自動実行・書き込み API は D25 により v0.4 へ延期**
+- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）は実装済み。P4 の cache / index / reflash 配線も実装済み（HTTP fetch は無効化）。daemon・自動実行・書き込み API は D25 により v0.4 へ延期。D30–D33（unsafe / official native / capability / `metro-vrw`）は仕様決定済み・実装前**
 - 日付: 2026-11-16
 - 関連: `DECISIONS.md` D23 / `V0.2.5-SIGNING.md` / `REMOTE.md`
 
@@ -32,6 +32,8 @@
   - data package: `[addon]` を持たない `.maps`
   - addon: `[addon]` を持つ `.maps`
 - `.maps` 以外の拡張子は受理しない。
+  - 例外: `.nmaps` は `.maps` の **official native profile** を表す配布マーカーとしてのみ受理する。
+    コンテナ形式は `.maps` と同じ。条件は D31 / `docs/VRW.md` §8。
 - 圧縮は初期実装では行わない（zstd は後で追加可能）。
 - tar は metro 独自の canonical writer / reader（`crates/metro-package/src/tar.rs`）で扱う。
   OS の tar 実装には依存しない。
@@ -163,7 +165,7 @@ permissions = ["repo.read", "worktree.read"]
   これは「API 権限」であり「完全なサンドボックス」ではないことを明記する。
   厳密な隔離が必要になったら container / namespace / job object を別途導入する。
 
-### 4.1 API（初期版は読み取りのみ）
+### 4.1 API（既定は読み取りのみ、api=2 で capability）
 
 RPC は 1 行 1 JSON:
 
@@ -172,17 +174,23 @@ RPC は 1 行 1 JSON:
 {"id":1,"result":{"head":"b3:...","line":"central"}}
 ```
 
-| 権限 | 許可される method |
+| 権限 / capability | 許可される method |
 |---|---|
-| `repo.read` | `repo.head`, `repo.log`, `repo.show`, `repo.status`, `repo.diff` |
+| `repo.read` | `repo.head`, `repo.log`, `repo.show`, `repo.status`, `repo.diff`, `repo.tags`, `repo.lines` |
 | `worktree.read` | `worktree.read`（view 内のファイルのみ） |
-| `repo.write`（初期版は不許可） | 将来: `repo.commit` 等を metro 側で検証・lock・audit して実行 |
-| `net`（初期版は不許可） | 将来 |
+| `worktree.write`（api=2） | staging + `repo.apply` の worktree 変更 |
+| `repo.stage`（api=2） | index 更新 |
+| `repo.commit`（api=2、初期は official-only） | current line への commit |
+| `repo.ref` / `repo.gc` / `device` | 禁止 |
+| `net` | 後日 |
 
 - 権限は **default deny**。未知の権限名は manifest の検証エラー。
-- 初期版では書き込み API・ネットワーク・プロセス起動権限を提供しない。
-- method は addon API 版（`addon.api = 1`）で固定。未知 method はエラー。
+- `api = 1` は read-only のまま凍結する。write は `api = 2` の capability でのみ許可する。
+- write は host-mediated API のみ。addon は `.metro` の store / ref / lock / config を直接触れない。
+- grant は repo-local、package digest / version 単位、明示同意。
+- method は addon API 版で固定。未知 method はエラー。
 - 各 method の params / result / ページング / サイズ制限は `docs/METRO-API.md` を正とする。
+- write API の詳細は `docs/VRW.md` §7 を正とする。
 - 通信形式・ライフサイクル・timeout は `docs/TIMETABLE.md` を正とする。
 
 ### 4.2 RPC の制約
@@ -218,7 +226,7 @@ RPC は 1 行 1 JSON:
 | 版 | 管理 |
 |---|---|
 | manifest 形式 | `manifest = 1`。未知は拒否 |
-| addon API | `addon.api = 1`。metro は対応 API 版を 1 つだけ持つ（複数併存はしない） |
+| addon API | `addon.api = 1`（read-only、凍結）/ `api = 2`（capability、D32） |
 | metro 本体 | `package.compat.metro` の semver range。範囲外は install 時に拒否 |
 | package format | `.maps` version（フッターの前）を将来追加。v1 は tar + 署名 |
 
@@ -266,10 +274,14 @@ metro addon cache reflash <name[@version|@latest]>
   1. archive の形式・パス安全性・署名・compat・依存を検証
   2. `.metro/packages/<name>/<version>/` に展開（temp → rename）
   3. registry `.metro/packages/installed.toml` を atomic 更新
-  4. audit `addon.install`
-- update は sama name の別 version を install して registry を置換（旧版は rename で退避後に削除）。
+  4. D32 の capability を要求する場合は grant を取得（明示同意）
+  5. audit `addon.install`
+- update は same name の別 version を install して registry を置換（旧版は rename で退避後に削除）。
+  capability が増えた場合は再同意する。
 - remove は registry から外し、ディレクトリを削除。repo の object / ref には触れない。
-- addon run は compat / 信頼 / 権限を再検証し、子プロセスを起動して RPC を中継する。
+  grant も削除する。
+- addon run は compat / 信頼 / 権限 / grant を再検証し、子プロセスを起動して RPC を中継する。
+  write は D32 の staging + `repo.apply` のみ（`docs/VRW.md` §7）。
 - enable / disable は初期実装では「addon run の可否」だけ。自動フックは無い。
 - フック（pre-commit 等）は v0.3 では実装しない。必要になった時点で別決議。
 - daemon / addon 自動実行 / install 時の自動実行許可は **v0.4 まで実装しない**（D25）。
@@ -280,6 +292,8 @@ metro addon cache reflash <name[@version|@latest]>
 ## 8. セキュリティ上の非保証
 
 - OS 権限を超える隔離は行わない。信頼した addon はユーザー権限で動く。
+- D32 の capability は API 契約・監査・整合性のためのものであり、OS sandbox ではない。
+  悪意ある addon の直接 FS 書き込みは、sandbox（D34 候補）なしでは防げない。
 - したがって初期版の addon は「信頼できる配布物」だけを対象とする。
 - 悪意ある package の自動実行は行わない（install は展開のみ、run は明示操作）。
 - repo の完全性は metro 側の API 境界・lock・audit で守る。addon に store を直接渡さない。
@@ -510,3 +524,12 @@ addons_max_mib = 256           # 省略時 256
 - 設定ファイルが無い場合は既定値（Node は PATH、cache 256 MiB）で動く。
   壊れた設定は無視せずエラーにする。
 - `METRO_DEVICE_CONFIG` はテスト・隔離実行用のパス上書き。
+
+### 11.8 write path と VRW
+
+- repo / worktree の write は **すべて `metro-vrw` を通す**（D33）。
+- `metro-storage` は read-only の物理層、`metro-core` は VRW のクライアントになる。
+- VRW が transaction、lock、durability（D30）、capability（D32）、audit、path 検証、
+  addon staging / apply を持つ。
+- device config / keys / addon cache / official index cache は VRW の対象外。
+- 詳細: `docs/VRW.md`。

@@ -268,3 +268,49 @@ sudo python3 scripts/baseline.py --vcs metro --sizes 1000,10000,100000
 - 以前の表の 57.2 s は `add` の O(n²) 修正（BUG-0004）前。修正後は 35.5 s。
 - Git の既定 fsync は 100k add 23.0 秒だが、外部 QEMU 試験では電源断で 6/6 破損した
   設定であり、metro の比較対象にはしない。
+
+## 17. unsafe durability mode（D30）
+
+`durability.mode = "unsafe"` はベンチマーク / プレゼン専用の明示 opt-in。既定は `critical`。
+
+```toml
+[durability]
+mode = "unsafe"
+```
+
+- object / ref / index / pack / checkout / audit の fsync を省略する。
+- commit 時の object 存在・型の再検証、pack publish 後の再読みも省略する。
+- temp + rename、hash、署名・trust・compat、lock、path 検証は残す。
+- 異常終了・電源断では直近の write を失う可能性がある。
+- CI は critical のみ。unsafe の結果を通常性能として表示しない。
+
+比較ルール:
+
+| モード | 比較対象 | 意味 |
+|---|---|---|
+| `critical` | Git `core.fsync=all` | 耐久性を揃えた比較 |
+| `unsafe` | Git `default` | 最大速比較（両者 fsync なし） |
+
+同じ表で両者を混ぜない。スライドには `unsafe (fsync off)` と明記する。
+
+- unsafe は add / commit に効く。
+- diff / fsck / status は fsync ではなく読み取り・走査コストなので、別途最適化する。
+- 詳細: `docs/VRW.md` §6。
+
+## 18. 最適化前の再基準（D33）
+
+VRW 導入と unsafe の前に、現 HEAD で次を再測する。
+
+```sh
+sudo python3 scripts/baseline.py --vcs both --sizes 1000,10000,100000 \
+    --modes default,fsync-all --repeats 1000:3,10000:2,100000:1
+sh scripts/fsck-bench.sh /tmp/metro-fsck-100k 100000 5 warm
+RESET=1 SIZES=100000 bash scripts/status-bench.sh
+SIZES=100000 bash scripts/checkout-bench.sh
+sh scripts/perf-gate.sh 2000
+```
+
+- 結果は `docs/bench/YYYY-MM-DD-*.md` に記録する。
+- critical の退行を許さない。
+- unsafe は `critical` と同じ操作・同じデータで比較する。
+- 2026-11-15 の値を最終ベースラインとして扱い、再測後に置き換える。

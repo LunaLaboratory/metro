@@ -246,6 +246,32 @@
 
 決定: `DECISIONS.md` D16（worktree は派生ビュー、per-file fsync なし、dir fsync は index より前）。
 
+#### v0.3 最適化 / VRW（D30–D33、2026-11-19 決定）
+
+機能追加を止め、write path の最適化と拡張性を先に固める。詳細は `docs/VRW.md`。
+
+| フェーズ | 内容 | 完了条件 |
+|---|---|---|
+| O0 | 現 HEAD の再ベースライン | 100k の add / commit / status / diff / fsck / gc / checkout を再測し、`docs/bench/` に記録 |
+| V1 | `metro-vrw` crate の骨格 | `Actor` / `Policy` / `WriteRequest` / `Backend`。Critical backend は既存処理の薄いラッパー |
+| V2 | ref / index / object write を VRW へ | 挙動不変。既存テスト / perf gate green |
+| V3 | worktree / checkout / pack write を VRW へ | checkout / pack の構造カウンタと crash test green |
+| V4 | 境界チェック | `metro-core` の直接 write を検出。CI に追加 |
+| V5 | `metro-storage` を read-only 化 | write API を VRW に移し、storage から削除 |
+| U1 | unsafe durability | fsync 全廃。100k で critical と比較。`fsck` は破損検出可能 |
+| U2 | unsafe 再検証省略 | commit / pack の再読みを省略。効果を測定して採否決定 |
+| A1 | addon capability（api=2） | grant / audit / `addon list` 表示。write はまだなし |
+| A2 | `worktree.write` + staging + `repo.apply` | path / symlink / サイズ / lock / crash テスト green |
+| A3 | `repo.stage` + `repo.commit`（official-only） | grant なし拒否、audit、revoke、再同意 |
+| A4 | OS sandbox（D34 候補） | 必要になった時点で別決議 |
+
+暫定目標（critical を退行させない）:
+
+- unsafe add: critical 35.52 s から明確に短縮（Git default 22.96 s を視野）
+- unsafe commit: critical 0.551 s から短縮（Git default 0.361 s を視野）
+- critical の 100k: 2026-11-15 の値から退行しない
+- diff / fsck / status は fsync では改善しないため、別途最適化する
+
 #### D14-G 実装フェーズ
 
 | フェーズ | 内容 | 完了条件 |
