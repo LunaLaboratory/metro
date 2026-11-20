@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.1
+- 版: 1.2
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -686,7 +686,23 @@ D30 / D32 は VRW の policy として実装する。
 - 10k add 参考値: critical 2.457 s / unsafe 0.648 s（約3.8倍）。
   詳細は `docs/bench/2026-11-20-unsafe-u0.md`。
 
+---
+
+## 16. 実装状況（v1.2）
+
+- V1 実装済み: `crates/metro-vrw` を追加。
+  - `Actor` / `Scope` / `Policy` / `VrwError` / `RelPath` / `RepoPath` / `WritePath` /
+    `WorktreeChange` / `Tx` / `Vrw::transaction`。
+  - repo file の atomic write、object write、worktree put/delete/rename、line/repo lock。
+  - path 検証、addon write 拒否、unit test 4 件。
+- §15 の「未実装: `metro-vrw` crate」は §16 で更新する。
+- V2 で `metro-core` の ref / index / object write を VRW 経由にする。
+  typed `replace_index` / `cas_ref` は V2 で追加する。
+- 未実装: config get/set、audit fsync 省略、addon capability、official native profile、
+  read path 最適化。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-20: v1.1 §15 実装状況（U0）を追記。
+- 2026-11-20: v1.2 §16 実装状況（V1 / metro-vrw）を追記。

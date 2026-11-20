@@ -256,7 +256,7 @@
 |---|---|---|
 | O0 | 現 HEAD の再ベースライン | 100k の add / commit / status / diff / fsck / gc / checkout を再測し、`docs/bench/` に記録 |
 | U0 | fsync のみの unsafe プロトタイプ | storage policy で fsync を切る。100k add / commit の効果を測定 |
-| V1 | `metro-vrw` crate の骨格 | `Actor` / `Scope` / `Policy` / `Tx` / `Backend`。Critical backend は既存処理の薄いラッパー |
+| V1 | `metro-vrw` crate の骨格 | **実装済み（2026-11-20）**。`Actor` / `Scope` / `Policy` / `Tx` / `Backend`、repo file / object / worktree write、line/repo lock |
 | V2 | ref / index / object write を VRW へ | 挙動不変。既存テスト / perf gate green |
 | V3 | worktree / checkout / repo file write を VRW へ | checkout の構造カウンタと crash test green |
 | V4 | 境界チェック | `metro-core` の直接 write を検出。負例テスト付きで CI に追加 |

@@ -4,6 +4,7 @@ members = [
     "crates/metro-domain",
     "crates/metro-format",
     "crates/metro-storage",
+    "crates/metro-vrw",
     "crates/metro-core",
     "crates/metro-sign",
     "crates/metro-package",
@@ -21,6 +22,7 @@ rust-version = "1.80"
 metro-domain = { path = "crates/metro-domain" }
 metro-format = { path = "crates/metro-format" }
 metro-storage = { path = "crates/metro-storage" }
+metro-vrw = { path = "crates/metro-vrw" }
 metro-core = { path = "crates/metro-core" }
 metro-sign = { path = "crates/metro-sign" }
 metro-package = { path = "crates/metro-package" }

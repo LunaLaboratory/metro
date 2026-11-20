@@ -1,0 +1,13 @@
+[package]
+name = "metro-vrw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Write transaction coordinator for metro (D33)"
+publish = false
+
+[dependencies]
+metro-domain = { workspace = true }
+metro-storage = { workspace = true }
+
+[dev-dependencies]

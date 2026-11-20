@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.0
+- 版: 1.1
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -323,6 +323,21 @@ enum Backend {
 9. `Unsafe` でも commit の object 検証が走る。
 10. `Memory` backend で transaction の unit test が動く。
 
+## 10. V1 実装メモ（v1.1）
+
+- `crates/metro-vrw` を追加し、workspace に参加させた。
+- V1 の `Tx` は **byte-oriented**:
+  - `read_repo_file` / `write_repo_file` / `remove_repo_file`
+  - `write_objects`（`ObjectStore::write_deferred` + flush）
+  - `apply_worktree`（`write_worktree_file` + dir fsync）
+- `replace_index` / `cas_ref` の型付き API は V2 で追加する。
+  `metro-vrw` が `metro-core` に依存しないため、index / ref の encode/decode は core に残す。
+- `Actor::Addon` は V1 では repo write を拒否する。grant/capability は V3。
+- `Scope::Repo` / `Scope::Line` の lock を実装。line lock は
+  `.metro/locks/lines/<line>.lock`。
+- テスト: path 検証、repo file write/read、addon 拒否、worktree apply。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
+- 2026-11-20: v1.1 §10 V1 実装メモを追記。
