@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.5
+- 版: 1.6
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -745,6 +745,19 @@ D30 / D32 は VRW の policy として実装する。
 - V2c 完了。V3 で core の lock 所有を VRW に移す。
 - `execute_unlocked` / `tx_unlocked` は V3 まで残る。
 
+---
+
+## 20. 実装状況（v1.6）
+
+- V3a 実装済み:
+  - `Repository::write_current_head` の repo lock を `Vrw::transaction(Scope::Repo, ...)` に移した。
+  - これにより、この経路では core が lock を取らず VRW が所有する。
+- V3b 未実装:
+  - add / commit / checkout / merge / reset / gc の lock 所有移行。
+  - `execute_unlocked` / `tx_unlocked` の削除。
+  - line lock と repo lock の既存挙動（2 line 並列 commit）の維持テスト。
+- V3 は一括ではなく、経路ごとに移行する。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -753,3 +766,4 @@ D30 / D32 は VRW の policy として実装する。
 - 2026-11-21: v1.3 §17 実装状況（V2a / ref・index）を追記。
 - 2026-11-21: v1.4 §18 実装状況（V2b / tree・commit・remote）を追記。
 - 2026-11-21: v1.5 §19 実装状況（V2c / add・merge・typed helper）を追記。
+- 2026-11-21: v1.6 §20 実装状況（V3a / write_current_head）を追記。

@@ -15,7 +15,7 @@ use metro_format::object_id;
 use metro_storage::fault::{self, FaultPoint};
 use metro_storage::profile;
 use metro_storage::{atomic_replace_with, atomic_write, Durability, ObjectStore, WriterLock};
-use metro_vrw::{Actor, Policy as VrwPolicy, RepoPath, Vrw};
+use metro_vrw::{Actor, Policy as VrwPolicy, RepoPath, Scope, Vrw};
 
 use crate::branchline::{self, BranchlineConfig, BranchlineEntry, Branchlines};
 use crate::config::RepoConfig;
@@ -1190,7 +1190,12 @@ impl Repository {
             ));
         }
         let store = self.refs();
-        self.write_ref_record(store, Ref { head, generation })?;
+        let next = Ref { head, generation };
+        let repo_path = self.repo_path(store.path())?;
+        let bytes = crate::refs::encode_ref(next);
+        self.vrw.transaction(Scope::Repo, Actor::Core, |tx| {
+            tx.write_repo_file(&repo_path, &bytes)
+        })?;
         Ok(())
     }
 

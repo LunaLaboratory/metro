@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.4
+- 版: 1.5
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -369,6 +369,13 @@ enum Backend {
   - `metro-vrw` が core に依存しないため、VRW は byte-oriented のまま。
 - V2c 完了。V3 で lock 所有を VRW に移す。
 
+## 14. V3a 実装メモ（v1.5）
+
+- `Repository::write_current_head` は `Vrw::transaction(Scope::Repo, Actor::Core, ...)` を使う。
+  - この経路では core は lock を取らず、VRW が repo lock を所有する。
+- V3b で add / commit / checkout / merge / reset / gc の lock を移す。
+- `execute_unlocked` / `tx_unlocked` は V3b まで残る。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -376,3 +383,4 @@ enum Backend {
 - 2026-11-21: v1.2 §11 V2a 実装メモを追記。
 - 2026-11-21: v1.3 §12 V2b 実装メモを追記。
 - 2026-11-21: v1.4 §13 V2c 実装メモを追記。
+- 2026-11-21: v1.5 §14 V3a 実装メモを追記。
