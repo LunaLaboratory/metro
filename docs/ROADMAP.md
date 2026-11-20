@@ -258,7 +258,7 @@
 | U0 | fsync のみの unsafe プロトタイプ | storage policy で fsync を切る。100k add / commit の効果を測定 |
 | V1 | `metro-vrw` crate の骨格 | **実装済み（2026-11-20）**。`Actor` / `Scope` / `Policy` / `Tx` / `Backend`、repo file / object / worktree write、line/repo lock |
 | V2 | ref / index / object write を VRW へ | **V2a/V2b/V2c 実装済み（2026-11-21）**。V3 で lock 所有を VRW へ |
-| V3 | lock 所有を VRW へ | **V3a/V3b/V3c 実装済み（2026-11-21）**。残り: `tx_unlocked` / `execute_unlocked` の除去 |
+| V3 | lock 所有を VRW へ | **完了（2026-11-21）**。unlocked API 削除済み。`repository.rs` は W1 占有を解除 |
 | V4 | 境界チェック | `metro-core` の直接 write を検出。負例テスト付きで CI に追加 |
 | V5 | `metro-storage` を read-only 化 | write API を VRW に移し、storage から削除 |
 | A1 | addon capability（api=2） | grant / audit / `addon list` 表示。write はまだなし |

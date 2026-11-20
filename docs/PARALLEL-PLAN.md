@@ -1,6 +1,6 @@
 # 並行実装計画（V3–V5 / addon / read path）
 
-- 版: 1.1
+- 版: 1.2
 - 状態: **採用（2026-11-21）**
 - 目的: V3 以降を複数エージェント / worktree で並行実装するための、ワークパッケージ・依存・ファイル所有・受入条件を固定する。
 
@@ -38,6 +38,8 @@
 - 2026-11-21 進捗: merge（repo -> line の nested lock）、sideline（add / merge / remove）、
   gc / pack / prune の lock を VRW に移行済み。2 line 並列 commit は既存の
   `commits_on_two_lines_run_concurrently` で担保。残りは `tx_unlocked` / `execute_unlocked` の除去のみ。
+- 2026-11-21 **完了**: `tx_unlocked` / `execute_unlocked` を削除し、V3 完了。W1 は
+  `repository.rs` の占有を解除した。**W2 / W3 / W4 は並行開始可能**。
 
 ### 作業順
 
@@ -187,3 +189,4 @@ W5: config/audit → O0 100k → power-loss
 
 - 2026-11-21: v1.0 初版。
 - 2026-11-21: v1.1 W1 進捗（merge / sideline / gc）を追記。
+- 2026-11-21: v1.2 V3 完了・W1 占有解除・並行開始可能を追記。

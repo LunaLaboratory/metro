@@ -483,35 +483,6 @@ impl Vrw {
         self.lock_timeout = timeout;
     }
 
-    /// Execute a transaction while the caller already holds the scope lock.
-    ///
-    /// `metro-core` uses this during V2 while it still owns its line/repo locks.
-    /// The caller must not acquire a second VRW lock for the same scope.
-    pub fn execute_unlocked<T>(
-        &self,
-        actor: Actor,
-        f: impl FnOnce(&Tx<'_>) -> Result<T, VrwError>,
-    ) -> Result<T, VrwError> {
-        let tx = self.tx_unlocked(actor);
-        f(&tx)
-    }
-
-    /// Create an unlocked `Tx`. The caller must hold the scope lock.
-    pub fn tx_unlocked(&self, actor: Actor) -> Tx<'_> {
-        Tx {
-            root: &self.root,
-            metro_dir: &self.metro_dir,
-            policy: self.policy,
-            actor,
-            store: ObjectStore::with_durability(
-                &self.metro_dir,
-                self.max_object_size,
-                self.policy.durability,
-            ),
-            _lock: None,
-        }
-    }
-
     /// Acquire one `scope` lock and hold it until the returned guard drops.
     pub fn lock(&self, scope: Scope) -> Result<HeldLocks, VrwError> {
         Ok(HeldLocks {

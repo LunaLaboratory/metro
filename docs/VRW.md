@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 2.0
+- 版: 2.1
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -818,6 +818,25 @@ D30 / D32 は VRW の policy として実装する。
   - `execute_unlocked` / `tx_unlocked` の削除。
   - その後 V4 境界チェックへ。
 
+---
+
+## 25. 実装状況（v2.1 / V3 完了）
+
+- `execute_unlocked` / `tx_unlocked` を `metro-vrw` から削除。VRW の `Tx` は必ず lock を保持する。
+- `recover_locked` は `Tx` を受け取り、index の再構築・`index.next` の昇格を VRW 経由で行う。
+- `add_line` / `add_branchline` は `with_repo_tx`、`change_line` の同一 line 修復・
+  `apply_view` / `clear_view` / `recover` / `rebuild_index_from_head` は VRW transaction。
+- `change_line` / `remove_branchline` の他 line lock、`remove_sideline` の nested repo lock も
+  VRW の `lock` / `repo_lock` に統一。
+- 未使用の `replace_index` / `cas_ref`、非 tx の `write_index_file` / `rename_index_file` /
+  `write_ref_update` を削除。
+- 受入:
+  - core の repo / line lock は `Vrw::lock` / `lock_lines` / `transaction*` 経由。
+    `WriterLock` の直接取得は init（VRW 構築前）のみ。
+  - 2 line 並列 commit は `commits_on_two_lines_run_concurrently`。
+  - full CI 10 spec / 1,965 green。
+- これで `repository.rs` を W1 が占有する必要がなくなり、W2 / W3 / W4 を並行開始できる。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -831,3 +850,4 @@ D30 / D32 は VRW の policy として実装する。
 - 2026-11-21: v1.8 §22 実装状況（V3c / add・checkout）を追記。
 - 2026-11-21: v1.9 §23 実装状況（V3c / reset、PARALLEL-PLAN）を追記。
 - 2026-11-21: v2.0 §24 実装状況（V3c / merge・sideline・gc、nested lock）を追記。
+- 2026-11-21: v2.1 §25 実装状況（V3 完了 / unlocked API 削除）を追記。

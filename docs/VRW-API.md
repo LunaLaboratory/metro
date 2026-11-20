@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.9
+- 版: 2.0
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -414,6 +414,20 @@ enum Backend {
   - `commit_locked` を削除し、`commit_with_tx` を直接呼ぶ。
 - 残り: line 追加 / switch / recovery の `tx_unlocked` 依存、`execute_unlocked` / `tx_unlocked` の削除。
 
+## 19. V3 完了（unlocked API 削除）（v2.0）
+
+- `Vrw::execute_unlocked` / `Vrw::tx_unlocked` を削除。
+  `Tx` は必ず `transaction` / `transaction_repo_line` が取得した lock を保持する。
+- `Tx._lock` は常に `Some`。
+- metro-core の移行:
+  - `recover_locked(tx)` が index 再構築 / `index.next` 昇格を `Tx` で行う。
+  - `add_line` / `add_branchline` は `with_repo_tx`。
+  - `change_line`（同一 line 修復）/ `apply_view` / `clear_view` / `recover` /
+    `rebuild_index_from_head` は VRW transaction。
+  - 他 line lock は `Vrw::lock(Scope::Line)`、nested sideline は `nested.repo_lock()`。
+- 削除した非 VRW helper: `replace_index` / `cas_ref` / 非 tx の
+  `write_index_file` / `rename_index_file` / `write_ref_update`。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -426,3 +440,4 @@ enum Backend {
 - 2026-11-21: v1.7 §16 V3c（add / checkout）実装メモを追記。
 - 2026-11-21: v1.8 §17 V3c（reset）実装メモを追記。
 - 2026-11-21: v1.9 §18 V3c（merge / sideline / gc）実装メモを追記。
+- 2026-11-21: v2.0 §19 V3 完了（unlocked API 削除）を追記。

@@ -416,11 +416,15 @@ impl Repository {
 
     /// Create a line forked from `from` (default: the selected line's HEAD).
     pub fn add_line(&self, name: &str, from: Option<&str>) -> Result<LineMeta, CoreError> {
-        let _repo = self.repo_lock()?;
-        self.add_line_locked(name, from)
+        self.with_repo_tx(|tx| self.add_line_locked(tx, name, from))
     }
 
-    fn add_line_locked(&self, name: &str, from: Option<&str>) -> Result<LineMeta, CoreError> {
+    fn add_line_locked(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        name: &str,
+        from: Option<&str>,
+    ) -> Result<LineMeta, CoreError> {
         line::validate_name(name)?;
         if self.lines.find_by_name(name)?.is_some() {
             return Err(CoreError::LineExists(name.to_owned()));
@@ -445,7 +449,7 @@ impl Repository {
         )?;
         let mut index = self.rebuild_index(source_head, generation)?;
         index.line_id = id;
-        self.write_index_file(&index, &self.lines.line_dir(id).join("index"))?;
+        self.write_index_file_tx(tx, &index, &self.lines.line_dir(id).join("index"))?;
         let parent = if source_head.is_zero() {
             String::new()
         } else {
@@ -489,25 +493,27 @@ impl Repository {
         let meta = self.line_meta(spec)?;
         if target == self.line_id {
             // Re-run the checkout so an interrupted switch can be repaired.
-            let _lock = self.lock()?;
-            self.recover_locked()?;
-            let state = self.ref_state()?;
-            let entries = self.tree_entries_at(state.head)?;
-            let index =
-                self.checkout_entries(&entries, self.line_id, state.head, state.generation, force)?;
-            self.write_index_file(&index, &self.index_path())?;
+            self.with_line_tx(|tx| {
+                self.recover_locked(tx)?;
+                let state = self.ref_state()?;
+                let entries = self.tree_entries_at(state.head)?;
+                let index = self.checkout_entries(
+                    &entries,
+                    self.line_id,
+                    state.head,
+                    state.generation,
+                    force,
+                )?;
+                self.write_index_file_tx(tx, &index, &self.index_path())?;
+                Ok(())
+            })?;
             return Ok(meta);
         }
 
         let target_state = RefStore::new(&self.metro_dir, target)
             .read()?
             .ok_or_else(|| CoreError::CorruptRef("ref file is missing".to_owned()))?;
-        let lock_path = self
-            .metro_dir
-            .join("locks")
-            .join("lines")
-            .join(format!("{}.lock", target.to_hex()));
-        let _target_lock = WriterLock::acquire_file(&lock_path, self.lock_timeout)?;
+        let _target_lock = self.vrw.lock(Scope::Line(target))?;
 
         let (entries, mounts) = self.tree_entries_and_mounts_at(target_state.head)?;
         let index = self.checkout_entries(
@@ -565,67 +571,68 @@ impl Repository {
                 "nested branchlines are not supported",
             ));
         }
-        let _repo = self.repo_lock()?;
-        let mut registry = Branchlines::read(&self.metro_dir)?;
-        if registry.branches.contains_key(name) {
-            return Err(CoreError::LineExists(name.to_owned()));
-        }
-        let meta = self.add_line_locked(name, from)?;
-        let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
-        let branch_dir = self.metro_dir.join("branches").join(name);
-        fs::create_dir_all(&branch_dir)?;
-        let config = BranchlineConfig {
-            repo: self.metro_dir.display().to_string(),
-            line_id: meta.id.clone(),
-            name: name.to_owned(),
-        };
-        config.write(&branch_dir)?;
-
-        let central_root = self
-            .metro_dir
-            .parent()
-            .ok_or_else(|| CoreError::Config("metro dir has no parent directory".to_owned()))?;
-
-        // Fork every sideline that belongs to the source revision.
-        let source_head = if meta.parent.is_empty() {
-            ObjectId::ZERO
-        } else {
-            ObjectId::from_hex(&meta.parent).map_err(|_| CoreError::InvalidLineId)?
-        };
-        let mounts = self.tree_entries_and_mounts_at(source_head)?.1;
-        for mount in &mounts {
-            let source = worktree::safe_worktree_path(&self.root, &mount.path)?;
-            let sidecar = source.join(sideline::SIDELINE_DIR);
-            if !sidecar.is_dir() {
-                continue;
+        self.with_repo_tx(|tx| {
+            let mut registry = Branchlines::read(&self.metro_dir)?;
+            if registry.branches.contains_key(name) {
+                return Err(CoreError::LineExists(name.to_owned()));
             }
-            let destination = worktree::safe_worktree_path(&branch_dir, &mount.path)?
-                .join(sideline::SIDELINE_DIR);
-            copy_dir_all(&sidecar, &destination)?;
-            let fork_root = destination
+            let meta = self.add_line_locked(tx, name, from)?;
+            let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
+            let branch_dir = self.metro_dir.join("branches").join(name);
+            fs::create_dir_all(&branch_dir)?;
+            let config = BranchlineConfig {
+                repo: self.metro_dir.display().to_string(),
+                line_id: meta.id.clone(),
+                name: name.to_owned(),
+            };
+            config.write(&branch_dir)?;
+
+            let central_root = self
+                .metro_dir
                 .parent()
-                .ok_or_else(|| CoreError::InvalidPath(mount.path.clone()))?;
-            let mut fork = Repository::open_named(fork_root, sideline::SIDELINE_DIR)?;
-            if let Some(original) = fork.sideline_id() {
-                fork.set_sideline_id(format!("{}-{original}", meta.id))?;
+                .ok_or_else(|| CoreError::Config("metro dir has no parent directory".to_owned()))?;
+
+            // Fork every sideline that belongs to the source revision.
+            let source_head = if meta.parent.is_empty() {
+                ObjectId::ZERO
+            } else {
+                ObjectId::from_hex(&meta.parent).map_err(|_| CoreError::InvalidLineId)?
+            };
+            let mounts = self.tree_entries_and_mounts_at(source_head)?.1;
+            for mount in &mounts {
+                let source = worktree::safe_worktree_path(&self.root, &mount.path)?;
+                let sidecar = source.join(sideline::SIDELINE_DIR);
+                if !sidecar.is_dir() {
+                    continue;
+                }
+                let destination = worktree::safe_worktree_path(&branch_dir, &mount.path)?
+                    .join(sideline::SIDELINE_DIR);
+                copy_dir_all(&sidecar, &destination)?;
+                let fork_root = destination
+                    .parent()
+                    .ok_or_else(|| CoreError::InvalidPath(mount.path.clone()))?;
+                let mut fork = Repository::open_named(fork_root, sideline::SIDELINE_DIR)?;
+                if let Some(original) = fork.sideline_id() {
+                    fork.set_sideline_id(format!("{}-{original}", meta.id))?;
+                }
             }
-        }
 
-        let view = Repository::open(central_root)?
-            .select_line(id)?
-            .with_root(branch_dir.clone());
-        view.checkout_inner("HEAD", false)?;
-        let head = view.head()?;
+            let view = Repository::open(central_root)?
+                .select_line(id)?
+                .with_root(branch_dir.clone());
+            view.checkout_inner("HEAD", false)?;
+            let head = view.head()?;
 
-        let entry = BranchlineEntry {
-            name: name.to_owned(),
-            line_id: meta.id,
-            path: branch_dir.display().to_string(),
-        };
-        registry.branches.insert(name.to_owned(), entry.clone());
-        registry.write(&self.metro_dir)?;
-        let _ = crate::audit::record(&self.metro_dir, "branchline.add", head);
-        Ok(entry)
+            let entry = BranchlineEntry {
+                name: name.to_owned(),
+                line_id: meta.id,
+                path: branch_dir.display().to_string(),
+            };
+            registry.branches.insert(name.to_owned(), entry.clone());
+            registry.write(&self.metro_dir)?;
+            let _ = crate::audit::record(&self.metro_dir, "branchline.add", head);
+            Ok(entry)
+        })
     }
 
     pub fn list_branchlines(&self) -> Result<Vec<BranchlineEntry>, CoreError> {
@@ -646,12 +653,7 @@ impl Repository {
             .cloned()
             .ok_or_else(|| CoreError::Config(format!("unknown branchline: {name}")))?;
         let line_id = LineId::from_hex(&entry.line_id).map_err(|_| CoreError::InvalidLineId)?;
-        let line_lock_path = self
-            .metro_dir
-            .join("locks")
-            .join("lines")
-            .join(format!("{}.lock", line_id.to_hex()));
-        let _line_lock = WriterLock::acquire_file(&line_lock_path, self.lock_timeout)?;
+        let _line_lock = self.vrw.lock(Scope::Line(line_id))?;
 
         let expected = self.metro_dir.join("branches").join(name);
         let branch_dir = PathBuf::from(&entry.path);
@@ -1081,12 +1083,6 @@ impl Repository {
         Ok(RepoPath::parse(&relative)?)
     }
 
-    /// V2: index writes go through VRW while core still owns the lock.
-    fn write_index_file(&self, index: &Index, path: &Path) -> Result<(), CoreError> {
-        let tx = self.vrw.tx_unlocked(Actor::Core);
-        self.write_index_file_tx(&tx, index, path)
-    }
-
     fn write_index_file_tx(
         &self,
         tx: &metro_vrw::Tx<'_>,
@@ -1097,12 +1093,6 @@ impl Repository {
         let bytes = index.encode()?;
         tx.write_repo_file(&repo_path, &bytes)?;
         Ok(())
-    }
-
-    /// V2: index.next -> index rename goes through VRW.
-    fn rename_index_file(&self, from: &Path, to: &Path) -> Result<(), CoreError> {
-        let tx = self.vrw.tx_unlocked(Actor::Core);
-        self.rename_index_file_tx(&tx, from, to)
     }
 
     fn rename_index_file_tx(
@@ -1128,16 +1118,6 @@ impl Repository {
         let bytes = crate::refs::encode_ref(next);
         tx.write_repo_file(&repo_path, &bytes)?;
         Ok(())
-    }
-
-    fn write_ref_update(
-        &self,
-        store: &RefStore,
-        expected_generation: u64,
-        head: ObjectId,
-    ) -> Result<Ref, CoreError> {
-        let tx = self.vrw.tx_unlocked(Actor::Core);
-        self.write_ref_update_tx(&tx, store, expected_generation, head)
     }
 
     fn write_ref_update_tx(
@@ -1208,13 +1188,15 @@ impl Repository {
         }
         let object = metro_format::decode_object(bytes, self.store.max_object_size())
             .map_err(|error| CoreError::Config(format!("remote object {id}: {error}")))?;
-        let tx = self.vrw.tx_unlocked(Actor::Core);
-        let written = tx.write_object(&object)?;
-        if written != id {
-            return Err(CoreError::CorruptRef(format!(
-                "remote object {id} re-encoded as {written}"
-            )));
-        }
+        self.with_repo_tx(|tx| {
+            let written = tx.write_object(&object)?;
+            if written != id {
+                return Err(CoreError::CorruptRef(format!(
+                    "remote object {id} re-encoded as {written}"
+                )));
+            }
+            Ok(())
+        })?;
         Ok(true)
     }
 
@@ -1306,7 +1288,7 @@ impl Repository {
         let relative = worktree::normalize_relative(relative_path)?;
         self.with_line_tx(|tx| {
             self.ensure_line_open()?;
-            self.recover_locked()?;
+            self.recover_locked(tx)?;
             let mut index = self.read_index()?;
             let entry = self.stage_into_index(tx, &mut index, &relative)?;
             tx.flush_pending()?;
@@ -1320,7 +1302,7 @@ impl Repository {
     pub fn add_paths(&self, paths: &[String]) -> Result<usize, CoreError> {
         self.with_line_tx(|tx| {
             self.ensure_line_open()?;
-            self.recover_locked()?;
+            self.recover_locked(tx)?;
             let mut index = self.read_index()?;
             let mut files = BTreeSet::new();
             for path in paths {
@@ -1360,7 +1342,7 @@ impl Repository {
 
     fn add_all_tracked_tx(&self, tx: &metro_vrw::Tx<'_>) -> Result<usize, CoreError> {
         self.ensure_line_open()?;
-        self.recover_locked()?;
+        self.recover_locked(tx)?;
         let mut index = self.read_index()?;
         let view = self.active_view()?;
         let paths: Vec<String> = index.entries().iter().map(|e| e.path.clone()).collect();
@@ -1592,6 +1574,23 @@ impl Repository {
         })
     }
 
+    /// Run `f` in a repo-locked VRW transaction.
+    fn with_repo_tx<T>(
+        &self,
+        f: impl FnOnce(&metro_vrw::Tx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut outcome = None;
+        self.vrw.transaction(Scope::Repo, Actor::Core, |tx| {
+            outcome = Some(f(tx));
+            Ok(())
+        })?;
+        outcome.unwrap_or_else(|| {
+            Err(CoreError::Config(
+                "transaction ended without a result".to_owned(),
+            ))
+        })
+    }
+
     /// Run `f` in a line-locked VRW transaction that also holds the repo lock.
     ///
     /// VRW always acquires the repo lock first, then the line lock, so this
@@ -1611,16 +1610,6 @@ impl Repository {
                 "transaction ended without a result".to_owned(),
             ))
         })
-    }
-
-    /// Typed V2c helper: replace `index` through VRW.
-    pub fn replace_index(&self, index: &Index) -> Result<(), CoreError> {
-        self.write_index_file(index, &self.index_path())
-    }
-
-    /// Typed V2c helper: compare-and-swap the current line ref through VRW.
-    pub fn cas_ref(&self, expected_generation: u64, head: ObjectId) -> Result<Ref, CoreError> {
-        self.write_ref_update(&self.refs, expected_generation, head)
     }
 
     // ---------------------------------------------------------------- status
@@ -1803,41 +1792,41 @@ impl Repository {
     /// Switch to `name`, materializing its missing paths. Existing files are
     /// never overwritten or deleted; HEAD, index and history are unchanged.
     pub fn apply_view(&self, name: &str) -> Result<usize, CoreError> {
-        let _repo = self.repo_lock()?;
-        let _lock = self.lock()?;
-        self.recover_locked()?;
-        if self.merge_state()?.is_some() {
-            return Err(CoreError::Config(
-                "merge in progress; finish or abort it before changing the view".to_owned(),
-            ));
-        }
-        let store = self.view_store();
-        let target = store.read(name)?;
-        // Force a read of the old active view so a corrupt definition fails
-        // before any worktree change.
-        let _ = self.active_view()?;
-        let written = self.materialize_missing(Some(&target))?;
-        store.set_active(name)?;
-        let _ = crate::audit::record(&self.metro_dir, "view.apply", ObjectId::ZERO);
-        Ok(written)
+        self.with_repo_line_tx(|tx| {
+            self.recover_locked(tx)?;
+            if self.merge_state()?.is_some() {
+                return Err(CoreError::Config(
+                    "merge in progress; finish or abort it before changing the view".to_owned(),
+                ));
+            }
+            let store = self.view_store();
+            let target = store.read(name)?;
+            // Force a read of the old active view so a corrupt definition fails
+            // before any worktree change.
+            let _ = self.active_view()?;
+            let written = self.materialize_missing(Some(&target))?;
+            store.set_active(name)?;
+            let _ = crate::audit::record(&self.metro_dir, "view.apply", ObjectId::ZERO);
+            Ok(written)
+        })
     }
 
     /// Remove the active view (full worktree again), materializing missing
     /// tracked files. Existing files are never deleted.
     pub fn clear_view(&self) -> Result<usize, CoreError> {
-        let _repo = self.repo_lock()?;
-        let _lock = self.lock()?;
-        self.recover_locked()?;
-        if self.merge_state()?.is_some() {
-            return Err(CoreError::Config(
-                "merge in progress; finish or abort it before changing the view".to_owned(),
-            ));
-        }
-        let _ = self.active_view()?;
-        let written = self.materialize_missing(None)?;
-        self.view_store().clear_active()?;
-        let _ = crate::audit::record(&self.metro_dir, "view.clear", ObjectId::ZERO);
-        Ok(written)
+        self.with_repo_line_tx(|tx| {
+            self.recover_locked(tx)?;
+            if self.merge_state()?.is_some() {
+                return Err(CoreError::Config(
+                    "merge in progress; finish or abort it before changing the view".to_owned(),
+                ));
+            }
+            let _ = self.active_view()?;
+            let written = self.materialize_missing(None)?;
+            self.view_store().clear_active()?;
+            let _ = crate::audit::record(&self.metro_dir, "view.clear", ObjectId::ZERO);
+            Ok(written)
+        })
     }
 
     fn materialize_missing(&self, view: Option<&crate::view::View>) -> Result<usize, CoreError> {
@@ -2002,7 +1991,7 @@ impl Repository {
         signer: Option<&[u8; 32]>,
         message: Option<&str>,
     ) -> Result<MergeReport, CoreError> {
-        self.recover_locked()?;
+        self.recover_locked(tx)?;
         if self.merge_state()?.is_some() {
             return Err(CoreError::Config(
                 "merge already in progress; run `metro merge --abort` or commit".to_owned(),
@@ -2226,7 +2215,7 @@ impl Repository {
     pub fn remove_sideline(&self, path: &str, force: bool) -> Result<(), CoreError> {
         let relative = worktree::normalize_relative(path)?;
         self.with_repo_line_tx(|tx| {
-            self.recover_locked()?;
+            self.recover_locked(tx)?;
             if self.merge_state()?.is_some() {
                 return Err(CoreError::Config(
                     "merge in progress; finish or abort it before removing a sideline".to_owned(),
@@ -2247,10 +2236,7 @@ impl Repository {
             if has_nested {
                 let nested = Repository::open_named(&root, crate::sideline::SIDELINE_DIR)?
                     .with_lock_timeout(self.lock_timeout);
-                _nested_lock = Some(WriterLock::acquire_timeout(
-                    nested.metro_dir(),
-                    self.lock_timeout,
-                )?);
+                _nested_lock = Some(nested.repo_lock()?);
                 nested_head = Some(nested.head()?);
                 if !force {
                     let status = nested.status()?;
@@ -2396,7 +2382,7 @@ impl Repository {
             return Err(CoreError::EmptyCommitMessage);
         }
         self.ensure_line_open()?;
-        self.recover_locked()?;
+        self.recover_locked(tx)?;
 
         let ref_state = self.ref_state()?;
         let index = self.read_index()?;
@@ -2634,7 +2620,7 @@ impl Repository {
         revision: &str,
         force: bool,
     ) -> Result<(), CoreError> {
-        self.recover_locked()?;
+        self.recover_locked(tx)?;
         let index_start = profile::stamp();
         let target = self.resolve_revision(revision)?;
         let (target_entries, target_mounts) = match self.store.read(target)? {
@@ -3225,7 +3211,7 @@ impl Repository {
 
     fn reset_hard_tx(&self, tx: &metro_vrw::Tx<'_>, revision: &str) -> Result<(), CoreError> {
         self.ensure_line_open()?;
-        self.recover_locked()?;
+        self.recover_locked(tx)?;
         if self.merge_state()?.is_some() {
             return Err(CoreError::Config(
                 "merge in progress; run `metro merge --abort` before reset --hard".to_owned(),
@@ -3260,7 +3246,7 @@ impl Repository {
         rebuild: bool,
     ) -> Result<(), CoreError> {
         self.ensure_line_open()?;
-        self.recover_locked()?;
+        self.recover_locked(tx)?;
         let target = self.resolve_revision(revision)?;
         let target_commit = self.read_commit(target)?;
         let ref_state = self.ref_state()?;
@@ -3284,10 +3270,10 @@ impl Repository {
     // ------------------------------------------------------------- recovery
 
     pub fn recover(&self) -> Result<(), CoreError> {
-        let _repo = self.repo_lock()?;
-        self.complete_pending_change()?;
-        let _lock = self.lock()?;
-        self.recover_locked()
+        self.with_repo_line_tx(|tx| {
+            self.complete_pending_change()?;
+            self.recover_locked(tx)
+        })
     }
 
     pub fn fsck(&self) -> Result<crate::fsck::FsckReport, CoreError> {
@@ -4025,12 +4011,13 @@ impl Repository {
 
     /// Rebuild the index from the current ref head. Staged changes are lost.
     pub fn rebuild_index_from_head(&self) -> Result<(), CoreError> {
-        let _lock = self.lock()?;
-        let ref_state = self.ref_state()?;
-        remove_if_exists(&self.index_next_path())?;
-        let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
-        self.write_index_file(&rebuilt, &self.index_path())?;
-        Ok(())
+        self.with_line_tx(|tx| {
+            let ref_state = self.ref_state()?;
+            remove_if_exists(&self.index_next_path())?;
+            let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
+            self.write_index_file_tx(tx, &rebuilt, &self.index_path())?;
+            Ok(())
+        })
     }
 
     /// Delete leftover temp files. Returns how many were removed.
@@ -4065,7 +4052,7 @@ impl Repository {
         Ok(self.vrw.lock(Scope::Repo)?)
     }
 
-    fn recover_locked(&self) -> Result<(), CoreError> {
+    fn recover_locked(&self, tx: &metro_vrw::Tx<'_>) -> Result<(), CoreError> {
         let ref_state = self.ref_state()?;
         if !ref_state.head.is_zero() {
             match self.store.read(ref_state.head) {
@@ -4140,7 +4127,7 @@ impl Repository {
         match decision {
             IndexRecovery::Nothing => Ok(()),
             IndexRecovery::ApplyNext => {
-                self.rename_index_file(&self.index_next_path(), &self.index_path())?;
+                self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
                 Ok(())
             }
             IndexRecovery::DiscardNext => {
@@ -4149,13 +4136,13 @@ impl Repository {
             }
             IndexRecovery::RebuildIndex => {
                 let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
-                self.write_index_file(&rebuilt, &self.index_path())?;
+                self.write_index_file_tx(tx, &rebuilt, &self.index_path())?;
                 Ok(())
             }
             IndexRecovery::DiscardNextAndRebuildIndex => {
                 remove_if_exists(&self.index_next_path())?;
                 let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
-                self.write_index_file(&rebuilt, &self.index_path())?;
+                self.write_index_file_tx(tx, &rebuilt, &self.index_path())?;
                 Ok(())
             }
         }
