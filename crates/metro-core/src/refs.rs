@@ -111,6 +111,17 @@ impl RefStore {
     }
 
     pub fn update(&self, expected_generation: u64, head: ObjectId) -> Result<Ref, CoreError> {
+        let next = self.prepare_update(expected_generation, head)?;
+        self.write(self.read()?, next)?;
+        Ok(next)
+    }
+
+    /// Check the CAS generation and compute the next ref without writing.
+    pub fn prepare_update(
+        &self,
+        expected_generation: u64,
+        head: ObjectId,
+    ) -> Result<Ref, CoreError> {
         let current_opt = self.read()?;
         let current = current_opt.unwrap_or(Ref::UNBORN);
         if current.generation != expected_generation {
@@ -120,9 +131,7 @@ impl RefStore {
             .generation
             .checked_add(1)
             .ok_or(CoreError::CorruptRef("generation overflow".to_owned()))?;
-        let next = Ref { head, generation };
-        self.write(current_opt, next)?;
-        Ok(next)
+        Ok(Ref { head, generation })
     }
 
     pub fn write(&self, expected: Option<Ref>, next: Ref) -> Result<(), CoreError> {

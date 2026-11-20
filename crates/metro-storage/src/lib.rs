@@ -899,6 +899,15 @@ pub fn write_worktree_file(
 
 /// Atomically replace `destination` with an already-written `source` file.
 pub fn atomic_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    atomic_replace_with(source, destination, Durability::Critical)
+}
+
+/// `atomic_replace` with an explicit durability policy (D30).
+pub fn atomic_replace_with(
+    source: &Path,
+    destination: &Path,
+    durability: Durability,
+) -> Result<(), StorageError> {
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -907,7 +916,9 @@ pub fn atomic_replace(source: &Path, destination: &Path) -> Result<(), StorageEr
     rename_with_retry(source, destination)?;
     #[cfg(feature = "fault")]
     crate::fault::hit(crate::fault::FaultPoint::AtomicReplaceAfterRename)?;
-    fsync_dir(parent)?;
+    if !durability.is_unsafe() {
+        fsync_dir(parent)?;
+    }
     Ok(())
 }
 

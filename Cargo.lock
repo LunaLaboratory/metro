@@ -300,6 +300,7 @@ dependencies = [
  "metro-sign",
  "metro-storage",
  "metro-test-support",
+ "metro-vrw",
  "semver",
  "serde",
  "serde_json",

@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.2
+- 版: 1.3
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -701,8 +701,25 @@ D30 / D32 は VRW の policy として実装する。
 - 未実装: config get/set、audit fsync 省略、addon capability、official native profile、
   read path 最適化。
 
+---
+
+## 17. 実装状況（v1.3）
+
+- V2a 実装済み:
+  - `metro-core` が `metro-vrw` に依存。
+  - `Repository` が `Vrw` を保持し、`execute_unlocked` で core の既存 lock 下から VRW を使う。
+  - index write / `index.next` → `index` rename、ref write を VRW 経由にした。
+  - `CoreError::Vrw`、`VrwError::is_retryable`、`atomic_replace_with` を追加。
+  - full CI 10 spec / 1,965 green。
+- V2b 未実装:
+  - tree / commit / remote object write の VRW 経由化。
+  - typed `replace_index` / `cas_ref`。
+  - core の lock 所有を VRW に移すのは V3。
+- `execute_unlocked` は「呼び出し側が lock を保持している」前提。V3 で削除する。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-20: v1.1 §15 実装状況（U0）を追記。
 - 2026-11-20: v1.2 §16 実装状況（V1 / metro-vrw）を追記。
+- 2026-11-21: v1.3 §17 実装状況（V2a / ref・index）を追記。

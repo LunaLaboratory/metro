@@ -49,6 +49,7 @@ pub enum CoreError {
     SidelineExists(String),
     SidelineNotFound(String),
     Package(String),
+    Vrw(metro_vrw::VrwError),
 }
 
 impl From<io::Error> for CoreError {
@@ -72,6 +73,12 @@ impl From<FormatError> for CoreError {
 impl From<DomainError> for CoreError {
     fn from(value: DomainError) -> Self {
         Self::Domain(value)
+    }
+}
+
+impl From<metro_vrw::VrwError> for CoreError {
+    fn from(value: metro_vrw::VrwError) -> Self {
+        Self::Vrw(value)
     }
 }
 
@@ -136,6 +143,7 @@ impl std::fmt::Display for CoreError {
             Self::SidelineExists(value) => write!(f, "sideline already exists: {value}"),
             Self::SidelineNotFound(value) => write!(f, "sideline not found: {value}"),
             Self::Package(message) => write!(f, "package error: {message}"),
+            Self::Vrw(error) => write!(f, "vrw error: {error}"),
         }
     }
 }
@@ -155,10 +163,11 @@ impl std::error::Error for CoreError {
 impl CoreError {
     /// Errors the caller can retry (lock contention, ref CAS conflict).
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::Storage(metro_storage::StorageError::LockBusy) | Self::RefConflict { .. }
-        )
+        match self {
+            Self::Storage(metro_storage::StorageError::LockBusy) | Self::RefConflict { .. } => true,
+            Self::Vrw(error) => error.is_retryable(),
+            _ => false,
+        }
     }
 
     /// Unsupported or unreadable formats use exit code 4.

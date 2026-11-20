@@ -14,7 +14,8 @@ use metro_format::object_id;
 #[cfg(feature = "fault")]
 use metro_storage::fault::{self, FaultPoint};
 use metro_storage::profile;
-use metro_storage::{atomic_replace, atomic_write, Durability, ObjectStore, WriterLock};
+use metro_storage::{atomic_replace_with, atomic_write, Durability, ObjectStore, WriterLock};
+use metro_vrw::{Actor, Policy as VrwPolicy, RepoPath, Vrw};
 
 use crate::branchline::{self, BranchlineConfig, BranchlineEntry, Branchlines};
 use crate::config::RepoConfig;
@@ -168,6 +169,7 @@ pub struct Repository {
     metro_dir: PathBuf,
     config: RepoConfig,
     store: ObjectStore,
+    vrw: Vrw,
     refs: RefStore,
     central_line: LineId,
     lines: LineStore,
@@ -266,6 +268,14 @@ impl Repository {
         let central_line = config.line_id()?;
         let store =
             ObjectStore::with_durability(&metro_dir, config.max_object_size, config.durability());
+        let vrw = Vrw::open_named(
+            &root,
+            metro_name,
+            VrwPolicy {
+                durability: config.durability(),
+            },
+            config.max_object_size,
+        )?;
         let lines = LineStore::new(&metro_dir);
         let line_id = lines.current(central_line)?;
         let refs = RefStore::with_durability(&metro_dir, line_id, config.durability());
@@ -274,6 +284,7 @@ impl Repository {
             metro_dir,
             config,
             store,
+            vrw,
             refs,
             central_line,
             lines,
@@ -316,6 +327,7 @@ impl Repository {
     pub fn set_durability(&mut self, durability: Durability) -> Result<(), CoreError> {
         self.config.set_durability(durability);
         self.store.set_durability(durability);
+        self.vrw.set_policy(VrwPolicy { durability });
         let config_path = self.metro_dir.join("config.toml");
         self.config.save(&config_path)
     }
@@ -431,7 +443,7 @@ impl Repository {
         )?;
         let mut index = self.rebuild_index(source_head, generation)?;
         index.line_id = id;
-        index.write_with(&self.lines.line_dir(id).join("index"), self.durability())?;
+        self.write_index_file(&index, &self.lines.line_dir(id).join("index"))?;
         let parent = if source_head.is_zero() {
             String::new()
         } else {
@@ -481,7 +493,7 @@ impl Repository {
             let entries = self.tree_entries_at(state.head)?;
             let index =
                 self.checkout_entries(&entries, self.line_id, state.head, state.generation, force)?;
-            index.write_with(&self.index_path(), self.durability())?;
+            self.write_index_file(&index, &self.index_path())?;
             return Ok(meta);
         }
 
@@ -509,7 +521,11 @@ impl Repository {
         )?;
         self.checkout_mounts(&mounts, force)?;
         self.lines.write_current_next(target)?;
-        atomic_replace(&self.lines.current_next_path(), &self.lines.current_path())?;
+        atomic_replace_with(
+            &self.lines.current_next_path(),
+            &self.lines.current_path(),
+            self.durability(),
+        )?;
         self.lines.remove_current_next()?;
         let _ = crate::audit::record(&self.metro_dir, "line.change", target_state.head);
         Ok(meta)
@@ -740,7 +756,7 @@ impl Repository {
         let _line_lock = self.lock()?;
         let mut index = self.read_index()?;
         index.remove_prefix(&relative);
-        index.write_with(&self.index_path(), self.durability())?;
+        self.write_index_file(&index, &self.index_path())?;
         self.commit_locked(
             &format!("sideline add {relative}"),
             &[MountEntry {
@@ -1052,6 +1068,52 @@ impl Repository {
         self.line_dir().join("index.next")
     }
 
+    fn repo_path(&self, path: &Path) -> Result<RepoPath, CoreError> {
+        let relative = path
+            .strip_prefix(&self.metro_dir)
+            .map_err(|_| CoreError::InvalidPath(format!("{} is outside .metro", path.display())))?;
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        Ok(RepoPath::parse(&relative)?)
+    }
+
+    /// V2: index writes go through VRW while core still owns the lock.
+    fn write_index_file(&self, index: &Index, path: &Path) -> Result<(), CoreError> {
+        let repo_path = self.repo_path(path)?;
+        let bytes = index.encode()?;
+        self.vrw
+            .execute_unlocked(Actor::Core, |tx| tx.write_repo_file(&repo_path, &bytes))?;
+        Ok(())
+    }
+
+    /// V2: index.next -> index rename goes through VRW.
+    fn rename_index_file(&self, from: &Path, to: &Path) -> Result<(), CoreError> {
+        let from = self.repo_path(from)?;
+        let to = self.repo_path(to)?;
+        self.vrw
+            .execute_unlocked(Actor::Core, |tx| tx.rename_repo_file(&from, &to))?;
+        Ok(())
+    }
+
+    /// V2: ref writes go through VRW while core still owns the lock.
+    fn write_ref_record(&self, store: &RefStore, next: Ref) -> Result<(), CoreError> {
+        let repo_path = self.repo_path(store.path())?;
+        let bytes = crate::refs::encode_ref(next);
+        self.vrw
+            .execute_unlocked(Actor::Core, |tx| tx.write_repo_file(&repo_path, &bytes))?;
+        Ok(())
+    }
+
+    fn write_ref_update(
+        &self,
+        store: &RefStore,
+        expected_generation: u64,
+        head: ObjectId,
+    ) -> Result<Ref, CoreError> {
+        let next = store.prepare_update(expected_generation, head)?;
+        self.write_ref_record(store, next)?;
+        Ok(next)
+    }
+
     pub fn ref_state(&self) -> Result<Ref, CoreError> {
         match self.refs.read()? {
             Some(reference) => Ok(reference),
@@ -1125,8 +1187,7 @@ impl Repository {
             ));
         }
         let store = self.refs();
-        let expected = store.read()?;
-        store.write(expected, Ref { head, generation })?;
+        self.write_ref_record(store, Ref { head, generation })?;
         Ok(())
     }
 
@@ -1447,7 +1508,7 @@ impl Repository {
         next.head = ref_state.head;
         next.index_generation = ref_state.generation;
         next.written_at_ns = now_ns();
-        next.write_with(&self.index_path(), self.durability())?;
+        self.write_index_file(&next, &self.index_path())?;
         Ok(())
     }
 
@@ -1860,7 +1921,7 @@ impl Repository {
                 .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
             let index = self.checkout_entries(&entries, self.line_id, theirs, generation, false)?;
             self.checkout_mounts(&mounts, false)?;
-            index.write_with(&self.index_path(), self.durability())?;
+            self.write_index_file(&index, &self.index_path())?;
             self.store.flush_pending_dirs()?;
             self.refs().write(
                 Some(reference),
@@ -1913,7 +1974,7 @@ impl Repository {
         let index =
             self.checkout_entries(&entries, self.line_id, ours, reference.generation, false)?;
         self.checkout_mounts(&mounts, false)?;
-        index.write_with(&self.index_path(), self.durability())?;
+        self.write_index_file(&index, &self.index_path())?;
         if merged.has_conflicts() {
             let conflicts: Vec<String> = merged
                 .conflicts
@@ -1979,7 +2040,7 @@ impl Repository {
         index.head = commit_id;
         index.index_generation = generation;
         index.written_at_ns = now_ns();
-        index.write_with(&self.index_path(), self.durability())?;
+        self.write_index_file(&index, &self.index_path())?;
         self.refs().write(
             Some(reference),
             Ref {
@@ -2036,7 +2097,7 @@ impl Repository {
         let index =
             self.checkout_entries(&ours_entries, self.line_id, ours, state.generation, true)?;
         self.checkout_mounts(&ours_mounts, true)?;
-        index.write_with(&self.index_path(), self.durability())?;
+        self.write_index_file(&index, &self.index_path())?;
         self.store.flush_pending_dirs()?;
         self.clear_merge_state()?;
         let _ = crate::audit::record(&self.metro_dir, "merge.abort", ours);
@@ -2298,19 +2359,19 @@ impl Repository {
         next_index.written_at_ns = now_ns();
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::BeforeIndexNextWrite)?;
-        next_index.write_with(&self.index_next_path(), self.durability())?;
+        self.write_index_file(&next_index, &self.index_next_path())?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterIndexNextWrite)?;
 
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::BeforeRefReplace)?;
-        self.refs.update(ref_state.generation, commit_id)?;
+        self.write_ref_update(&self.refs, ref_state.generation, commit_id)?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterRefReplace)?;
 
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::BeforeIndexApply)?;
-        atomic_replace(&self.index_next_path(), &self.index_path())?;
+        self.rename_index_file(&self.index_next_path(), &self.index_path())?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterIndexApply)?;
         let _ = crate::audit::record(&self.metro_dir, "commit", commit_id);
@@ -2464,7 +2525,7 @@ impl Repository {
             force,
         )?;
         let index_start = profile::stamp();
-        next_index.write_with(&self.index_path(), self.durability())?;
+        self.write_index_file(&next_index, &self.index_path())?;
         profile::since(profile::CHECKOUT_INDEX, index_start);
         self.checkout_mounts(&target_mounts, force)?;
         Ok(())
@@ -3045,10 +3106,10 @@ impl Repository {
             .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
         let next_index =
             self.checkout_entries(&entries, self.line_id, target, next_generation, true)?;
-        next_index.write_with(&self.index_next_path(), self.durability())?;
+        self.write_index_file(&next_index, &self.index_next_path())?;
         self.checkout_mounts(&mounts, true)?;
-        self.refs.update(ref_state.generation, target)?;
-        atomic_replace(&self.index_next_path(), &self.index_path())?;
+        self.write_ref_update(&self.refs, ref_state.generation, target)?;
+        self.rename_index_file(&self.index_next_path(), &self.index_path())?;
         let _ = crate::audit::record(&self.metro_dir, "reset.hard", target);
         Ok(())
     }
@@ -3070,9 +3131,9 @@ impl Repository {
             .checked_add(1)
             .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
         let next_index = Index::new(self.line_id, target, next_generation, now_ns(), entries)?;
-        next_index.write_with(&self.index_next_path(), self.durability())?;
-        self.refs.update(ref_state.generation, target)?;
-        atomic_replace(&self.index_next_path(), &self.index_path())?;
+        self.write_index_file(&next_index, &self.index_next_path())?;
+        self.write_ref_update(&self.refs, ref_state.generation, target)?;
+        self.rename_index_file(&self.index_next_path(), &self.index_path())?;
         let _ = crate::audit::record(&self.metro_dir, "reset", target);
         Ok(())
     }
@@ -3831,7 +3892,7 @@ impl Repository {
         let ref_state = self.ref_state()?;
         remove_if_exists(&self.index_next_path())?;
         let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
-        rebuilt.write_with(&self.index_path(), self.durability())?;
+        self.write_index_file(&rebuilt, &self.index_path())?;
         Ok(())
     }
 
@@ -3950,7 +4011,7 @@ impl Repository {
         match decision {
             IndexRecovery::Nothing => Ok(()),
             IndexRecovery::ApplyNext => {
-                atomic_replace(&self.index_next_path(), &self.index_path())?;
+                self.rename_index_file(&self.index_next_path(), &self.index_path())?;
                 Ok(())
             }
             IndexRecovery::DiscardNext => {
@@ -3959,13 +4020,13 @@ impl Repository {
             }
             IndexRecovery::RebuildIndex => {
                 let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
-                rebuilt.write_with(&self.index_path(), self.durability())?;
+                self.write_index_file(&rebuilt, &self.index_path())?;
                 Ok(())
             }
             IndexRecovery::DiscardNextAndRebuildIndex => {
                 remove_if_exists(&self.index_next_path())?;
                 let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
-                rebuilt.write_with(&self.index_path(), self.durability())?;
+                self.write_index_file(&rebuilt, &self.index_path())?;
                 Ok(())
             }
         }

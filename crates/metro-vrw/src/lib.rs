@@ -145,6 +145,7 @@ const REPO_ALLOW: &[&str] = &[
     "current",
     "views/",
     "view",
+    "lines/",
     "pins.toml",
     "branchline.toml",
     "sideline.toml",
@@ -279,7 +280,7 @@ pub struct Tx<'a> {
     policy: Policy,
     actor: Actor,
     store: ObjectStore,
-    _lock: WriterLock,
+    _lock: Option<WriterLock>,
 }
 
 impl Tx<'_> {
@@ -320,6 +321,15 @@ impl Tx<'_> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(VrwError::Storage(error.into())),
         }
+    }
+
+    /// Rename one repo file to another, replacing the destination.
+    pub fn rename_repo_file(&mut self, from: &RepoPath, to: &RepoPath) -> Result<(), VrwError> {
+        self.require_privileged("repo file rename")?;
+        let source = self.metro_dir.join(from.as_str());
+        let destination = self.metro_dir.join(to.as_str());
+        metro_storage::atomic_replace_with(&source, &destination, self.policy.durability)?;
+        Ok(())
     }
 
     pub fn write_objects(&mut self, objects: &[Object]) -> Result<Vec<ObjectId>, VrwError> {
@@ -387,6 +397,7 @@ impl Tx<'_> {
 }
 
 /// VRW instance for one repository.
+#[derive(Debug)]
 pub struct Vrw {
     root: PathBuf,
     metro_dir: PathBuf,
@@ -439,8 +450,36 @@ impl Vrw {
         self.policy
     }
 
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.policy = policy;
+    }
+
     pub fn set_lock_timeout(&mut self, timeout: Duration) {
         self.lock_timeout = timeout;
+    }
+
+    /// Execute a transaction while the caller already holds the scope lock.
+    ///
+    /// `metro-core` uses this during V2 while it still owns its line/repo locks.
+    /// The caller must not acquire a second VRW lock for the same scope.
+    pub fn execute_unlocked<T>(
+        &self,
+        actor: Actor,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T, VrwError>,
+    ) -> Result<T, VrwError> {
+        let mut tx = Tx {
+            root: &self.root,
+            metro_dir: &self.metro_dir,
+            policy: self.policy,
+            actor,
+            store: ObjectStore::with_durability(
+                &self.metro_dir,
+                self.max_object_size,
+                self.policy.durability,
+            ),
+            _lock: None,
+        };
+        f(&mut tx)
     }
 
     /// Run `f` while holding the lock for `scope`.
@@ -471,7 +510,7 @@ impl Vrw {
                 self.max_object_size,
                 self.policy.durability,
             ),
-            _lock: lock,
+            _lock: Some(lock),
         };
         f(&mut tx)
     }

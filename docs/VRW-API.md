@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.1
+- 版: 1.2
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -337,7 +337,19 @@ enum Backend {
   `.metro/locks/lines/<line>.lock`。
 - テスト: path 検証、repo file write/read、addon 拒否、worktree apply。
 
+## 11. V2a 実装メモ（v1.2）
+
+- `metro-core` が `metro-vrw` に依存。
+- `Repository` が `Vrw` を保持し、`Vrw::execute_unlocked` で core の既存 lock 下から使う。
+  - `execute_unlocked` は **呼び出し側が lock を保持している**前提。
+- index write と `index.next` → `index` rename を VRW 経由にした。
+- ref write を VRW 経由にした（CAS は core の `RefStore::prepare_update`）。
+- `CoreError::Vrw`、`atomic_replace_with` を追加。
+- V2b で tree / commit / remote object write と typed helper を追加する。
+- core の lock 所有を VRW に移すのは V3。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-20: v1.1 §10 V1 実装メモを追記。
+- 2026-11-21: v1.2 §11 V2a 実装メモを追記。
