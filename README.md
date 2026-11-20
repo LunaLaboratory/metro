@@ -56,13 +56,14 @@ v0.1 の規範:
 - `docs/RELEASE.md`: リリース手順（ARM64 cross-check / RPI4 smoke / SDK publish、D27-D29）
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
 - `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1-P4 実装済み）
-- `docs/VRW.md`: VRW / unsafe / addon capability / official native の仕様（D30–D33、実装前）
+- `docs/VRW.md`: VRW / unsafe / addon capability / official native の仕様（D30–D33、V3 実装中）
 - `docs/DOC-VERSIONS.md`: 文書の版管理ルール（追記方式）
 - `docs/VRW-API.md`: `metro-vrw` の型・lock・path・transaction 仕様
 - `docs/ADDON-V2.md`: manifest = 2 / capability / grant / CLI 仕様
 - `docs/OFFICIAL-TRUST.md`: official key set / allowlist / 失効仕様
 - `docs/DURABILITY-UNSAFE.md`: durability unsafe の設定・CLI・警告仕様
 - `docs/READ-PATH-PERF.md`: status / diff / fsck の最適化仕様
+- `docs/PARALLEL-PLAN.md`: V3–V5 / addon / read path の並行実装計画（レーン・ファイル所有・受入条件）
 - `docs/METRO-API.md`: Addon 向け MetroAPI v1（読み取り専用、v1 凍結）
 - `docs/METRO-API-V2.md`: Addon 向け MetroAPI v2（write / capability、v2）
 - `docs/TIMETABLE.md`: Addon との stdio 双方向 RPC（Timetable v0.1、凍結）

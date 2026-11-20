@@ -3218,7 +3218,10 @@ impl Repository {
     /// ref update leaves the old HEAD with a new worktree/index; `recover`
     /// discards the uncommitted index.next and a rerun completes the reset.
     pub fn reset_hard(&self, revision: &str) -> Result<(), CoreError> {
-        let _lock = self.lock()?;
+        self.with_line_tx(|tx| self.reset_hard_tx(tx, revision))
+    }
+
+    fn reset_hard_tx(&self, tx: &metro_vrw::Tx<'_>, revision: &str) -> Result<(), CoreError> {
         self.ensure_line_open()?;
         self.recover_locked()?;
         if self.merge_state()?.is_some() {
@@ -3236,16 +3239,24 @@ impl Repository {
             .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
         let next_index =
             self.checkout_entries(&entries, self.line_id, target, next_generation, true)?;
-        self.write_index_file(&next_index, &self.index_next_path())?;
+        self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
         self.checkout_mounts(&mounts, true)?;
-        self.write_ref_update(&self.refs, ref_state.generation, target)?;
-        self.rename_index_file(&self.index_next_path(), &self.index_path())?;
+        self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target)?;
+        self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
         let _ = crate::audit::record(&self.metro_dir, "reset.hard", target);
         Ok(())
     }
 
     fn reset(&self, revision: &str, rebuild: bool) -> Result<(), CoreError> {
-        let _lock = self.lock()?;
+        self.with_line_tx(|tx| self.reset_tx(tx, revision, rebuild))
+    }
+
+    fn reset_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        revision: &str,
+        rebuild: bool,
+    ) -> Result<(), CoreError> {
         self.ensure_line_open()?;
         self.recover_locked()?;
         let target = self.resolve_revision(revision)?;
@@ -3261,9 +3272,9 @@ impl Repository {
             .checked_add(1)
             .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
         let next_index = Index::new(self.line_id, target, next_generation, now_ns(), entries)?;
-        self.write_index_file(&next_index, &self.index_next_path())?;
-        self.write_ref_update(&self.refs, ref_state.generation, target)?;
-        self.rename_index_file(&self.index_next_path(), &self.index_path())?;
+        self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
+        self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target)?;
+        self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
         let _ = crate::audit::record(&self.metro_dir, "reset", target);
         Ok(())
     }

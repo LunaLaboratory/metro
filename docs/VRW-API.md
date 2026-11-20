@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.7
+- 版: 1.8
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -394,6 +394,12 @@ enum Backend {
 - `checkout` / `checkout_force` は `checkout_inner_tx` で `Tx` を受ける。
 - 未移行: merge / reset / gc、sideline `commit_locked`、`execute_unlocked` / `tx_unlocked`。
 
+## 17. V3c（reset）実装メモ（v1.8）
+
+- `reset --soft` / `--mixed` / `--hard` を `with_line_tx` に移行。
+- `reset_hard_tx` / `reset_tx` が `Tx` で index / ref を書く。
+- 未移行: merge / gc、sideline `commit_locked`、`execute_unlocked` / `tx_unlocked`。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -404,3 +410,4 @@ enum Backend {
 - 2026-11-21: v1.5 §14 V3a 実装メモを追記。
 - 2026-11-21: v1.6 §15 V3b（commit）実装メモを追記。
 - 2026-11-21: v1.7 §16 V3c（add / checkout）実装メモを追記。
+- 2026-11-21: v1.8 §17 V3c（reset）実装メモを追記。

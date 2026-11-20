@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.8
+- 版: 1.9
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -787,6 +787,20 @@ D30 / D32 は VRW の policy として実装する。
   - `execute_unlocked` / `tx_unlocked` の削除。
   - 2 line 並列 commit の回帰テスト。
 
+---
+
+## 23. 実装状況（v1.9）
+
+- V3c（reset）実装済み:
+  - `reset --soft` / `--mixed` / `--hard` を `with_line_tx` に移行。
+  - `reset_hard_tx` / `reset_tx` が `Tx` で index / ref を書く。
+- 並行実装計画 `docs/PARALLEL-PLAN.md` v1.0 を追加。
+- V3c の残り:
+  - merge / gc。
+  - sideline 内部の `commit_locked`。
+  - `execute_unlocked` / `tx_unlocked` の削除。
+  - 2 line 並列 commit の回帰テスト。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -798,3 +812,4 @@ D30 / D32 は VRW の policy として実装する。
 - 2026-11-21: v1.6 §20 実装状況（V3a / write_current_head）を追記。
 - 2026-11-21: v1.7 §21 実装状況（V3b / commit）を追記。
 - 2026-11-21: v1.8 §22 実装状況（V3c / add・checkout）を追記。
+- 2026-11-21: v1.9 §23 実装状況（V3c / reset、PARALLEL-PLAN）を追記。
