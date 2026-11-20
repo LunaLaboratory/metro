@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.6
+- 版: 1.7
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -758,6 +758,20 @@ D30 / D32 は VRW の policy として実装する。
   - line lock と repo lock の既存挙動（2 line 並列 commit）の維持テスト。
 - V3 は一括ではなく、経路ごとに移行する。
 
+---
+
+## 21. 実装状況（v1.7）
+
+- V3b（commit）実装済み:
+  - 公開 `commit` / `commit_signed` / `commit_empty` は
+    `Vrw::transaction(Scope::Line(self.line_id), ...)` で line lock を VRW が所有する。
+  - `commit_with_tx` が渡された `Tx` で tree / commit / index / ref を書く。
+  - sideline 内部の `commit_locked` はまだ core lock + `tx_unlocked` を使う。
+- V3b の残り:
+  - add / checkout / merge / reset / gc の lock 移行。
+  - `execute_unlocked` / `tx_unlocked` の削除。
+  - 2 line 並列 commit の回帰テスト。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -767,3 +781,4 @@ D30 / D32 は VRW の policy として実装する。
 - 2026-11-21: v1.4 §18 実装状況（V2b / tree・commit・remote）を追記。
 - 2026-11-21: v1.5 §19 実装状況（V2c / add・merge・typed helper）を追記。
 - 2026-11-21: v1.6 §20 実装状況（V3a / write_current_head）を追記。
+- 2026-11-21: v1.7 §21 実装状況（V3b / commit）を追記。

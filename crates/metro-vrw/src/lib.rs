@@ -83,6 +83,7 @@ pub enum VrwError {
     Staging(String),
     Audit(String),
     Unsupported(String),
+    Other(String),
 }
 
 impl fmt::Display for VrwError {
@@ -96,6 +97,7 @@ impl fmt::Display for VrwError {
             Self::Staging(message) => write!(f, "staging error: {message}"),
             Self::Audit(message) => write!(f, "audit error: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported: {message}"),
+            Self::Other(message) => f.write_str(message),
         }
     }
 }

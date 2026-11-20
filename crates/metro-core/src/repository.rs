@@ -1080,28 +1080,50 @@ impl Repository {
 
     /// V2: index writes go through VRW while core still owns the lock.
     fn write_index_file(&self, index: &Index, path: &Path) -> Result<(), CoreError> {
+        let tx = self.vrw.tx_unlocked(Actor::Core);
+        self.write_index_file_tx(&tx, index, path)
+    }
+
+    fn write_index_file_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        index: &Index,
+        path: &Path,
+    ) -> Result<(), CoreError> {
         let repo_path = self.repo_path(path)?;
         let bytes = index.encode()?;
-        self.vrw
-            .execute_unlocked(Actor::Core, |tx| tx.write_repo_file(&repo_path, &bytes))?;
+        tx.write_repo_file(&repo_path, &bytes)?;
         Ok(())
     }
 
     /// V2: index.next -> index rename goes through VRW.
     fn rename_index_file(&self, from: &Path, to: &Path) -> Result<(), CoreError> {
+        let tx = self.vrw.tx_unlocked(Actor::Core);
+        self.rename_index_file_tx(&tx, from, to)
+    }
+
+    fn rename_index_file_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        from: &Path,
+        to: &Path,
+    ) -> Result<(), CoreError> {
         let from = self.repo_path(from)?;
         let to = self.repo_path(to)?;
-        self.vrw
-            .execute_unlocked(Actor::Core, |tx| tx.rename_repo_file(&from, &to))?;
+        tx.rename_repo_file(&from, &to)?;
         Ok(())
     }
 
     /// V2: ref writes go through VRW while core still owns the lock.
-    fn write_ref_record(&self, store: &RefStore, next: Ref) -> Result<(), CoreError> {
+    fn write_ref_record_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        store: &RefStore,
+        next: Ref,
+    ) -> Result<(), CoreError> {
         let repo_path = self.repo_path(store.path())?;
         let bytes = crate::refs::encode_ref(next);
-        self.vrw
-            .execute_unlocked(Actor::Core, |tx| tx.write_repo_file(&repo_path, &bytes))?;
+        tx.write_repo_file(&repo_path, &bytes)?;
         Ok(())
     }
 
@@ -1111,8 +1133,19 @@ impl Repository {
         expected_generation: u64,
         head: ObjectId,
     ) -> Result<Ref, CoreError> {
+        let tx = self.vrw.tx_unlocked(Actor::Core);
+        self.write_ref_update_tx(&tx, store, expected_generation, head)
+    }
+
+    fn write_ref_update_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        store: &RefStore,
+        expected_generation: u64,
+        head: ObjectId,
+    ) -> Result<Ref, CoreError> {
         let next = store.prepare_update(expected_generation, head)?;
-        self.write_ref_record(store, next)?;
+        self.write_ref_record_tx(tx, store, next)?;
         Ok(next)
     }
 
@@ -2279,12 +2312,48 @@ impl Repository {
         signer: Option<&[u8; 32]>,
         remove_mounts: &[String],
     ) -> Result<ObjectId, CoreError> {
-        let _lock = self.lock()?;
-        self.commit_locked(message, extra_mounts, allow_empty, signer, remove_mounts)
+        let mut outcome = None;
+        self.vrw
+            .transaction(Scope::Line(self.line_id), Actor::Core, |tx| {
+                outcome = Some(self.commit_with_tx(
+                    tx,
+                    message,
+                    extra_mounts,
+                    allow_empty,
+                    signer,
+                    remove_mounts,
+                ));
+                Ok(())
+            })?;
+        outcome.unwrap_or_else(|| {
+            Err(CoreError::Config(
+                "commit transaction ended without a result".to_owned(),
+            ))
+        })
     }
 
     fn commit_locked(
         &self,
+        message: &str,
+        extra_mounts: &[MountEntry],
+        allow_empty: bool,
+        signer: Option<&[u8; 32]>,
+        remove_mounts: &[String],
+    ) -> Result<ObjectId, CoreError> {
+        let tx = self.vrw.tx_unlocked(Actor::Core);
+        self.commit_with_tx(
+            &tx,
+            message,
+            extra_mounts,
+            allow_empty,
+            signer,
+            remove_mounts,
+        )
+    }
+
+    fn commit_with_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
         message: &str,
         extra_mounts: &[MountEntry],
         allow_empty: bool,
@@ -2318,9 +2387,8 @@ impl Repository {
             return Err(CoreError::NoChanges);
         }
         let tree_start = profile::stamp();
-        let tx = self.vrw.tx_unlocked(Actor::Core);
         let tree_id =
-            write_tree_with_limits(&tx, index.entries(), &mounts, self.config.max_path_bytes)?;
+            write_tree_with_limits(tx, index.entries(), &mounts, self.config.max_path_bytes)?;
         profile::since(profile::TREE_BUILD, tree_start);
 
         let merge_state = self.merge_state()?;
@@ -2383,19 +2451,19 @@ impl Repository {
         next_index.written_at_ns = now_ns();
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::BeforeIndexNextWrite)?;
-        self.write_index_file(&next_index, &self.index_next_path())?;
+        self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterIndexNextWrite)?;
 
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::BeforeRefReplace)?;
-        self.write_ref_update(&self.refs, ref_state.generation, commit_id)?;
+        self.write_ref_update_tx(tx, &self.refs, ref_state.generation, commit_id)?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterRefReplace)?;
 
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::BeforeIndexApply)?;
-        self.rename_index_file(&self.index_next_path(), &self.index_path())?;
+        self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterIndexApply)?;
         let _ = crate::audit::record(&self.metro_dir, "commit", commit_id);

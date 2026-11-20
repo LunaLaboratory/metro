@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.5
+- 版: 1.6
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -376,6 +376,16 @@ enum Backend {
 - V3b で add / commit / checkout / merge / reset / gc の lock を移す。
 - `execute_unlocked` / `tx_unlocked` は V3b まで残る。
 
+## 15. V3b（commit）実装メモ（v1.6）
+
+- 公開 `commit` / `commit_signed` / `commit_empty` は
+  `Vrw::transaction(Scope::Line(self.line_id), Actor::Core, ...)` を使う。
+- `commit_with_tx` が渡された `Tx` で tree / commit / index / ref を書く。
+  - `write_index_file_tx` / `rename_index_file_tx` / `write_ref_update_tx` を追加。
+- sideline 内部の `commit_locked` は core lock + `tx_unlocked` のまま。
+- V3b の残り: add / checkout / merge / reset / gc の lock 移行。
+- full CI 10 spec / 1,965 green。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -384,3 +394,4 @@ enum Backend {
 - 2026-11-21: v1.3 §12 V2b 実装メモを追記。
 - 2026-11-21: v1.4 §13 V2c 実装メモを追記。
 - 2026-11-21: v1.5 §14 V3a 実装メモを追記。
+- 2026-11-21: v1.6 §15 V3b（commit）実装メモを追記。
