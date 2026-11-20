@@ -118,6 +118,19 @@ pub fn merge_trees(
     ours_label: &str,
     theirs_label: &str,
 ) -> Result<MergeTrees, CoreError> {
+    merge_trees_with(store, store, base, ours, theirs, ours_label, theirs_label)
+}
+
+/// `merge_trees` with an explicit object writer (V2c: VRW).
+pub fn merge_trees_with<W: crate::tree::ObjectWriter + ?Sized>(
+    store: &ObjectStore,
+    writer: &W,
+    base: Option<ObjectId>,
+    ours: ObjectId,
+    theirs: ObjectId,
+    ours_label: &str,
+    theirs_label: &str,
+) -> Result<MergeTrees, CoreError> {
     let base = match base {
         Some(tree) => flatten(store, tree)?,
         None => Side {
@@ -193,6 +206,7 @@ pub fn merge_trees(
         if kind == ConflictKind::Content || kind == ConflictKind::AddAdd {
             match merged_file(
                 store,
+                writer,
                 &path,
                 base_value,
                 kept,
@@ -218,8 +232,10 @@ pub fn merge_trees(
 
 /// Try a text merge. Returns `None` when the content must stay a binary
 /// conflict (non-UTF-8, NUL bytes, or too large).
-fn merged_file(
+#[allow(clippy::too_many_arguments)]
+fn merged_file<W: crate::tree::ObjectWriter + ?Sized>(
     store: &ObjectStore,
+    writer: &W,
     path: &str,
     base: Option<&FileValue>,
     ours: FileValue,
@@ -263,7 +279,7 @@ fn merged_file(
     )?;
     check_path(path)?;
     let blob = Object::Blob(metro_domain::Blob::new(merged.bytes));
-    let id = store.write(&blob)?;
+    let id = writer.write_object(&blob)?;
     let mode = merge_mode(base.map(|value| value.mode), ours.mode, theirs.mode);
     Ok(Some(FileValue { mode, id }))
 }

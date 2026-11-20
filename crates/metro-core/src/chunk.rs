@@ -5,6 +5,7 @@ use metro_format::{encode_object, object_id};
 use metro_storage::ObjectStore;
 
 use crate::error::CoreError;
+use crate::tree::ObjectWriter;
 
 /// Content-defined chunking with a gear hash. The table is derived from the
 /// byte value so the boundaries are deterministic across platforms.
@@ -40,18 +41,21 @@ pub fn split_ranges(data: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// Chunk `data`, store every chunk plus the chunk list, and return the list id.
-pub fn chunk_and_store(store: &ObjectStore, data: &[u8]) -> Result<ObjectId, CoreError> {
+pub fn chunk_and_store<W: ObjectWriter + ?Sized>(
+    writer: &W,
+    data: &[u8],
+) -> Result<ObjectId, CoreError> {
     let mut chunks = Vec::new();
     for (offset, length) in split_ranges(data) {
         let blob = Blob::new(data[offset..offset + length].to_vec());
-        let id = store.write_deferred(&Object::Blob(blob))?;
+        let id = writer.write_object_deferred(&Object::Blob(blob))?;
         chunks.push(ChunkRef {
             id,
             len: length as u64,
         });
     }
     let list = ChunkList::new(chunks)?;
-    Ok(store.write_deferred(&Object::ChunkList(list))?)
+    writer.write_object_deferred(&Object::ChunkList(list))
 }
 
 /// Compute the chunk list id for `data` without writing any object.

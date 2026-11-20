@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.4
+- 版: 1.5
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -732,6 +732,19 @@ D30 / D32 は VRW の policy として実装する。
   - typed `replace_index` / `cas_ref` は未追加（V2a は byte-oriented）。
 - V3 で core の lock 所有を VRW に移し、`execute_unlocked` / `tx_unlocked` を削除する。
 
+---
+
+## 19. 実装状況（v1.5）
+
+- V2c 実装済み:
+  - add の blob write と chunk write を `Tx` 経由にした
+    （`stage_entry` / `chunk_and_store`）。
+  - merge conflict の blob write を `ObjectWriter` 経由にした。
+  - `Repository::replace_index` / `Repository::cas_ref` を typed helper として追加。
+    `metro-vrw` が core に依存しないため、typed helper は core 側に置く。
+- V2c 完了。V3 で core の lock 所有を VRW に移す。
+- `execute_unlocked` / `tx_unlocked` は V3 まで残る。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -739,3 +752,4 @@ D30 / D32 は VRW の policy として実装する。
 - 2026-11-20: v1.2 §16 実装状況（V1 / metro-vrw）を追記。
 - 2026-11-21: v1.3 §17 実装状況（V2a / ref・index）を追記。
 - 2026-11-21: v1.4 §18 実装状況（V2b / tree・commit・remote）を追記。
+- 2026-11-21: v1.5 §19 実装状況（V2c / add・merge・typed helper）を追記。

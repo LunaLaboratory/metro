@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.3
+- 版: 1.4
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -357,9 +357,22 @@ enum Backend {
 - `Tx` の write は `&self` 化。`write_object` / `write_object_deferred` / `flush_objects` を追加。
 - 未移行: add の blob / chunk write、merge conflict blob write、typed `replace_index` / `cas_ref`。
 
+## 13. V2c 実装メモ（v1.4）
+
+- add の blob / chunk write を `Tx` 経由にした。
+  - `stage_entry` は `metro_vrw::Tx` を受け取る。
+  - `chunk_and_store` は `ObjectWriter` generic。
+- merge conflict の blob write を `ObjectWriter` 経由にした。
+- typed helper は core 側に置いた:
+  - `Repository::replace_index`
+  - `Repository::cas_ref`
+  - `metro-vrw` が core に依存しないため、VRW は byte-oriented のまま。
+- V2c 完了。V3 で lock 所有を VRW に移す。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-20: v1.1 §10 V1 実装メモを追記。
 - 2026-11-21: v1.2 §11 V2a 実装メモを追記。
 - 2026-11-21: v1.3 §12 V2b 実装メモを追記。
+- 2026-11-21: v1.4 §13 V2c 実装メモを追記。

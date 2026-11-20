@@ -1388,12 +1388,14 @@ impl Repository {
             .map(|entry| (entry.path.clone(), entry.clone()))
             .collect();
         let written_at = index.written_at_ns;
+        let tx = self.vrw.tx_unlocked(Actor::Core);
 
         if workers <= 1 || files.len() < 64 {
             let mut collected = Vec::with_capacity(files.len());
             for path in files {
-                collected.push(self.stage_entry(path, snapshot.get(path), written_at)?);
+                collected.push(self.stage_entry(&tx, path, snapshot.get(path), written_at)?);
             }
+            tx.flush_pending()?;
             index.merge_staged(collected)?;
             return Ok(files.len());
         }
@@ -1401,6 +1403,7 @@ impl Repository {
         let chunk_size = files.len().div_ceil(workers).max(1);
         let mut collected: Vec<IndexEntry> = Vec::with_capacity(files.len());
         let mut error: Option<CoreError> = None;
+        let tx_ref = &tx;
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for slice in files.chunks(chunk_size) {
@@ -1408,7 +1411,7 @@ impl Repository {
                 handles.push(scope.spawn(move || -> Result<Vec<IndexEntry>, CoreError> {
                     let mut out = Vec::with_capacity(slice.len());
                     for path in slice {
-                        out.push(self.stage_entry(path, snapshot.get(path), written_at)?);
+                        out.push(self.stage_entry(tx_ref, path, snapshot.get(path), written_at)?);
                     }
                     Ok(out)
                 }));
@@ -1433,6 +1436,7 @@ impl Repository {
         if let Some(found) = error {
             return Err(found);
         }
+        tx.flush_pending()?;
         index.merge_staged(collected)?;
         Ok(files.len())
     }
@@ -1443,13 +1447,16 @@ impl Repository {
             .iter()
             .find(|entry| entry.path == relative)
             .cloned();
-        let entry = self.stage_entry(relative, existing.as_ref(), index.written_at_ns)?;
+        let tx = self.vrw.tx_unlocked(Actor::Core);
+        let entry = self.stage_entry(&tx, relative, existing.as_ref(), index.written_at_ns)?;
+        tx.flush_pending()?;
         index.upsert(entry.clone());
         Ok(entry)
     }
 
     fn stage_entry(
         &self,
+        writer: &metro_vrw::Tx<'_>,
         relative: &str,
         existing: Option<&IndexEntry>,
         index_written_at: i64,
@@ -1485,11 +1492,10 @@ impl Repository {
         let contents = fs::read(&full)?;
         profile::since(profile::ADD_READ, read_start);
         let (blob_id, flags) = if contents.len() as u64 >= metro_domain::CHUNK_THRESHOLD_BYTES {
-            (crate::chunk::chunk_and_store(&self.store, &contents)?, 1)
+            (crate::chunk::chunk_and_store(writer, &contents)?, 1)
         } else {
             (
-                self.store
-                    .write_deferred(&Object::Blob(Blob::new(contents)))?,
+                writer.write_object_deferred(&Object::Blob(Blob::new(contents)))?,
                 0,
             )
         };
@@ -1513,6 +1519,16 @@ impl Repository {
         next.written_at_ns = now_ns();
         self.write_index_file(&next, &self.index_path())?;
         Ok(())
+    }
+
+    /// Typed V2c helper: replace `index` through VRW.
+    pub fn replace_index(&self, index: &Index) -> Result<(), CoreError> {
+        self.write_index_file(index, &self.index_path())
+    }
+
+    /// Typed V2c helper: compare-and-swap the current line ref through VRW.
+    pub fn cas_ref(&self, expected_generation: u64, head: ObjectId) -> Result<Ref, CoreError> {
+        self.write_ref_update(&self.refs, expected_generation, head)
     }
 
     // ---------------------------------------------------------------- status
@@ -1964,14 +1980,17 @@ impl Repository {
         let theirs_tree = self.read_commit(theirs)?.tree();
         let theirs_short = theirs.to_hex();
         let label = &theirs_short[..8];
-        let merged = crate::merge::merge_trees(
+        let tx = self.vrw.tx_unlocked(Actor::Core);
+        let merged = crate::merge::merge_trees_with(
             &self.store,
+            &tx,
             Some(base_tree),
             ours_tree,
             theirs_tree,
             "HEAD",
             label,
         )?;
+        tx.flush_pending()?;
         let entries = crate::merge::merged_entries(&self.store, &merged)?;
         let mounts = crate::merge::merged_mounts(&merged);
         let index =
