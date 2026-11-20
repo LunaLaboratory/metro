@@ -1301,56 +1301,61 @@ impl Repository {
 
     pub fn stage_file(&self, relative_path: &str) -> Result<IndexEntry, CoreError> {
         let relative = worktree::normalize_relative(relative_path)?;
-        let _lock = self.lock()?;
-        self.ensure_line_open()?;
-        self.recover_locked()?;
-        let mut index = self.read_index()?;
-        let entry = self.stage_into_index(&mut index, &relative)?;
-        self.store.flush_pending_dirs()?;
-        self.write_index(&index)?;
-        Ok(entry)
+        self.with_line_tx(|tx| {
+            self.ensure_line_open()?;
+            self.recover_locked()?;
+            let mut index = self.read_index()?;
+            let entry = self.stage_into_index(tx, &mut index, &relative)?;
+            tx.flush_pending()?;
+            self.write_index_tx(tx, &index)?;
+            Ok(entry)
+        })
     }
 
     /// Stage files, or directories recursively. Returns the number of staged
     /// paths. Missing paths are an error (use `add_all_tracked` for deletions).
     pub fn add_paths(&self, paths: &[String]) -> Result<usize, CoreError> {
-        let _lock = self.lock()?;
-        self.ensure_line_open()?;
-        self.recover_locked()?;
-        let mut index = self.read_index()?;
-        let mut files = BTreeSet::new();
-        for path in paths {
-            let relative = worktree::normalize_relative(path)?;
-            let full = worktree::safe_worktree_path(&self.root, &relative)?;
-            let metadata = match fs::symlink_metadata(&full) {
-                Ok(metadata) => metadata,
-                Err(error) if worktree::is_missing(&error) => {
-                    return Err(CoreError::PathNotFound(relative))
+        self.with_line_tx(|tx| {
+            self.ensure_line_open()?;
+            self.recover_locked()?;
+            let mut index = self.read_index()?;
+            let mut files = BTreeSet::new();
+            for path in paths {
+                let relative = worktree::normalize_relative(path)?;
+                let full = worktree::safe_worktree_path(&self.root, &relative)?;
+                let metadata = match fs::symlink_metadata(&full) {
+                    Ok(metadata) => metadata,
+                    Err(error) if worktree::is_missing(&error) => {
+                        return Err(CoreError::PathNotFound(relative))
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) {
+                    return Err(CoreError::SymlinkUnsupported(relative));
                 }
-                Err(error) => return Err(error.into()),
-            };
-            if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) {
-                return Err(CoreError::SymlinkUnsupported(relative));
+                if metadata.is_dir() {
+                    files.extend(worktree::list_files_under(&self.root, &relative)?);
+                } else if metadata.is_file() {
+                    files.insert(relative);
+                } else {
+                    return Err(CoreError::InvalidPath(relative));
+                }
             }
-            if metadata.is_dir() {
-                files.extend(worktree::list_files_under(&self.root, &relative)?);
-            } else if metadata.is_file() {
-                files.insert(relative);
-            } else {
-                return Err(CoreError::InvalidPath(relative));
-            }
-        }
-        let files: Vec<String> = files.into_iter().collect();
-        let count = self.stage_files(&mut index, &files)?;
-        self.store.flush_pending_dirs()?;
-        self.write_index(&index)?;
-        Ok(count)
+            let files: Vec<String> = files.into_iter().collect();
+            let count = self.stage_files(tx, &mut index, &files)?;
+            tx.flush_pending()?;
+            self.write_index_tx(tx, &index)?;
+            Ok(count)
+        })
     }
 
     /// Stage modifications to tracked files and stage deletions of tracked
     /// files that no longer exist. Untracked files are never added.
     pub fn add_all_tracked(&self) -> Result<usize, CoreError> {
-        let _lock = self.lock()?;
+        self.with_line_tx(|tx| self.add_all_tracked_tx(tx))
+    }
+
+    fn add_all_tracked_tx(&self, tx: &metro_vrw::Tx<'_>) -> Result<usize, CoreError> {
         self.ensure_line_open()?;
         self.recover_locked()?;
         let mut index = self.read_index()?;
@@ -1389,9 +1394,9 @@ impl Repository {
                 Err(error) => return Err(error.into()),
             }
         }
-        count += self.stage_files(&mut index, &to_stage)?;
-        self.store.flush_pending_dirs()?;
-        self.write_index(&index)?;
+        count += self.stage_files(tx, &mut index, &to_stage)?;
+        tx.flush_pending()?;
+        self.write_index_tx(tx, &index)?;
         Ok(count)
     }
 
@@ -1415,7 +1420,12 @@ impl Repository {
 
     /// Stage independent files. Reads, hashes, compresses and writes objects in
     /// parallel when `METRO_WORKERS` > 1; index updates stay single-threaded.
-    fn stage_files(&self, index: &mut Index, files: &[String]) -> Result<usize, CoreError> {
+    fn stage_files(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        index: &mut Index,
+        files: &[String],
+    ) -> Result<usize, CoreError> {
         if files.is_empty() {
             return Ok(0);
         }
@@ -1426,12 +1436,11 @@ impl Repository {
             .map(|entry| (entry.path.clone(), entry.clone()))
             .collect();
         let written_at = index.written_at_ns;
-        let tx = self.vrw.tx_unlocked(Actor::Core);
 
         if workers <= 1 || files.len() < 64 {
             let mut collected = Vec::with_capacity(files.len());
             for path in files {
-                collected.push(self.stage_entry(&tx, path, snapshot.get(path), written_at)?);
+                collected.push(self.stage_entry(tx, path, snapshot.get(path), written_at)?);
             }
             tx.flush_pending()?;
             index.merge_staged(collected)?;
@@ -1441,7 +1450,7 @@ impl Repository {
         let chunk_size = files.len().div_ceil(workers).max(1);
         let mut collected: Vec<IndexEntry> = Vec::with_capacity(files.len());
         let mut error: Option<CoreError> = None;
-        let tx_ref = &tx;
+        let tx_ref = tx;
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for slice in files.chunks(chunk_size) {
@@ -1479,15 +1488,18 @@ impl Repository {
         Ok(files.len())
     }
 
-    fn stage_into_index(&self, index: &mut Index, relative: &str) -> Result<IndexEntry, CoreError> {
+    fn stage_into_index(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        index: &mut Index,
+        relative: &str,
+    ) -> Result<IndexEntry, CoreError> {
         let existing = index
             .entries()
             .iter()
             .find(|entry| entry.path == relative)
             .cloned();
-        let tx = self.vrw.tx_unlocked(Actor::Core);
-        let entry = self.stage_entry(&tx, relative, existing.as_ref(), index.written_at_ns)?;
-        tx.flush_pending()?;
+        let entry = self.stage_entry(tx, relative, existing.as_ref(), index.written_at_ns)?;
         index.upsert(entry.clone());
         Ok(entry)
     }
@@ -1549,14 +1561,32 @@ impl Repository {
         )
     }
 
-    fn write_index(&self, index: &Index) -> Result<(), CoreError> {
+    fn write_index_tx(&self, tx: &metro_vrw::Tx<'_>, index: &Index) -> Result<(), CoreError> {
         let ref_state = self.ref_state()?;
         let mut next = index.clone();
         next.head = ref_state.head;
         next.index_generation = ref_state.generation;
         next.written_at_ns = now_ns();
-        self.write_index_file(&next, &self.index_path())?;
+        self.write_index_file_tx(tx, &next, &self.index_path())?;
         Ok(())
+    }
+
+    /// Run `f` in a line-locked VRW transaction at the current line.
+    fn with_line_tx<T>(
+        &self,
+        f: impl FnOnce(&metro_vrw::Tx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut outcome = None;
+        self.vrw
+            .transaction(Scope::Line(self.line_id), Actor::Core, |tx| {
+                outcome = Some(f(tx));
+                Ok(())
+            })?;
+        outcome.unwrap_or_else(|| {
+            Err(CoreError::Config(
+                "transaction ended without a result".to_owned(),
+            ))
+        })
     }
 
     /// Typed V2c helper: replace `index` through VRW.
@@ -2593,7 +2623,15 @@ impl Repository {
     }
 
     fn checkout_inner(&self, revision: &str, force: bool) -> Result<(), CoreError> {
-        let _lock = self.lock()?;
+        self.with_line_tx(|tx| self.checkout_inner_tx(tx, revision, force))
+    }
+
+    fn checkout_inner_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        revision: &str,
+        force: bool,
+    ) -> Result<(), CoreError> {
         self.recover_locked()?;
         let index_start = profile::stamp();
         let target = self.resolve_revision(revision)?;
@@ -2617,7 +2655,7 @@ impl Repository {
             force,
         )?;
         let index_start = profile::stamp();
-        self.write_index_file(&next_index, &self.index_path())?;
+        self.write_index_file_tx(tx, &next_index, &self.index_path())?;
         profile::since(profile::CHECKOUT_INDEX, index_start);
         self.checkout_mounts(&target_mounts, force)?;
         Ok(())

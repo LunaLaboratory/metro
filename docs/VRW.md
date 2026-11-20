@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.7
+- 版: 1.8
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -772,6 +772,21 @@ D30 / D32 は VRW の policy として実装する。
   - `execute_unlocked` / `tx_unlocked` の削除。
   - 2 line 並列 commit の回帰テスト。
 
+---
+
+## 22. 実装状況（v1.8）
+
+- V3c（add / checkout）実装済み:
+  - `stage_file` / `add_paths` / `add_all_tracked` は
+    `with_line_tx` で line lock を VRW が所有する。
+  - `checkout` / `checkout_force` は `with_line_tx` + `checkout_inner_tx`。
+  - `stage_files` / `stage_into_index` は `Tx` を受け取る。
+- V3c の残り:
+  - merge / reset / gc の lock 移行。
+  - sideline 内部の `commit_locked`。
+  - `execute_unlocked` / `tx_unlocked` の削除。
+  - 2 line 並列 commit の回帰テスト。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -782,3 +797,4 @@ D30 / D32 は VRW の policy として実装する。
 - 2026-11-21: v1.5 §19 実装状況（V2c / add・merge・typed helper）を追記。
 - 2026-11-21: v1.6 §20 実装状況（V3a / write_current_head）を追記。
 - 2026-11-21: v1.7 §21 実装状況（V3b / commit）を追記。
+- 2026-11-21: v1.8 §22 実装状況（V3c / add・checkout）を追記。

@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.6
+- 版: 1.7
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -386,6 +386,14 @@ enum Backend {
 - V3b の残り: add / checkout / merge / reset / gc の lock 移行。
 - full CI 10 spec / 1,965 green。
 
+## 16. V3c（add / checkout）実装メモ（v1.7）
+
+- `with_line_tx` helper を追加（line lock を VRW が所有し、CoreError を保持）。
+- `stage_file` / `add_paths` / `add_all_tracked` を `with_line_tx` に移行。
+- `stage_files` / `stage_into_index` は `Tx` を受け取る。
+- `checkout` / `checkout_force` は `checkout_inner_tx` で `Tx` を受ける。
+- 未移行: merge / reset / gc、sideline `commit_locked`、`execute_unlocked` / `tx_unlocked`。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -395,3 +403,4 @@ enum Backend {
 - 2026-11-21: v1.4 §13 V2c 実装メモを追記。
 - 2026-11-21: v1.5 §14 V3a 実装メモを追記。
 - 2026-11-21: v1.6 §15 V3b（commit）実装メモを追記。
+- 2026-11-21: v1.7 §16 V3c（add / checkout）実装メモを追記。
