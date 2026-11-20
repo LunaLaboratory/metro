@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.0
+- 版: 1.1
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -675,6 +675,18 @@ VRW は VCS の意味論を持たず、core が transaction closure の中で意
 `metro-storage` は read-only の物理層、`metro-core` は VRW のクライアントとする。
 D30 / D32 は VRW の policy として実装する。
 
+---
+
+## 15. 実装状況（v1.1）
+
+- U0 実装済み: `Durability`、`durability.mode = "unsafe"`、object / ref / index / worktree の fsync 省略、
+  `init --durability unsafe`、status / commit / fsck の警告。
+- 未実装: `metro-vrw` crate、config get/set、audit fsync 省略、addon capability、
+  official native profile、read path 最適化。
+- 10k add 参考値: critical 2.457 s / unsafe 0.648 s（約3.8倍）。
+  詳細は `docs/bench/2026-11-20-unsafe-u0.md`。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
+- 2026-11-20: v1.1 §15 実装状況（U0）を追記。

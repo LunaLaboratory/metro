@@ -1,6 +1,6 @@
 # Durability unsafe 仕様（D30）
 
-- 版: 1.0
+- 版: 1.1
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §6、`VRW-API.md`、`BENCHMARK.md`
@@ -195,6 +195,30 @@ metro config set durability.mode critical
 9. critical に戻した後、`status` / `fsck` が動く。
 10. Windows / WSL で挙動が文書どおり。
 
+---
+
+## 10. 実装状況（v1.1）
+
+U0 として以下を実装した。
+
+- `metro-storage::Durability`（`Critical` / `Unsafe`）
+- `RepoConfig` の `durability.mode = "unsafe"`
+- `metro init --durability unsafe`
+- object temp file / ref / index / worktree checkout の fsync 省略
+- `status --json` の `"durability"`、`commit` / `fsck` の警告
+- `file_fsync` カウンタによる CLI テスト
+
+未実装（U0 の残り）:
+
+- `metro config get|set durability.mode`
+- audit の fsync 省略
+- 100k の正式比較（O0）
+- 電源断 VM マトリクス
+
+10k add の参考値: critical 2.457 s / unsafe 0.648 s（約3.8倍）。
+詳細は `docs/bench/2026-11-20-unsafe-u0.md`。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
+- 2026-11-20: v1.1 §10 実装状況（U0）を追記。
