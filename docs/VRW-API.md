@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.8
+- 版: 1.9
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -400,6 +400,20 @@ enum Backend {
 - `reset_hard_tx` / `reset_tx` が `Tx` で index / ref を書く。
 - 未移行: merge / gc、sideline `commit_locked`、`execute_unlocked` / `tx_unlocked`。
 
+## 18. V3c（merge / sideline / gc）実装メモ（v1.9）
+
+- 新 API:
+  - `Vrw::transaction_repo_line(line, actor, f)`: repo lock -> line lock の順で取得し、`Tx` を渡す。
+  - `Vrw::lock(scope) -> HeldLocks`: 単一 lock の RAII guard。
+  - `Vrw::lock_lines(&[LineId]) -> HeldLocks`: line id を昇順に並べ、重複を除いて取得。
+- `HeldLocks` は不透明。lock の解放は drop 時。
+- metro-core:
+  - `merge` / `merge_abort` は `with_repo_line_tx`。
+  - `lock()` / `repo_lock()` / `lock_all_lines()` は `HeldLocks` を返す。
+  - `add_sideline` / `merge_sideline` / `remove_sideline` は VRW transaction。
+  - `commit_locked` を削除し、`commit_with_tx` を直接呼ぶ。
+- 残り: line 追加 / switch / recovery の `tx_unlocked` 依存、`execute_unlocked` / `tx_unlocked` の削除。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -411,3 +425,4 @@ enum Backend {
 - 2026-11-21: v1.6 §15 V3b（commit）実装メモを追記。
 - 2026-11-21: v1.7 §16 V3c（add / checkout）実装メモを追記。
 - 2026-11-21: v1.8 §17 V3c（reset）実装メモを追記。
+- 2026-11-21: v1.9 §18 V3c（merge / sideline / gc）実装メモを追記。

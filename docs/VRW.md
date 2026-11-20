@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.9
+- 版: 2.0
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -801,6 +801,23 @@ D30 / D32 は VRW の policy として実装する。
   - `execute_unlocked` / `tx_unlocked` の削除。
   - 2 line 並列 commit の回帰テスト。
 
+---
+
+## 24. 実装状況（v2.0）
+
+- V3c（merge / sideline / gc）実装済み:
+  - `merge` / `merge_abort` は `with_repo_line_tx`（repo -> line の順で VRW が両 lock を所有）。
+  - VRW に `transaction_repo_line` / `lock` / `lock_lines` を追加。`HeldLocks` は不透明な RAII guard。
+  - `add_sideline` / `merge_sideline` / `remove_sideline` を VRW transaction に移行し、
+    `commit_locked` を削除（`commit_with_tx` を直接呼ぶ）。
+  - `lock()` / `repo_lock()` / `lock_all_lines()` は VRW guard を返す。
+    `gc` / `gc --pack` / `gc --compact` / `prune-packed` の repo + 全 line lock は VRW 所有。
+- 2 line 並列 commit の回帰テストは既存の `commits_on_two_lines_run_concurrently` で担保。
+- V3 の残り:
+  - line 追加 / switch / recovery が使う `write_index_file` 系の `tx_unlocked` 依存の解消。
+  - `execute_unlocked` / `tx_unlocked` の削除。
+  - その後 V4 境界チェックへ。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -813,3 +830,4 @@ D30 / D32 は VRW の policy として実装する。
 - 2026-11-21: v1.7 §21 実装状況（V3b / commit）を追記。
 - 2026-11-21: v1.8 §22 実装状況（V3c / add・checkout）を追記。
 - 2026-11-21: v1.9 §23 実装状況（V3c / reset、PARALLEL-PLAN）を追記。
+- 2026-11-21: v2.0 §24 実装状況（V3c / merge・sideline・gc、nested lock）を追記。

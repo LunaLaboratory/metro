@@ -719,58 +719,59 @@ impl Repository {
                 "run `metro migrate` before adding a sideline".to_owned(),
             ));
         }
-        let _repo = self.repo_lock()?;
-        let mut registry = Sidelines::read(&self.metro_dir)?;
-        if registry
-            .sidelines
-            .values()
-            .any(|entry| entry.path == relative)
-        {
-            return Err(CoreError::SidelineExists(relative));
-        }
+        self.with_repo_line_tx(|tx| {
+            let mut registry = Sidelines::read(&self.metro_dir)?;
+            if registry
+                .sidelines
+                .values()
+                .any(|entry| entry.path == relative)
+            {
+                return Err(CoreError::SidelineExists(relative.clone()));
+            }
 
-        let id = generate_line_id();
-        let mut nested = Repository::init_named(
-            &full,
-            sideline::SIDELINE_DIR,
-            self.config.user.name.clone(),
-            self.config.user.email.clone(),
-        )?;
-        nested.set_sideline_id(id.to_hex())?;
-        let head = if !worktree::list_files(&full)?.is_empty() {
-            nested.add_paths(&[".".to_owned()])?;
-            nested.commit("sideline init")?
-        } else {
-            nested.commit_empty("sideline init")?
-        };
+            let id = generate_line_id();
+            let mut nested = Repository::init_named(
+                &full,
+                sideline::SIDELINE_DIR,
+                self.config.user.name.clone(),
+                self.config.user.email.clone(),
+            )?;
+            nested.set_sideline_id(id.to_hex())?;
+            let head = if !worktree::list_files(&full)?.is_empty() {
+                nested.add_paths(&[".".to_owned()])?;
+                nested.commit("sideline init")?
+            } else {
+                nested.commit_empty("sideline init")?
+            };
 
-        let entry = SidelineEntry {
-            id: id.to_hex(),
-            name: relative.clone(),
-            path: relative.clone(),
-            created_ns: now_ns(),
-        };
-        registry.sidelines.insert(entry.id.clone(), entry.clone());
-        registry.write(&self.metro_dir)?;
-
-        // Replace the directory's files with a single Mount entry in the
-        // parent line. The index drops everything under the path.
-        let _line_lock = self.lock()?;
-        let mut index = self.read_index()?;
-        index.remove_prefix(&relative);
-        self.write_index_file(&index, &self.index_path())?;
-        self.commit_locked(
-            &format!("sideline add {relative}"),
-            &[MountEntry {
+            let entry = SidelineEntry {
+                id: id.to_hex(),
+                name: relative.clone(),
                 path: relative.clone(),
-                head,
-            }],
-            true,
-            None,
-            &[],
-        )?;
-        let _ = crate::audit::record(&self.metro_dir, "sideline.add", head);
-        Ok(entry)
+                created_ns: now_ns(),
+            };
+            registry.sidelines.insert(entry.id.clone(), entry.clone());
+            registry.write(&self.metro_dir)?;
+
+            // Replace the directory's files with a single Mount entry in the
+            // parent line. The index drops everything under the path.
+            let mut index = self.read_index()?;
+            index.remove_prefix(&relative);
+            self.write_index_file_tx(tx, &index, &self.index_path())?;
+            self.commit_with_tx(
+                tx,
+                &format!("sideline add {relative}"),
+                &[MountEntry {
+                    path: relative.clone(),
+                    head,
+                }],
+                true,
+                None,
+                &[],
+            )?;
+            let _ = crate::audit::record(&self.metro_dir, "sideline.add", head);
+            Ok(entry)
+        })
     }
 
     pub fn list_sidelines(&self) -> Result<Vec<SidelineEntry>, CoreError> {
@@ -879,43 +880,45 @@ impl Repository {
     /// Update the parent's Mount head to the sideline's current HEAD.
     pub fn merge_sideline(&self, path: &str) -> Result<MountEntry, CoreError> {
         let relative = worktree::normalize_relative(path)?;
-        let _line_lock = self.lock()?;
-        let registry = Sidelines::read(&self.metro_dir)?;
-        let entry = registry
-            .sidelines
-            .values()
-            .find(|entry| entry.path == relative)
-            .ok_or_else(|| CoreError::SidelineNotFound(relative.clone()))?;
-        let root = worktree::safe_worktree_path(&self.root, &entry.path)?;
-        let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?
-            .with_lock_timeout(self.lock_timeout);
-        let head = nested.head()?;
-        if head.is_zero() {
-            return Err(CoreError::NoChanges);
-        }
-        let mount = MountEntry {
-            path: relative.clone(),
-            head,
-        };
-        if self
-            .tree_entries_and_mounts_at(self.head()?)?
-            .1
-            .iter()
-            .any(|existing| existing.path == relative && existing.head == head)
-        {
-            return Ok(mount);
-        }
-        self.commit_locked(
-            &format!("sideline merge {relative}"),
-            std::slice::from_ref(&mount),
-            true,
-            None,
-            &[],
-        )?;
-        let _ = crate::audit::record(&self.metro_dir, "sideline.merge", head);
-        let _ = self.pack_sideline(&relative)?;
-        self.checkout_mounts(std::slice::from_ref(&mount), false)?;
-        Ok(mount)
+        self.with_line_tx(|tx| {
+            let registry = Sidelines::read(&self.metro_dir)?;
+            let entry = registry
+                .sidelines
+                .values()
+                .find(|entry| entry.path == relative)
+                .ok_or_else(|| CoreError::SidelineNotFound(relative.clone()))?;
+            let root = worktree::safe_worktree_path(&self.root, &entry.path)?;
+            let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?
+                .with_lock_timeout(self.lock_timeout);
+            let head = nested.head()?;
+            if head.is_zero() {
+                return Err(CoreError::NoChanges);
+            }
+            let mount = MountEntry {
+                path: relative.clone(),
+                head,
+            };
+            if self
+                .tree_entries_and_mounts_at(self.head()?)?
+                .1
+                .iter()
+                .any(|existing| existing.path == relative && existing.head == head)
+            {
+                return Ok(mount);
+            }
+            self.commit_with_tx(
+                tx,
+                &format!("sideline merge {relative}"),
+                std::slice::from_ref(&mount),
+                true,
+                None,
+                &[],
+            )?;
+            let _ = crate::audit::record(&self.metro_dir, "sideline.merge", head);
+            let _ = self.pack_sideline(&relative)?;
+            self.checkout_mounts(std::slice::from_ref(&mount), false)?;
+            Ok(mount)
+        })
     }
 
     pub fn close_line(&self, spec: &str) -> Result<LineMeta, CoreError> {
@@ -1589,6 +1592,27 @@ impl Repository {
         })
     }
 
+    /// Run `f` in a line-locked VRW transaction that also holds the repo lock.
+    ///
+    /// VRW always acquires the repo lock first, then the line lock, so this
+    /// matches the order used by `gc` and `lock_all_lines`.
+    fn with_repo_line_tx<T>(
+        &self,
+        f: impl FnOnce(&metro_vrw::Tx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut outcome = None;
+        self.vrw
+            .transaction_repo_line(self.line_id, Actor::Core, |tx| {
+                outcome = Some(f(tx));
+                Ok(())
+            })?;
+        outcome.unwrap_or_else(|| {
+            Err(CoreError::Config(
+                "transaction ended without a result".to_owned(),
+            ))
+        })
+    }
+
     /// Typed V2c helper: replace `index` through VRW.
     pub fn replace_index(&self, index: &Index) -> Result<(), CoreError> {
         self.write_index_file(index, &self.index_path())
@@ -1968,8 +1992,16 @@ impl Repository {
         signer: Option<&[u8; 32]>,
         message: Option<&str>,
     ) -> Result<MergeReport, CoreError> {
-        let _repo = self.repo_lock()?;
-        let _lock = self.lock()?;
+        self.with_repo_line_tx(|tx| self.merge_tx(tx, revision, signer, message))
+    }
+
+    fn merge_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        revision: &str,
+        signer: Option<&[u8; 32]>,
+        message: Option<&str>,
+    ) -> Result<MergeReport, CoreError> {
         self.recover_locked()?;
         if self.merge_state()?.is_some() {
             return Err(CoreError::Config(
@@ -2008,15 +2040,9 @@ impl Repository {
                 .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
             let index = self.checkout_entries(&entries, self.line_id, theirs, generation, false)?;
             self.checkout_mounts(&mounts, false)?;
-            self.write_index_file(&index, &self.index_path())?;
-            self.store.flush_pending_dirs()?;
-            self.refs().write(
-                Some(reference),
-                Ref {
-                    head: theirs,
-                    generation,
-                },
-            )?;
+            self.write_index_file_tx(tx, &index, &self.index_path())?;
+            tx.flush_pending()?;
+            self.write_ref_update_tx(tx, &self.refs, reference.generation, theirs)?;
             let _ = crate::audit::record(&self.metro_dir, "merge.fast-forward", theirs);
             return Ok(MergeReport {
                 outcome: MergeOutcome::FastForward,
@@ -2048,10 +2074,9 @@ impl Repository {
         let theirs_tree = self.read_commit(theirs)?.tree();
         let theirs_short = theirs.to_hex();
         let label = &theirs_short[..8];
-        let tx = self.vrw.tx_unlocked(Actor::Core);
         let merged = crate::merge::merge_trees_with(
             &self.store,
-            &tx,
+            tx,
             Some(base_tree),
             ours_tree,
             theirs_tree,
@@ -2064,7 +2089,7 @@ impl Repository {
         let index =
             self.checkout_entries(&entries, self.line_id, ours, reference.generation, false)?;
         self.checkout_mounts(&mounts, false)?;
-        self.write_index_file(&index, &self.index_path())?;
+        self.write_index_file_tx(tx, &index, &self.index_path())?;
         if merged.has_conflicts() {
             let conflicts: Vec<String> = merged
                 .conflicts
@@ -2079,7 +2104,7 @@ impl Repository {
                 generation: reference.generation,
                 conflicts: conflicts.clone(),
             })?;
-            self.store.flush_pending_dirs()?;
+            tx.flush_pending()?;
             let _ = crate::audit::record(&self.metro_dir, "merge.conflict", theirs);
             return Ok(MergeReport {
                 outcome: MergeOutcome::Conflicts,
@@ -2090,8 +2115,7 @@ impl Repository {
                 conflicts,
             });
         }
-        let tx = self.vrw.tx_unlocked(Actor::Core);
-        let tree_id = write_tree_with_limits(&tx, &entries, &mounts, self.config.max_path_bytes)?;
+        let tree_id = write_tree_with_limits(tx, &entries, &mounts, self.config.max_path_bytes)?;
         let identity = Identity::new(
             self.config.user.name.clone(),
             self.config.user.email.clone(),
@@ -2130,14 +2154,8 @@ impl Repository {
         index.head = commit_id;
         index.index_generation = generation;
         index.written_at_ns = now_ns();
-        self.write_index_file(&index, &self.index_path())?;
-        self.refs().write(
-            Some(reference),
-            Ref {
-                head: commit_id,
-                generation,
-            },
-        )?;
+        self.write_index_file_tx(tx, &index, &self.index_path())?;
+        self.write_ref_update_tx(tx, &self.refs, reference.generation, commit_id)?;
         let _ = crate::audit::record(&self.metro_dir, "merge", commit_id);
         Ok(MergeReport {
             outcome: MergeOutcome::Clean,
@@ -2151,8 +2169,10 @@ impl Repository {
 
     /// Restore HEAD, index and worktree to the state before the merge started.
     pub fn merge_abort(&self) -> Result<(), CoreError> {
-        let _repo = self.repo_lock()?;
-        let _lock = self.lock()?;
+        self.with_repo_line_tx(|tx| self.merge_abort_tx(tx))
+    }
+
+    fn merge_abort_tx(&self, tx: &metro_vrw::Tx<'_>) -> Result<(), CoreError> {
         let state = self
             .merge_state()?
             .ok_or_else(|| CoreError::Config("no merge in progress".to_owned()))?;
@@ -2187,8 +2207,8 @@ impl Repository {
         let index =
             self.checkout_entries(&ours_entries, self.line_id, ours, state.generation, true)?;
         self.checkout_mounts(&ours_mounts, true)?;
-        self.write_index_file(&index, &self.index_path())?;
-        self.store.flush_pending_dirs()?;
+        self.write_index_file_tx(tx, &index, &self.index_path())?;
+        tx.flush_pending()?;
         self.clear_merge_state()?;
         let _ = crate::audit::record(&self.metro_dir, "merge.abort", ours);
         Ok(())
@@ -2205,84 +2225,85 @@ impl Repository {
     /// entry. The backup is kept and is mandatory even with `force`.
     pub fn remove_sideline(&self, path: &str, force: bool) -> Result<(), CoreError> {
         let relative = worktree::normalize_relative(path)?;
-        let _repo = self.repo_lock()?;
-        let _lock = self.lock()?;
-        self.recover_locked()?;
-        if self.merge_state()?.is_some() {
-            return Err(CoreError::Config(
-                "merge in progress; finish or abort it before removing a sideline".to_owned(),
-            ));
-        }
-        let mut registry = crate::sideline::Sidelines::read(&self.metro_dir)?;
-        let entry = registry
-            .sidelines
-            .values()
-            .find(|entry| entry.path == relative)
-            .cloned()
-            .ok_or_else(|| CoreError::SidelineNotFound(relative.clone()))?;
-        let root = worktree::safe_worktree_path(&self.root, &relative)?;
-        let has_nested = root.join(crate::sideline::SIDELINE_DIR).is_dir();
+        self.with_repo_line_tx(|tx| {
+            self.recover_locked()?;
+            if self.merge_state()?.is_some() {
+                return Err(CoreError::Config(
+                    "merge in progress; finish or abort it before removing a sideline".to_owned(),
+                ));
+            }
+            let mut registry = crate::sideline::Sidelines::read(&self.metro_dir)?;
+            let entry = registry
+                .sidelines
+                .values()
+                .find(|entry| entry.path == relative)
+                .cloned()
+                .ok_or_else(|| CoreError::SidelineNotFound(relative.clone()))?;
+            let root = worktree::safe_worktree_path(&self.root, &relative)?;
+            let has_nested = root.join(crate::sideline::SIDELINE_DIR).is_dir();
 
-        let mut nested_head = None;
-        let mut _nested_lock = None;
-        if has_nested {
-            let nested = Repository::open_named(&root, crate::sideline::SIDELINE_DIR)?
-                .with_lock_timeout(self.lock_timeout);
-            _nested_lock = Some(WriterLock::acquire_timeout(
-                nested.metro_dir(),
-                self.lock_timeout,
-            )?);
-            nested_head = Some(nested.head()?);
-            if !force {
-                let status = nested.status()?;
-                if !status.staged.is_empty()
-                    || !status.unstaged.is_empty()
-                    || !status.untracked.is_empty()
-                {
-                    return Err(CoreError::Config(format!(
-                        "sideline {relative} has uncommitted changes; commit them or use --force"
-                    )));
+            let mut nested_head = None;
+            let mut _nested_lock = None;
+            if has_nested {
+                let nested = Repository::open_named(&root, crate::sideline::SIDELINE_DIR)?
+                    .with_lock_timeout(self.lock_timeout);
+                _nested_lock = Some(WriterLock::acquire_timeout(
+                    nested.metro_dir(),
+                    self.lock_timeout,
+                )?);
+                nested_head = Some(nested.head()?);
+                if !force {
+                    let status = nested.status()?;
+                    if !status.staged.is_empty()
+                        || !status.unstaged.is_empty()
+                        || !status.untracked.is_empty()
+                    {
+                        return Err(CoreError::Config(format!(
+                            "sideline {relative} has uncommitted changes; commit them or use --force"
+                        )));
+                    }
                 }
             }
-        }
 
-        // A valid central backup is required even for --force: force only
-        // discards dirty work, never the ability to restore history.
-        self.verify_sideline_backup(&entry, nested_head)?;
+            // A valid central backup is required even for --force: force only
+            // discards dirty work, never the ability to restore history.
+            self.verify_sideline_backup(&entry, nested_head)?;
 
-        // The parent must not have staged/unstaged changes that would be
-        // captured by the Mount-removal commit.
-        let status = self.status()?;
-        if !status.staged.is_empty() || !status.unstaged.is_empty() {
-            return Err(CoreError::Config(
-                "parent has uncommitted changes; commit or reset before removing a sideline"
-                    .to_owned(),
-            ));
-        }
+            // The parent must not have staged/unstaged changes that would be
+            // captured by the Mount-removal commit.
+            let status = self.status()?;
+            if !status.staged.is_empty() || !status.unstaged.is_empty() {
+                return Err(CoreError::Config(
+                    "parent has uncommitted changes; commit or reset before removing a sideline"
+                        .to_owned(),
+                ));
+            }
 
-        let head = self.head()?;
-        let mounts = if head.is_zero() {
-            Vec::new()
-        } else {
-            self.tree_entries_and_mounts_at(head)?.1
-        };
-        if mounts.iter().any(|mount| mount.path == relative) {
-            self.commit_locked(
-                &format!("sideline remove {relative}"),
-                &[],
-                false,
-                None,
-                std::slice::from_ref(&relative),
-            )?;
-        }
+            let head = self.head()?;
+            let mounts = if head.is_zero() {
+                Vec::new()
+            } else {
+                self.tree_entries_and_mounts_at(head)?.1
+            };
+            if mounts.iter().any(|mount| mount.path == relative) {
+                self.commit_with_tx(
+                    tx,
+                    &format!("sideline remove {relative}"),
+                    &[],
+                    false,
+                    None,
+                    std::slice::from_ref(&relative),
+                )?;
+            }
 
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
-        }
-        registry.sidelines.remove(&entry.id);
-        registry.write(&self.metro_dir)?;
-        let _ = crate::audit::record(&self.metro_dir, "sideline.remove", ObjectId::ZERO);
-        Ok(())
+            if root.exists() {
+                fs::remove_dir_all(&root)?;
+            }
+            registry.sidelines.remove(&entry.id);
+            registry.write(&self.metro_dir)?;
+            let _ = crate::audit::record(&self.metro_dir, "sideline.remove", ObjectId::ZERO);
+            Ok(())
+        })
     }
 
     /// Check that the central backup has a complete closure of its recorded
@@ -2360,25 +2381,6 @@ impl Repository {
                 "commit transaction ended without a result".to_owned(),
             ))
         })
-    }
-
-    fn commit_locked(
-        &self,
-        message: &str,
-        extra_mounts: &[MountEntry],
-        allow_empty: bool,
-        signer: Option<&[u8; 32]>,
-        remove_mounts: &[String],
-    ) -> Result<ObjectId, CoreError> {
-        let tx = self.vrw.tx_unlocked(Actor::Core);
-        self.commit_with_tx(
-            &tx,
-            message,
-            extra_mounts,
-            allow_empty,
-            signer,
-            remove_mounts,
-        )
     }
 
     fn commit_with_tx(
@@ -3874,20 +3876,14 @@ impl Repository {
 
     /// Take every line lock (in id order) after the repository-wide lock.
     /// Holders are serialized against `gc` / `gc --pack` / `recover`.
-    fn lock_all_lines(&self) -> Result<Vec<WriterLock>, CoreError> {
+    fn lock_all_lines(&self) -> Result<metro_vrw::HeldLocks, CoreError> {
         let mut metas = self.list_lines()?;
         metas.sort_by(|left, right| left.id.cmp(&right.id));
-        let mut locks = Vec::new();
+        let mut ids = Vec::with_capacity(metas.len());
         for meta in &metas {
-            let id = LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?;
-            let path = self
-                .metro_dir
-                .join("locks")
-                .join("lines")
-                .join(format!("{}.lock", id.to_hex()));
-            locks.push(WriterLock::acquire_file(&path, self.lock_timeout)?);
+            ids.push(LineId::from_hex(&meta.id).map_err(|_| CoreError::InvalidLineId)?);
         }
-        Ok(locks)
+        Ok(self.vrw.lock_lines(&ids)?)
     }
 
     /// Delete loose copies of objects that are verified to exist in a pack
@@ -4061,20 +4057,12 @@ impl Repository {
         Ok(())
     }
 
-    fn lock(&self) -> Result<WriterLock, CoreError> {
-        let path = self
-            .metro_dir
-            .join("locks")
-            .join("lines")
-            .join(format!("{}.lock", self.line_id.to_hex()));
-        Ok(WriterLock::acquire_file(&path, self.lock_timeout)?)
+    fn lock(&self) -> Result<metro_vrw::HeldLocks, CoreError> {
+        Ok(self.vrw.lock(Scope::Line(self.line_id))?)
     }
 
-    fn repo_lock(&self) -> Result<WriterLock, CoreError> {
-        Ok(WriterLock::acquire_timeout(
-            &self.metro_dir,
-            self.lock_timeout,
-        )?)
+    fn repo_lock(&self) -> Result<metro_vrw::HeldLocks, CoreError> {
+        Ok(self.vrw.lock(Scope::Repo)?)
     }
 
     fn recover_locked(&self) -> Result<(), CoreError> {
@@ -6471,8 +6459,17 @@ mod tests {
         repo.pack_sideline("sub").unwrap();
 
         // Simulate a crash after the Mount-removal commit.
-        repo.commit_locked("sideline remove sub", &[], false, None, &["sub".to_owned()])
-            .unwrap();
+        repo.with_line_tx(|tx| {
+            repo.commit_with_tx(
+                tx,
+                "sideline remove sub",
+                &[],
+                false,
+                None,
+                &["sub".to_owned()],
+            )
+        })
+        .unwrap();
         let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
         let head = nested.head().unwrap();
 

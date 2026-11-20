@@ -275,6 +275,13 @@ fn is_windows_reserved(component: &str) -> bool {
     )
 }
 
+/// A set of VRW locks held for the duration of the guard.
+///
+/// The guard is opaque: dropping it releases the underlying `WriterLock`s.
+pub struct HeldLocks {
+    _locks: Vec<WriterLock>,
+}
+
 /// A write transaction. The lock and `ObjectStore` live for the whole closure.
 pub struct Tx<'a> {
     root: &'a Path,
@@ -505,6 +512,28 @@ impl Vrw {
         }
     }
 
+    /// Acquire one `scope` lock and hold it until the returned guard drops.
+    pub fn lock(&self, scope: Scope) -> Result<HeldLocks, VrwError> {
+        Ok(HeldLocks {
+            _locks: vec![self.acquire(scope)?],
+        })
+    }
+
+    /// Acquire line locks in a deterministic order.
+    ///
+    /// The caller must already hold the repo lock (for example via
+    /// `lock(Scope::Repo)`) so the global repo -> line order is preserved.
+    pub fn lock_lines(&self, lines: &[LineId]) -> Result<HeldLocks, VrwError> {
+        let mut ids: Vec<LineId> = lines.to_vec();
+        ids.sort_by_key(|left| *left.as_bytes());
+        ids.dedup();
+        let mut locks = Vec::with_capacity(ids.len());
+        for id in ids {
+            locks.push(self.acquire(Scope::Line(id))?);
+        }
+        Ok(HeldLocks { _locks: locks })
+    }
+
     /// Run `f` while holding the lock for `scope`.
     pub fn transaction<T>(
         &self,
@@ -512,18 +541,47 @@ impl Vrw {
         actor: Actor,
         f: impl FnOnce(&Tx<'_>) -> Result<T, VrwError>,
     ) -> Result<T, VrwError> {
-        let lock = match scope {
-            Scope::Repo => WriterLock::acquire_timeout(&self.metro_dir, self.lock_timeout)?,
+        let lock = self.acquire(scope)?;
+        let tx = self.make_tx(actor, Some(lock));
+        f(&tx)
+    }
+
+    /// Run `f` while holding both the repo lock and `line`'s line lock.
+    ///
+    /// The repo lock is always acquired first so nested paths keep a single
+    /// global order (repo -> line) and cannot deadlock against `gc`, which
+    /// takes the repo lock before locking every line.
+    pub fn transaction_repo_line<T>(
+        &self,
+        line: LineId,
+        actor: Actor,
+        f: impl FnOnce(&Tx<'_>) -> Result<T, VrwError>,
+    ) -> Result<T, VrwError> {
+        let _repo = self.acquire(Scope::Repo)?;
+        let line_lock = self.acquire(Scope::Line(line))?;
+        let tx = self.make_tx(actor, Some(line_lock));
+        f(&tx)
+    }
+
+    fn acquire(&self, scope: Scope) -> Result<WriterLock, VrwError> {
+        match scope {
+            Scope::Repo => Ok(WriterLock::acquire_timeout(
+                &self.metro_dir,
+                self.lock_timeout,
+            )?),
             Scope::Line(line) => {
                 let path = self
                     .metro_dir
                     .join("locks")
                     .join("lines")
                     .join(format!("{}.lock", line.to_hex()));
-                WriterLock::acquire_file(&path, self.lock_timeout)?
+                Ok(WriterLock::acquire_file(&path, self.lock_timeout)?)
             }
-        };
-        let tx = Tx {
+        }
+    }
+
+    fn make_tx(&self, actor: Actor, lock: Option<WriterLock>) -> Tx<'_> {
+        Tx {
             root: &self.root,
             metro_dir: &self.metro_dir,
             policy: self.policy,
@@ -533,9 +591,8 @@ impl Vrw {
                 self.max_object_size,
                 self.policy.durability,
             ),
-            _lock: Some(lock),
-        };
-        f(&tx)
+            _lock: lock,
+        }
     }
 }
 
@@ -629,6 +686,30 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"hello");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn repo_line_transaction_writes_both_scopes() {
+        let dir = temp_dir("repo-line");
+        let vrw = Vrw::open_standard(&dir, Policy::critical(), 1 << 20).unwrap();
+        let line = LineId::from_hex("01010101010101010101010101010101").unwrap();
+        let repo_path = RepoPath::parse("audit/nested-test").unwrap();
+        let worktree_path = RelPath::parse("a.txt").unwrap();
+        vrw.transaction_repo_line(line, Actor::Core, |tx| {
+            tx.write_repo_file(&repo_path, b"repo")?;
+            tx.apply_worktree(&[WorktreeChange::Put {
+                path: worktree_path.clone(),
+                bytes: b"work".to_vec(),
+            }])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.join(".metro/audit/nested-test")).unwrap(),
+            b"repo"
+        );
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"work");
         fs::remove_dir_all(&dir).unwrap();
     }
 }
