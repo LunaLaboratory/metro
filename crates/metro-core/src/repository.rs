@@ -25,7 +25,9 @@ use crate::line::{self, LineMeta, LineStore};
 use crate::recovery::{self, IndexRecovery, IndexState, RefState};
 use crate::refs::{Ref, RefStore};
 use crate::sideline::{self, PackMeta, SidelineEntry, Sidelines};
-use crate::tree::{flatten_tree, flatten_tree_with_mounts, write_tree_with_limits, MountEntry};
+use crate::tree::{
+    flatten_tree, flatten_tree_with_mounts, write_tree_with_limits, MountEntry, ObjectWriter,
+};
 use crate::worktree;
 
 static LINE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1170,7 +1172,8 @@ impl Repository {
         }
         let object = metro_format::decode_object(bytes, self.store.max_object_size())
             .map_err(|error| CoreError::Config(format!("remote object {id}: {error}")))?;
-        let written = self.store.write(&object)?;
+        let tx = self.vrw.tx_unlocked(Actor::Core);
+        let written = tx.write_object(&object)?;
         if written != id {
             return Err(CoreError::CorruptRef(format!(
                 "remote object {id} re-encoded as {written}"
@@ -2000,8 +2003,8 @@ impl Repository {
                 conflicts,
             });
         }
-        let tree_id =
-            write_tree_with_limits(&self.store, &entries, &mounts, self.config.max_path_bytes)?;
+        let tx = self.vrw.tx_unlocked(Actor::Core);
+        let tree_id = write_tree_with_limits(&tx, &entries, &mounts, self.config.max_path_bytes)?;
         let identity = Identity::new(
             self.config.user.name.clone(),
             self.config.user.email.clone(),
@@ -2029,9 +2032,9 @@ impl Repository {
             }
             None => commit,
         };
-        let commit_id = self.store.write_deferred(&Object::Commit(commit))?;
+        let commit_id = tx.write_object_deferred(&Object::Commit(commit))?;
         self.verify_new_commit(commit_id, tree_id)?;
-        self.store.flush_pending_dirs()?;
+        tx.flush_pending()?;
         let generation = reference
             .generation
             .checked_add(1)
@@ -2291,12 +2294,9 @@ impl Repository {
             return Err(CoreError::NoChanges);
         }
         let tree_start = profile::stamp();
-        let tree_id = write_tree_with_limits(
-            &self.store,
-            index.entries(),
-            &mounts,
-            self.config.max_path_bytes,
-        )?;
+        let tx = self.vrw.tx_unlocked(Actor::Core);
+        let tree_id =
+            write_tree_with_limits(&tx, index.entries(), &mounts, self.config.max_path_bytes)?;
         profile::since(profile::TREE_BUILD, tree_start);
 
         let merge_state = self.merge_state()?;
@@ -2345,9 +2345,9 @@ impl Repository {
             }
             None => commit,
         };
-        let commit_id = self.store.write_deferred(&Object::Commit(commit))?;
+        let commit_id = tx.write_object_deferred(&Object::Commit(commit))?;
         self.verify_new_commit(commit_id, tree_id)?;
-        self.store.flush_pending_dirs()?;
+        tx.flush_pending()?;
 
         let next_generation = ref_state
             .generation

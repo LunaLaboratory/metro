@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 1.2
+- 版: 1.3
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -348,8 +348,18 @@ enum Backend {
 - V2b で tree / commit / remote object write と typed helper を追加する。
 - core の lock 所有を VRW に移すのは V3。
 
+## 12. V2b 実装メモ（v1.3）
+
+- `metro-core::tree::ObjectWriter` を追加。`ObjectStore` と `metro_vrw::Tx` が実装。
+- `write_tree_*` は `ObjectWriter` を受け取る generic に変更。
+- commit path は `Vrw::tx_unlocked` の `Tx` で tree / commit object を書く。
+- remote object write も `Tx::write_object` に移した。
+- `Tx` の write は `&self` 化。`write_object` / `write_object_deferred` / `flush_objects` を追加。
+- 未移行: add の blob / chunk write、merge conflict blob write、typed `replace_index` / `cas_ref`。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-20: v1.1 §10 V1 実装メモを追記。
 - 2026-11-21: v1.2 §11 V2a 実装メモを追記。
+- 2026-11-21: v1.3 §12 V2b 実装メモを追記。

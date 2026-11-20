@@ -8,6 +8,44 @@ use crate::index::IndexEntry;
 
 const MAX_PATH_BYTES: usize = 32_767;
 
+/// A write sink for tree/commit objects. Implemented by `ObjectStore` (legacy)
+/// and `metro_vrw::Tx` (V2b).
+pub trait ObjectWriter {
+    fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, CoreError>;
+    fn write_object(&self, object: &Object) -> Result<ObjectId, CoreError>;
+    fn flush_pending(&self) -> Result<(), CoreError>;
+}
+
+impl ObjectWriter for ObjectStore {
+    fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, CoreError> {
+        Ok(self.write_deferred(object)?)
+    }
+
+    fn write_object(&self, object: &Object) -> Result<ObjectId, CoreError> {
+        Ok(self.write(object)?)
+    }
+
+    fn flush_pending(&self) -> Result<(), CoreError> {
+        self.flush_pending_dirs()?;
+        Ok(())
+    }
+}
+
+impl ObjectWriter for metro_vrw::Tx<'_> {
+    fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, CoreError> {
+        Ok(self.write_object_deferred(object)?)
+    }
+
+    fn write_object(&self, object: &Object) -> Result<ObjectId, CoreError> {
+        Ok(self.write_object(object)?)
+    }
+
+    fn flush_pending(&self) -> Result<(), CoreError> {
+        self.flush_objects()?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountEntry {
     pub path: String,
@@ -28,25 +66,25 @@ enum Node {
 }
 
 /// Build a nested tree from index entries and write it to the object store.
-pub fn write_tree_from_index(
-    store: &ObjectStore,
+pub fn write_tree_from_index<W: ObjectWriter + ?Sized>(
+    writer: &W,
     entries: &[IndexEntry],
 ) -> Result<ObjectId, CoreError> {
-    write_tree_with_mounts(store, entries, &[])
+    write_tree_with_mounts(writer, entries, &[])
 }
 
 /// Build a tree from index entries plus Mount entries (sidelines).
-pub fn write_tree_with_mounts(
-    store: &ObjectStore,
+pub fn write_tree_with_mounts<W: ObjectWriter + ?Sized>(
+    writer: &W,
     entries: &[IndexEntry],
     mounts: &[MountEntry],
 ) -> Result<ObjectId, CoreError> {
-    write_tree_with_limits(store, entries, mounts, MAX_PATH_BYTES)
+    write_tree_with_limits(writer, entries, mounts, MAX_PATH_BYTES)
 }
 
 /// Build a tree with an explicit path-length limit.
-pub fn write_tree_with_limits(
-    store: &ObjectStore,
+pub fn write_tree_with_limits<W: ObjectWriter + ?Sized>(
+    writer: &W,
     entries: &[IndexEntry],
     mounts: &[MountEntry],
     max_path_bytes: usize,
@@ -72,7 +110,7 @@ pub fn write_tree_with_limits(
         }
         insert_mount(&mut root, &components, mount)?;
     }
-    write_dir(store, &root, 0)
+    write_dir(writer, &root, 0)
 }
 
 fn insert(
@@ -134,8 +172,8 @@ fn insert_mount(
     }
 }
 
-fn write_dir(
-    store: &ObjectStore,
+fn write_dir<W: ObjectWriter + ?Sized>(
+    writer: &W,
     children: &BTreeMap<String, Node>,
     depth: usize,
 ) -> Result<ObjectId, CoreError> {
@@ -151,7 +189,7 @@ fn write_dir(
                 entries.push(TreeEntry::new(name.clone(), *mode, *kind, *id)?)
             }
             Node::Dir(children) => {
-                let id = write_dir(store, children, depth + 1)?;
+                let id = write_dir(writer, children, depth + 1)?;
                 entries.push(TreeEntry::new(
                     name.clone(),
                     FileMode::Directory,
@@ -168,7 +206,7 @@ fn write_dir(
         }
     }
     let tree = Tree::new(entries)?;
-    Ok(store.write_deferred(&Object::Tree(tree))?)
+    writer.write_object_deferred(&Object::Tree(tree))
 }
 
 /// Flatten a tree into index entries. Stat fields are zeroed and must be

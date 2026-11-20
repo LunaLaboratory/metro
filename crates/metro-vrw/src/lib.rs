@@ -301,14 +301,14 @@ impl Tx<'_> {
         }
     }
 
-    pub fn write_repo_file(&mut self, path: &RepoPath, bytes: &[u8]) -> Result<(), VrwError> {
+    pub fn write_repo_file(&self, path: &RepoPath, bytes: &[u8]) -> Result<(), VrwError> {
         self.require_privileged("repo file write")?;
         let target = self.metro_dir.join(path.as_str());
         atomic_write_with(&target, bytes, self.policy.durability)?;
         Ok(())
     }
 
-    pub fn remove_repo_file(&mut self, path: &RepoPath) -> Result<(), VrwError> {
+    pub fn remove_repo_file(&self, path: &RepoPath) -> Result<(), VrwError> {
         self.require_privileged("repo file remove")?;
         let target = self.metro_dir.join(path.as_str());
         match fs::remove_file(&target) {
@@ -324,7 +324,7 @@ impl Tx<'_> {
     }
 
     /// Rename one repo file to another, replacing the destination.
-    pub fn rename_repo_file(&mut self, from: &RepoPath, to: &RepoPath) -> Result<(), VrwError> {
+    pub fn rename_repo_file(&self, from: &RepoPath, to: &RepoPath) -> Result<(), VrwError> {
         self.require_privileged("repo file rename")?;
         let source = self.metro_dir.join(from.as_str());
         let destination = self.metro_dir.join(to.as_str());
@@ -332,7 +332,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub fn write_objects(&mut self, objects: &[Object]) -> Result<Vec<ObjectId>, VrwError> {
+    pub fn write_objects(&self, objects: &[Object]) -> Result<Vec<ObjectId>, VrwError> {
         self.require_privileged("object write")?;
         let mut ids = Vec::with_capacity(objects.len());
         for object in objects {
@@ -342,7 +342,23 @@ impl Tx<'_> {
         Ok(ids)
     }
 
-    pub fn apply_worktree(&mut self, changes: &[WorktreeChange]) -> Result<(), VrwError> {
+    pub fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, VrwError> {
+        self.require_privileged("object write")?;
+        Ok(self.store.write_deferred(object)?)
+    }
+
+    pub fn write_object(&self, object: &Object) -> Result<ObjectId, VrwError> {
+        self.require_privileged("object write")?;
+        Ok(self.store.write(object)?)
+    }
+
+    pub fn flush_objects(&self) -> Result<(), VrwError> {
+        self.require_privileged("object flush")?;
+        self.store.flush_pending_dirs()?;
+        Ok(())
+    }
+
+    pub fn apply_worktree(&self, changes: &[WorktreeChange]) -> Result<(), VrwError> {
         self.require_privileged("worktree write")?;
         let mut touched = BTreeSet::new();
         for change in changes {
@@ -465,9 +481,15 @@ impl Vrw {
     pub fn execute_unlocked<T>(
         &self,
         actor: Actor,
-        f: impl FnOnce(&mut Tx<'_>) -> Result<T, VrwError>,
+        f: impl FnOnce(&Tx<'_>) -> Result<T, VrwError>,
     ) -> Result<T, VrwError> {
-        let mut tx = Tx {
+        let tx = self.tx_unlocked(actor);
+        f(&tx)
+    }
+
+    /// Create an unlocked `Tx`. The caller must hold the scope lock.
+    pub fn tx_unlocked(&self, actor: Actor) -> Tx<'_> {
+        Tx {
             root: &self.root,
             metro_dir: &self.metro_dir,
             policy: self.policy,
@@ -478,8 +500,7 @@ impl Vrw {
                 self.policy.durability,
             ),
             _lock: None,
-        };
-        f(&mut tx)
+        }
     }
 
     /// Run `f` while holding the lock for `scope`.
@@ -487,7 +508,7 @@ impl Vrw {
         &self,
         scope: Scope,
         actor: Actor,
-        f: impl FnOnce(&mut Tx<'_>) -> Result<T, VrwError>,
+        f: impl FnOnce(&Tx<'_>) -> Result<T, VrwError>,
     ) -> Result<T, VrwError> {
         let lock = match scope {
             Scope::Repo => WriterLock::acquire_timeout(&self.metro_dir, self.lock_timeout)?,
@@ -500,7 +521,7 @@ impl Vrw {
                 WriterLock::acquire_file(&path, self.lock_timeout)?
             }
         };
-        let mut tx = Tx {
+        let tx = Tx {
             root: &self.root,
             metro_dir: &self.metro_dir,
             policy: self.policy,
@@ -512,7 +533,7 @@ impl Vrw {
             ),
             _lock: Some(lock),
         };
-        f(&mut tx)
+        f(&tx)
     }
 }
 

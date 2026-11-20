@@ -1,6 +1,6 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
-- 版: 1.3
+- 版: 1.4
 
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
@@ -717,9 +717,25 @@ D30 / D32 は VRW の policy として実装する。
   - core の lock 所有を VRW に移すのは V3。
 - `execute_unlocked` は「呼び出し側が lock を保持している」前提。V3 で削除する。
 
+---
+
+## 18. 実装状況（v1.4）
+
+- V2b 実装済み:
+  - `ObjectWriter` 抽象を `metro-core::tree` に追加。
+    `ObjectStore` と `metro_vrw::Tx` の両方が実装する。
+  - tree / commit / remote object write を `Vrw::tx_unlocked` 経由にした。
+  - `Tx::write_object` / `write_object_deferred` / `flush_objects` を追加。
+- V2b の残り:
+  - add の blob / chunk write（`stage_entry` / `chunk_and_store`）はまだ `ObjectStore` 直接。
+  - merge conflict blob write も直接。
+  - typed `replace_index` / `cas_ref` は未追加（V2a は byte-oriented）。
+- V3 で core の lock 所有を VRW に移し、`execute_unlocked` / `tx_unlocked` を削除する。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-20: v1.1 §15 実装状況（U0）を追記。
 - 2026-11-20: v1.2 §16 実装状況（V1 / metro-vrw）を追記。
 - 2026-11-21: v1.3 §17 実装状況（V2a / ref・index）を追記。
+- 2026-11-21: v1.4 §18 実装状況（V2b / tree・commit・remote）を追記。
