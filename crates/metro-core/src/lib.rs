@@ -47,6 +47,7 @@ pub use fsck::{FsckIssue, FsckReport, FsckStats};
 pub use index::{Index, IndexEntry};
 pub use line::{LineMeta, LineStore};
 pub use metro_storage::profile;
+pub use metro_storage::Durability;
 pub use package::{
     BuiltPackage, ExtractedPackage, InstallOptions, InstallOutcome, InstalledPackage,
     InstalledPackageRecord, InstalledPackageView, PackageManager, PackageRegistry,

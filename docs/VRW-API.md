@@ -1,5 +1,7 @@
 # metro-vrw API 仕様（D33）
 
+- 版: 1.0
+
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
 - 目的: `metro-vrw` の型・lock・path・transaction を実装可能な粒度で固定する。
@@ -320,3 +322,7 @@ enum Backend {
 8. `Unsafe` で fsync カウンタが 0、critical で >0。
 9. `Unsafe` でも commit の object 検証が走る。
 10. `Memory` backend で transaction の unit test が動く。
+
+## 変更履歴
+
+- 2026-11-20: v1.0 初版。

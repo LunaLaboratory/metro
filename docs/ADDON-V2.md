@@ -1,5 +1,7 @@
 # Addon manifest v2 / capability / grant 仕様（D32）
 
+- 版: 1.0
+
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §7、`VRW-API.md`、`OFFICIAL-TRUST.md`、`METRO-API-V2.md`、`PACKAGE.md`
 - 目的: `manifest = 2` / `api = 2` の schema、grant、CLI UX、`repo.apply` を実装可能な粒度で固定する。
@@ -339,3 +341,7 @@ SDK の minor bump で提供する。既存 api=1 の API は変えない。
 12. official でない `repo.commit` を拒否。
 13. `addon list --json` の grant 状態が正しい。
 14. api=1 addon が新 metro で従来通り動く。
+
+## 変更履歴
+
+- 2026-11-20: v1.0 初版。

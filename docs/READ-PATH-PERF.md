@@ -1,5 +1,7 @@
 # 読み取り経路の最適化仕様（status / diff / fsck）
 
+- 版: 1.0
+
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `BENCHMARK.md`、`STATUS.md`、`docs/bench/2026-11-15-git-baseline-full.md`、`docs/bench/2026-11-15-fsck-stats.md`
 - 目的: D30 unsafe では改善しない読み取り経路の劣化を、独立トラックで解消する。
@@ -226,3 +228,7 @@ SIZES=100000 bash scripts/checkout-bench.sh
 8. `METRO_FSCK_WORKERS` の結果一致。
 9. 100k の critical が退行しない。
 10. perf gate 2k が green。
+
+## 変更履歴
+
+- 2026-11-20: v1.0 初版。

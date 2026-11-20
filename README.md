@@ -57,6 +57,7 @@ v0.1 の規範:
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
 - `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1-P4 実装済み）
 - `docs/VRW.md`: VRW / unsafe / addon capability / official native の仕様（D30–D33、実装前）
+- `docs/DOC-VERSIONS.md`: 文書の版管理ルール（追記方式）
 - `docs/VRW-API.md`: `metro-vrw` の型・lock・path・transaction 仕様
 - `docs/ADDON-V2.md`: manifest = 2 / capability / grant / CLI 仕様
 - `docs/OFFICIAL-TRUST.md`: official key set / allowlist / 失効仕様

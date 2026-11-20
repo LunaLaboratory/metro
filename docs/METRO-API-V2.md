@@ -1,5 +1,7 @@
 # MetroAPI v2 仕様（write / capability）
 
+- 版: 1.0
+
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `METRO-API.md`（v1、凍結）、`TIMETABLE.md`（v0.1）、`ADDON-V2.md`、`VRW-API.md`
 - 目的: `addon.api = 2` の write メソッド、capability、長い `repo.apply` を v1 と分離して固定する。
@@ -255,3 +257,7 @@ MetroAPI v2 は v1 の error に加えて次を返す。
 8. 300 秒で `APPLY_TIMEOUT`。
 9. SDK が heartbeat を自動送信する。
 10. Timetable v0.1 の既存テストが green（envelope 不変）。
+
+## 変更履歴
+
+- 2026-11-20: v1.0 初版。

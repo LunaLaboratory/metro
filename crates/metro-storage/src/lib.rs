@@ -30,6 +30,21 @@ pub mod pack;
 const COMPRESSION_LEVEL: i32 = 3;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Physical durability policy. `Unsafe` is opt-in and benchmark-only (D30).
+/// It skips fsync, not atomic rename or integrity checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Durability {
+    #[default]
+    Critical,
+    Unsafe,
+}
+
+impl Durability {
+    pub fn is_unsafe(self) -> bool {
+        matches!(self, Self::Unsafe)
+    }
+}
+
 /// Worktree temp files use a hidden prefix that the worktree walker ignores
 /// (`is_ignored_name` skips `.metro*`). A crash can therefore leave a temp file
 /// without polluting `status`; `fsck --prune-temp` removes it.
@@ -256,18 +271,36 @@ impl std::error::Error for StorageError {
 pub struct ObjectStore {
     metro_dir: PathBuf,
     max_object_size: u32,
+    durability: Durability,
     pending_dirs: Mutex<BTreeSet<PathBuf>>,
     packs: Mutex<Option<pack::PackSet>>,
 }
 
 impl ObjectStore {
     pub fn new(metro_dir: impl Into<PathBuf>, max_object_size: u32) -> Self {
+        Self::with_durability(metro_dir, max_object_size, Durability::Critical)
+    }
+
+    pub fn with_durability(
+        metro_dir: impl Into<PathBuf>,
+        max_object_size: u32,
+        durability: Durability,
+    ) -> Self {
         Self {
             metro_dir: metro_dir.into(),
             max_object_size,
+            durability,
             pending_dirs: Mutex::new(BTreeSet::new()),
             packs: Mutex::new(None),
         }
+    }
+
+    pub fn durability(&self) -> Durability {
+        self.durability
+    }
+
+    pub fn set_durability(&mut self, durability: Durability) {
+        self.durability = durability;
     }
 
     pub fn metro_dir(&self) -> &Path {
@@ -521,6 +554,9 @@ impl ObjectStore {
             }
             std::mem::take(&mut *pending).into_iter().collect()
         };
+        if self.durability.is_unsafe() {
+            return Ok(());
+        }
         for dir in dirs {
             fsync_dir(&dir)?;
         }
@@ -590,7 +626,7 @@ impl ObjectStore {
             if let Some(metro_dir) = objects_dir.parent() {
                 pending.insert(metro_dir.to_path_buf());
             }
-        } else {
+        } else if !self.durability.is_unsafe() {
             let dir_start = profile::stamp();
             fsync_dir(parent)?;
             profile::since(profile::DIR_SYNC, dir_start);
@@ -723,10 +759,12 @@ impl ObjectStore {
             };
             file.write_all(header)?;
             file.write_all(compressed)?;
-            let sync_start = profile::stamp();
-            file.sync_all()?;
-            profile::counters::inc(profile::counters::FILE_FSYNC);
-            profile::since(profile::FILE_SYNC, sync_start);
+            if !self.durability.is_unsafe() {
+                let sync_start = profile::stamp();
+                file.sync_all()?;
+                profile::counters::inc(profile::counters::FILE_FSYNC);
+                profile::since(profile::FILE_SYNC, sync_start);
+            }
             return Ok(path);
         }
         Err(io::Error::new(
@@ -742,6 +780,17 @@ impl ObjectStore {
 /// This is used for config / ref / index. On Unix the parent directory is
 /// fsynced after the rename. On Windows the directory fsync is a no-op.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    atomic_write_with(path, bytes, Durability::Critical)
+}
+
+/// `atomic_write` with an explicit durability policy.
+///
+/// `Unsafe` keeps temp + rename and skips file / directory fsync (D30).
+pub fn atomic_write_with(
+    path: &Path,
+    bytes: &[u8],
+    durability: Durability,
+) -> Result<(), StorageError> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -760,17 +809,21 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         let data_start = profile::stamp();
         file.write_all(bytes)?;
         profile::since(profile::WRITE_DATA, data_start);
-        let sync_start = profile::stamp();
-        file.sync_all()?;
-        profile::counters::inc(profile::counters::FILE_FSYNC);
-        profile::since(profile::FILE_SYNC, sync_start);
+        if !durability.is_unsafe() {
+            let sync_start = profile::stamp();
+            file.sync_all()?;
+            profile::counters::inc(profile::counters::FILE_FSYNC);
+            profile::since(profile::FILE_SYNC, sync_start);
+        }
         #[cfg(feature = "fault")]
         crate::fault::hit(crate::fault::FaultPoint::AtomicWriteBeforeRename)?;
         match rename_with_retry(&temp, path) {
             Ok(()) => {
                 #[cfg(feature = "fault")]
                 crate::fault::hit(crate::fault::FaultPoint::AtomicWriteAfterRename)?;
-                fsync_dir(parent)?;
+                if !durability.is_unsafe() {
+                    fsync_dir(parent)?;
+                }
                 return Ok(());
             }
             Err(error) => {
@@ -964,6 +1017,14 @@ pub(crate) fn fsync_dir(_path: &Path) -> io::Result<()> {
 pub fn fsync_directory(path: &Path) -> Result<(), StorageError> {
     fsync_dir(path)?;
     Ok(())
+}
+
+/// `fsync_directory` with an explicit durability policy (D30).
+pub fn fsync_directory_with(path: &Path, durability: Durability) -> Result<(), StorageError> {
+    if durability.is_unsafe() {
+        return Ok(());
+    }
+    fsync_directory(path)
 }
 
 #[cfg(feature = "fault")]

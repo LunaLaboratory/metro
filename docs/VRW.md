@@ -1,5 +1,7 @@
 # VRW / unsafe / addon capability 仕様（D30–D33）
 
+- 版: 1.0
+
 - 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
 - 詳細仕様:
@@ -672,3 +674,7 @@ dirty / untracked の保護、rollback、起動時 digest 再検証を含む。
 VRW は VCS の意味論を持たず、core が transaction closure の中で意味論を実行する。
 `metro-storage` は read-only の物理層、`metro-core` は VRW のクライアントとする。
 D30 / D32 は VRW の policy として実装する。
+
+## 変更履歴
+
+- 2026-11-20: v1.0 初版。

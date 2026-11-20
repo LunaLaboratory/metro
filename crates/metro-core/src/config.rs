@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use metro_domain::LineId;
-use metro_storage::atomic_write;
+use metro_storage::{atomic_write, Durability};
 
 use crate::error::CoreError;
 
@@ -59,13 +59,28 @@ impl RepoConfig {
         LineId::from_hex(&self.line_id).map_err(|_| CoreError::InvalidLineId)
     }
 
+    pub fn durability(&self) -> Durability {
+        match self.durability.mode.as_str() {
+            "unsafe" => Durability::Unsafe,
+            _ => Durability::Critical,
+        }
+    }
+
+    pub fn set_durability(&mut self, durability: Durability) {
+        self.durability.mode = match durability {
+            Durability::Critical => "critical",
+            Durability::Unsafe => "unsafe",
+        }
+        .to_owned();
+    }
+
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.format_version != CONFIG_FORMAT_VERSION
             && self.format_version != CONFIG_FORMAT_VERSION_V2
         {
             return Err(CoreError::UnsupportedFormat(self.format_version));
         }
-        if self.durability.mode != "critical" {
+        if self.durability.mode != "critical" && self.durability.mode != "unsafe" {
             return Err(CoreError::Config(format!(
                 "unsupported durability mode: {}",
                 self.durability.mode
@@ -151,5 +166,16 @@ mod tests {
         config.validate().unwrap();
         config.max_path_bytes = DEFAULT_MAX_PATH_BYTES;
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn accepts_unsafe_durability_and_rejects_unknown() {
+        let mut config = RepoConfig::new(LineId::ZERO, "Test", "test@example.com");
+        assert_eq!(config.durability(), Durability::Critical);
+        config.set_durability(Durability::Unsafe);
+        assert_eq!(config.durability(), Durability::Unsafe);
+        config.validate().unwrap();
+        config.durability.mode = "fast".to_owned();
+        assert!(matches!(config.validate(), Err(CoreError::Config(_))));
     }
 }

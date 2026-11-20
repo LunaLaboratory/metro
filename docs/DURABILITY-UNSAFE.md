@@ -1,5 +1,7 @@
 # Durability unsafe 仕様（D30）
 
+- 版: 1.0
+
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §6、`VRW-API.md`、`BENCHMARK.md`
 - 目的: `durability.mode = "unsafe"` の設定・CLI・警告・不変条件を固定する。
@@ -192,3 +194,7 @@ metro config set durability.mode critical
 8. unsafe × 電源断（VM）で、コミット済み object が失われない（critical 部分）。
 9. critical に戻した後、`status` / `fsck` が動く。
 10. Windows / WSL で挙動が文書どおり。
+
+## 変更履歴
+
+- 2026-11-20: v1.0 初版。

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use metro_domain::{LineId, ObjectId};
 use metro_format::object_id;
-use metro_storage::atomic_write;
+use metro_storage::{atomic_write_with, Durability};
 
 use crate::error::{ref_conflict, CoreError};
 
@@ -69,17 +69,25 @@ pub fn decode_ref(bytes: &[u8]) -> Result<Ref, CoreError> {
 #[derive(Clone, Debug)]
 pub struct RefStore {
     path: PathBuf,
+    durability: Durability,
 }
 
 impl RefStore {
     pub fn new(metro_dir: &Path, line_id: LineId) -> Self {
+        Self::with_durability(metro_dir, line_id, Durability::Critical)
+    }
+
+    pub fn with_durability(metro_dir: &Path, line_id: LineId, durability: Durability) -> Self {
         let path = metro_dir.join("refs").join("lines").join(line_id.to_hex());
-        Self { path }
+        Self { path, durability }
     }
 
     /// Open an arbitrary ref file (used for tags).
     pub fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            durability: Durability::Critical,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -131,7 +139,7 @@ impl RefStore {
                 None => return Err(ref_conflict(expected.generation, 0)),
             },
         }
-        atomic_write(&self.path, &encode_ref(next))?;
+        atomic_write_with(&self.path, &encode_ref(next), self.durability)?;
         Ok(())
     }
 }

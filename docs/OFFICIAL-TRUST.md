@@ -1,5 +1,7 @@
 # Official key set / official native profile 仕様（D31）
 
+- 版: 1.0
+
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §8、`ADDON-V2.md`、`DECISIONS.md` D31
 - 目的: official native addon の鍵・digest allowlist・更新・失効を固定する。
@@ -187,3 +189,7 @@ fedcba9876543210  retired  2025-01-01T00:00:00Z  2026-01-01T00:00:00Z
 8. release build では `METRO_OFFICIAL_KEYS` を無視する。
 9. 展開ツリー改ざんを run 時に検出する。
 10. `official list` / `verify` の JSON が安定している。
+
+## 変更履歴
+
+- 2026-11-20: v1.0 初版。

@@ -5,7 +5,6 @@ use std::path::Path;
 
 use metro_domain::{FileMode, LineId, ObjectId};
 use metro_format::object_id;
-use metro_storage::atomic_write;
 
 use crate::error::CoreError;
 
@@ -351,7 +350,15 @@ impl Index {
     }
 
     pub fn write(&self, path: &Path) -> Result<(), CoreError> {
-        atomic_write(path, &self.encode()?)?;
+        self.write_with(path, metro_storage::Durability::Critical)
+    }
+
+    pub fn write_with(
+        &self,
+        path: &Path,
+        durability: metro_storage::Durability,
+    ) -> Result<(), CoreError> {
+        metro_storage::atomic_write_with(path, &self.encode()?, durability)?;
         Ok(())
     }
 }

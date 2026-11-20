@@ -15,8 +15,8 @@ use metro_core::addon_index::{
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
     unified_diff, AddonCache, CacheMetadata, CachedAddonView, ChangeKind, CoreError, DeviceConfig,
-    DiffOutput, FsckReport, IndexEntry, InstallOptions, InstallOutcome, KeyRecord, LineMeta,
-    LogEntry, MergeOutcome, PackageVerification, Repository, Status, StatusEntry,
+    DiffOutput, Durability, FsckReport, IndexEntry, InstallOptions, InstallOutcome, KeyRecord,
+    LineMeta, LogEntry, MergeOutcome, PackageVerification, Repository, Status, StatusEntry,
 };
 use metro_domain::{Commit, LineId, Object, ObjectId};
 
@@ -43,7 +43,7 @@ options:
   --lock-timeout <sec> writer lock wait (default 5)
 
 commands:
-  init [<dir>]
+  init [--durability critical|unsafe] [<dir>]
   add <path>... | add -A
   commit -m <msg> [--sign <key-id>]
   status [--short]
@@ -3588,15 +3588,34 @@ fn cmd_tag(global: &Global, args: &[String]) -> Result<u8, CliError> {
 }
 
 fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
-    if args.len() > 1 {
-        return Err(usage("init takes at most one directory"));
-    }
-    if let Some(path) = args.first() {
-        if path.starts_with('-') {
-            return Err(usage(format!("unknown init option: {path}")));
+    let mut target_arg: Option<String> = None;
+    let mut durability = Durability::Critical;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--durability" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| usage("init --durability requires critical or unsafe"))?;
+            durability = parse_durability(value)?;
+            index += 2;
+            continue;
         }
+        if let Some(value) = arg.strip_prefix("--durability=") {
+            durability = parse_durability(value)?;
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(usage(format!("unknown init option: {arg}")));
+        }
+        if target_arg.is_some() {
+            return Err(usage("init takes at most one directory"));
+        }
+        target_arg = Some(arg.clone());
+        index += 1;
     }
-    let target = match args.first() {
+    let target = match target_arg {
         Some(path) => PathBuf::from(path),
         None => match &global.repo {
             Some(path) => path.clone(),
@@ -3615,16 +3634,39 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .unwrap_or_else(|| format!("{name}@localhost"));
     warn_if_onedrive(&target);
     warn_if_mnt_path(&target);
-    Repository::init(&target, name, email)?;
+    Repository::init_with_durability(&target, name, email, durability)?;
+    if durability == Durability::Unsafe {
+        eprintln!(
+            "warning: durability.mode=unsafe\n  fsync is disabled. A power loss or crash can lose recent writes.\n  commit verification and gc/pack durability remain enabled.\n  This mode is intended for benchmarks and presentations only."
+        );
+    }
     if global.json {
         println!(
-            "{{\"initialized\":true,\"path\":{}}}",
-            json_string(&target.display().to_string())
+            "{{\"initialized\":true,\"path\":{},\"durability\":{}}}",
+            json_string(&target.display().to_string()),
+            json_string(durability_name(durability))
         );
     } else if !global.quiet {
         println!("Initialized empty metro repository in {}", target.display());
     }
     Ok(EXIT_OK)
+}
+
+fn parse_durability(value: &str) -> Result<Durability, CliError> {
+    match value {
+        "critical" => Ok(Durability::Critical),
+        "unsafe" => Ok(Durability::Unsafe),
+        other => Err(usage(format!(
+            "unknown durability mode: {other} (expected critical or unsafe)"
+        ))),
+    }
+}
+
+fn durability_name(durability: Durability) -> &'static str {
+    match durability {
+        Durability::Critical => "critical",
+        Durability::Unsafe => "unsafe",
+    }
 }
 
 fn warn_if_onedrive(target: &Path) {
@@ -3713,6 +3755,9 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let message = message.ok_or_else(|| usage("commit requires -m <msg>"))?;
     let repo = global.open()?;
+    if repo.durability() == Durability::Unsafe {
+        eprintln!("warning: durability.mode=unsafe (fsync disabled)");
+    }
     let mut signed_by: Option<String> = None;
     let id = if let Some(spec) = sign {
         let store = repo.key_store();
@@ -3775,25 +3820,27 @@ fn cmd_status(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let repo = global.open()?;
     let status = repo.status()?;
+    let durability = repo.durability();
     if json {
-        print_status_json(&status);
+        print_status_json(&status, durability);
     } else if short {
         print_status_short(&status);
     } else {
-        print_status_long(&status);
+        print_status_long(&status, durability);
     }
     Ok(EXIT_OK)
 }
 
-fn print_status_json(status: &Status) {
+fn print_status_json(status: &Status, durability: Durability) {
     let head = if status.head.is_zero() {
         "null".to_owned()
     } else {
         json_string(&status.head.to_string())
     };
     println!(
-        "{{\"line\":\"central\",\"head\":{},\"staged\":{},\"unstaged\":{},\"untracked\":{},\"mounts\":{}}}",
+        "{{\"line\":\"central\",\"head\":{},\"durability\":\"{}\",\"staged\":{},\"unstaged\":{},\"untracked\":{},\"mounts\":{}}}",
         head,
+        durability_name(durability),
         json_entries(&status.staged),
         json_entries(&status.unstaged),
         json_paths(&status.untracked),
@@ -3842,8 +3889,11 @@ fn kind_name(kind: ChangeKind) -> &'static str {
     }
 }
 
-fn print_status_long(status: &Status) {
+fn print_status_long(status: &Status, durability: Durability) {
     println!("On line central\n");
+    if durability == Durability::Unsafe {
+        println!("durability: unsafe (fsync disabled)\n");
+    }
     if status.head.is_zero() {
         println!("No commits yet\n");
     }
@@ -4386,6 +4436,11 @@ fn cmd_fsck(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     }
     let repo = global.open()?;
+    if repo.durability() == Durability::Unsafe {
+        eprintln!(
+            "warning: durability.mode=unsafe (fsync disabled); fsck still verifies all objects"
+        );
+    }
     if orphans_only {
         let orphans = repo.orphans()?;
         if json {

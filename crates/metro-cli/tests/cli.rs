@@ -164,6 +164,58 @@ fn json_init_and_add_are_machine_readable() {
 }
 
 #[test]
+fn init_durability_unsafe_is_explicit_and_visible() {
+    let dir = TestDir::new();
+    let output = metro(&dir, &["--json", "init", "--durability", "unsafe"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("\"durability\":\"unsafe\""));
+    assert!(stderr(&output).contains("warning: durability.mode=unsafe"));
+
+    fs::write(dir.path().join("a.txt"), b"a\n").unwrap();
+    assert!(metro(&dir, &["add", "a.txt"]).status.success());
+    let commit = metro(&dir, &["commit", "-m", "unsafe"]);
+    assert!(commit.status.success(), "{}", stderr(&commit));
+    assert!(stderr(&commit).contains("durability.mode=unsafe"));
+
+    let status = metro(&dir, &["status", "--json"]);
+    assert!(stdout(&status).contains("\"durability\":\"unsafe\""));
+
+    let bad = metro(&dir, &["init", "--durability", "fast"]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn unsafe_add_skips_file_fsync() {
+    for (mode, expect_fsync) in [("critical", true), ("unsafe", false)] {
+        let dir = TestDir::new();
+        assert!(metro(&dir, &["init", "--durability", mode])
+            .status
+            .success());
+        fs::write(dir.path().join("a.txt"), b"a\n").unwrap();
+        fs::write(dir.path().join("b.txt"), b"b\n").unwrap();
+        fs::write(dir.path().join("c.txt"), b"c\n").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_metro"))
+            .args(["add", "."])
+            .env("METRO_PROFILE", "1")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let text = stderr(&output);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("[count] file_fsync:"))
+            .unwrap_or_else(|| panic!("missing file_fsync counter: {text}"));
+        let count: u64 = line.split(':').nth(1).unwrap().trim().parse().unwrap();
+        if expect_fsync {
+            assert!(count > 0, "critical add did not fsync: {text}");
+        } else {
+            assert_eq!(count, 0, "unsafe add fsynced: {text}");
+        }
+    }
+}
+
+#[test]
 fn checkout_force_overwrites_staged_changes() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);
