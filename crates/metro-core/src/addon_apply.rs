@@ -1343,6 +1343,66 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_applies_leave_a_consistent_repository() {
+        let fixture = fixture("concurrent");
+        let dir = &fixture._dir;
+        let repo = &fixture.repo;
+        write(dir, "base.txt", b"base\n");
+        commit_all(repo, "base");
+
+        let staging_one = TestDir::new("concurrent-one");
+        let staging_two = TestDir::new("concurrent-two");
+        fs::write(staging_one.path().join("one.txt"), b"one\n").unwrap();
+        fs::write(staging_two.path().join("two.txt"), b"two\n").unwrap();
+
+        let repo_one = Repository::open(dir.path()).unwrap();
+        let repo_two = Repository::open(dir.path()).unwrap();
+        let capabilities = all_capabilities();
+        let ctx_one = ctx(&repo_one, staging_one.path(), &capabilities);
+        let ctx_two = ctx(&repo_two, staging_two.path(), &capabilities);
+        let barrier = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                barrier.wait();
+                apply(
+                    &ctx_one,
+                    &json!({"changes": [{"op": "put", "path": "one.txt", "staging": "one.txt"}],
+                            "stage": true}),
+                )
+            });
+            let two = scope.spawn(|| {
+                barrier.wait();
+                apply(
+                    &ctx_two,
+                    &json!({"changes": [{"op": "put", "path": "two.txt", "staging": "two.txt"}],
+                            "stage": true}),
+                )
+            });
+            (one.join().unwrap(), two.join().unwrap())
+        });
+
+        assert!(
+            first.is_ok() || second.is_ok(),
+            "both concurrent applies failed: {first:?} / {second:?}"
+        );
+        for result in [&first, &second] {
+            if let Err(error) = result {
+                assert_eq!(error.code, "APPLY_CONFLICT");
+            }
+        }
+        assert!(repo.fsck().unwrap().ok());
+        let status = repo.status().unwrap();
+        assert!(
+            status
+                .staged
+                .iter()
+                .all(|entry| entry.path == "one.txt" || entry.path == "two.txt"),
+            "{status:?}"
+        );
+        assert!(status.untracked.is_empty(), "{status:?}");
+    }
+
+    #[test]
     fn rejects_dirty_and_untracked_targets_without_applying_anything() {
         let fixture = fixture("dirty");
         let dir = &fixture._dir;
