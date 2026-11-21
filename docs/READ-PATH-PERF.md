@@ -1,6 +1,6 @@
 # 読み取り経路の最適化仕様（status / diff / fsck）
 
-- 版: 1.1
+- 版: 1.2
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `BENCHMARK.md`、`STATUS.md`、`docs/bench/2026-11-15-git-baseline-full.md`、`docs/bench/2026-11-15-fsck-stats.md`
@@ -243,7 +243,9 @@ SIZES=100000 bash scripts/checkout-bench.sh
   - clean diff: `blob_reads: 0`
   - 10 files 変更: `blob_reads: 10`
   - untracked / 削除の出力は従来どおり。
-- 100k の目標値は未測定（walk のコストが残るため < 100 ms は次段階）。
+- 100k clean diff（release）: 0.446 s → **0.359 s**（1.24×）。
+  walk の stat が下限のため < 100 ms は未達。詳細は
+  `docs/bench/2026-11-21-w2w3-read-path.md`。
 
 ### fsck
 
@@ -252,19 +254,17 @@ SIZES=100000 bash scripts/checkout-bench.sh
 - `reachability::VerifiedObjects` に型・commit/tree/chunklist・blob 長をキャッシュし、
   `walk_cached` と `snapshot_line_cached` が再 read しない。
 - `fsck` は「全 object を 1 回検証 → その cache で root 検証と reachability」。
-- 手動確認（2,003 objects、loose / packed）:
-
-```json
-{"objects":2003,"header_reads":2003,"full_hashes":2003}
-```
-
-- 2k packed の fsck は約 0.09 s。100k の再測は残り。
+- 100k packed（release）: **1.21 s**、`objects = header_reads = full_hashes = 100,022`。
 
 ### status
 
-- 未着手。walk / head streaming / index decode の最適化は次段階。
+- `DirEntry::metadata()`（ディレクトリ相対）に変更し、フルパス再解決を削減。
+- `WorktreeScan` を `WorktreeFile`（size / mtime / ctime / mode / is_file）に圧縮。
+- `dirs` の `BTreeSet<String>` を削除し、相対パス構築の割り当てを削減。
+- 100k clean（release）: 0.343 s → **0.255 s**（1.35×）。目標 < 300 ms を達成。
 
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-21: v1.1 diff / fsck の実装状況を追記。
+- 2026-11-21: v1.2 status 実装と 100k 計測を追記。

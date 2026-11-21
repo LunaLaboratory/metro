@@ -1,6 +1,6 @@
 # 並行実装計画（V3–V5 / addon / read path）
 
-- 版: 1.3
+- 版: 1.4
 - 状態: **採用（2026-11-21）**
 - 目的: V3 以降を複数エージェント / worktree で並行実装するための、ワークパッケージ・依存・ファイル所有・受入条件を固定する。
 
@@ -99,7 +99,9 @@
   10 files 変更で 10。`blob_reads` カウンタを追加。
 - fsck **完了**: `verify_and_decode` で 1 object 1 read。`header_reads == objects`、
   `full_hashes == objects`。2k packed で約 0.09 s。
-- status と 100k 再測は未着手。
+- status **完了**: `DirEntry::metadata` + 圧縮 scan。100k 0.343 → 0.255 s（1.35×）。
+- 100k 再測 **完了**: diff 0.359 s、fsck 1.21 s。diff の <100 ms は walk 下限で未達。
+  詳細は `docs/bench/2026-11-21-w2w3-read-path.md`。
 
 ### 優先
 
@@ -207,3 +209,4 @@ W5: config/audit → O0 100k → power-loss
 - 2026-11-21: v1.1 W1 進捗（merge / sideline / gc）を追記。
 - 2026-11-21: v1.2 V3 完了・W1 占有解除・並行開始可能を追記。
 - 2026-11-21: v1.3 W2 V4 / W3 diff・fsck の進捗、W4/W5 の worktree 分離を追記。
+- 2026-11-21: v1.4 W3 status 完了と 100k 計測を追記。

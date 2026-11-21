@@ -72,6 +72,7 @@ v0.1 の規範:
 - `docs/bench/2026-11-11-prune-packed.md`: `gc --prune-packed` 後の実運用状態の計測
 - `docs/bench/2026-11-11-pack-build.md`: 並列 pack 構築と compaction
 - `docs/bench/2026-11-12-status.md` / `docs/STATUS.md`: status 最適化と FS レイヤー方針
+- `docs/bench/2026-11-21-w2w3-read-path.md`: status / diff / fsck の 100k 再測（W2/W3）
 - `docs/bench/2026-11-12-checkout.md`: checkout の fsync バッチ化（D16）
 - `docs/bench/2026-11-14-checkout-parallel.md`: checkout の並列化（C3-B）
 - `docs/EXTERNAL-CHECK.md`: 低性能端末での検証手順（原本は `docs/external-check/`）

@@ -358,9 +358,12 @@ mod tests {
             )
             .unwrap();
 
-        // A small stack makes an accidental recursive walk fail fast.
+        // A small stack makes an accidental recursive walk fail fast. Newer
+        // Rust debug frames are larger than the original 256 KiB guess, so
+        // 1 MiB still fails loudly for recursion over 2,000 commits while
+        // leaving room for the iterative walk and its decoded cache.
         let report = std::thread::Builder::new()
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || repo.fsck().unwrap())
             .unwrap()
             .join()

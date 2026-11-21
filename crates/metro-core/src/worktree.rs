@@ -5,8 +5,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use metro_domain::{Blob, Object, ObjectId};
+use metro_domain::{Blob, FileMode, Object, ObjectId};
 use metro_format::{encode_object, object_id};
 
 use crate::error::CoreError;
@@ -17,13 +18,55 @@ pub fn is_ignored_name(name: &str) -> bool {
     name.starts_with(".metro")
 }
 
+/// The few metadata fields `status` needs. Keeping this compact instead of
+/// `fs::Metadata` avoids copying ~144 bytes per file into the scan vector.
+#[derive(Clone, Copy, Debug)]
+pub struct WorktreeFile {
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub mode: FileMode,
+    pub is_file: bool,
+}
+
+impl WorktreeFile {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            size: metadata.len(),
+            mtime_ns: metadata.modified().map(system_time_ns).unwrap_or(-1),
+            ctime_ns: metadata.created().map(system_time_ns).unwrap_or(-1),
+            mode: file_mode(metadata),
+            is_file: metadata.is_file(),
+        }
+    }
+}
+
+fn system_time_ns(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn file_mode(metadata: &fs::Metadata) -> FileMode {
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.permissions().mode() & 0o111 != 0 {
+        FileMode::Executable
+    } else {
+        FileMode::Regular
+    }
+}
+
+#[cfg(not(unix))]
+fn file_mode(_metadata: &fs::Metadata) -> FileMode {
+    FileMode::Regular
+}
+
 /// Result of walking the worktree once.
 pub struct WorktreeScan {
     /// `/`-separated relative paths with their (symlink-following-free) metadata,
     /// sorted by path.
-    pub files: Vec<(String, fs::Metadata)>,
-    /// Every directory that was traversed (never a symlink or reparse point).
-    pub dirs: std::collections::BTreeSet<String>,
+    pub files: Vec<(String, WorktreeFile)>,
 }
 
 /// Recursively list files below `root` as `/`-separated relative paths.
@@ -43,10 +86,7 @@ pub fn scan_worktree(root: &Path) -> Result<WorktreeScan, CoreError> {
 }
 
 fn scan_under(root: &Path, prefix: &str) -> Result<WorktreeScan, CoreError> {
-    let mut scan = WorktreeScan {
-        files: Vec::new(),
-        dirs: std::collections::BTreeSet::new(),
-    };
+    let mut scan = WorktreeScan { files: Vec::new() };
     walk(root, prefix, &mut scan)?;
     scan.files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(scan)
@@ -78,20 +118,28 @@ fn walk(root: &Path, prefix: &str, scan: &mut WorktreeScan) -> Result<(), CoreEr
         let relative = if prefix.is_empty() {
             name
         } else {
-            format!("{prefix}/{name}")
+            let mut path = String::with_capacity(prefix.len() + 1 + name.len());
+            path.push_str(prefix);
+            path.push('/');
+            path.push_str(&name);
+            path
         };
-        let metadata = fs::symlink_metadata(entry.path())?;
+        // `DirEntry::metadata` is directory-relative and does not follow
+        // symlinks, unlike `fs::symlink_metadata(entry.path())`, which
+        // re-resolves the whole path for every file.
+        let metadata = entry.metadata()?;
         metro_storage::profile::counters::inc(metro_storage::profile::counters::WORKTREE_STATS);
         if is_reparse_point(&metadata) {
-            scan.files.push((relative, metadata));
+            scan.files
+                .push((relative, WorktreeFile::from_metadata(&metadata)));
             continue;
         }
         let file_type = metadata.file_type();
         if file_type.is_dir() {
-            scan.dirs.insert(relative.clone());
             walk(root, &relative, scan)?;
         } else if file_type.is_file() || file_type.is_symlink() {
-            scan.files.push((relative, metadata));
+            scan.files
+                .push((relative, WorktreeFile::from_metadata(&metadata)));
         }
     }
     Ok(())

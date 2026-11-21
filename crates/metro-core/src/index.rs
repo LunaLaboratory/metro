@@ -29,6 +29,28 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
+    /// Build an entry from an already-validated tree path.
+    ///
+    /// Tree decoding validates every entry name, so re-validating the joined
+    /// path in `status` is redundant. The caller still checks the path length.
+    pub(crate) fn from_tree(
+        path: String,
+        mode: FileMode,
+        blob_id: ObjectId,
+        chunked: bool,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            blob_id,
+            size: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            file_id: [0; 24],
+            flags: if chunked { 1 } else { 0 },
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         path: impl Into<String>,

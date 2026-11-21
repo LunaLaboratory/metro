@@ -268,12 +268,12 @@ fn flatten_tree_at(
             )));
         }
         match entry.kind {
-            TreeEntryKind::Blob => out.push(IndexEntry::new(
-                path, entry.mode, entry.id, 0, 0, 0, [0; 24], 0,
-            )?),
-            TreeEntryKind::ChunkList => out.push(IndexEntry::new(
-                path, entry.mode, entry.id, 0, 0, 0, [0; 24], 1,
-            )?),
+            TreeEntryKind::Blob => {
+                out.push(IndexEntry::from_tree(path, entry.mode, entry.id, false))
+            }
+            TreeEntryKind::ChunkList => {
+                out.push(IndexEntry::from_tree(path, entry.mode, entry.id, true))
+            }
             TreeEntryKind::Tree => flatten_tree_at(store, entry.id, &path, depth + 1, out, mounts)?,
             TreeEntryKind::Mount => mounts.push(MountEntry {
                 path,

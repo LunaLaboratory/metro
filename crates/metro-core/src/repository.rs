@@ -1265,13 +1265,13 @@ impl Repository {
             }
             match files.peek() {
                 Some((path, _)) if path == &entry.path => {
-                    let (_, metadata) = files.next().expect("peeked");
+                    let (_, file) = files.next().expect("peeked");
                     // Same trust rule as `status`: mode must match, and an
                     // unchanged size/mtime/ctime is enough unless the index
                     // itself is as new as the file.
-                    let clean = metadata.is_file()
-                        && file_mode(&metadata) == entry.mode
-                        && metadata_matches_entry(entry, &metadata, index.written_at_ns);
+                    let clean = file.is_file
+                        && file.mode == entry.mode
+                        && worktree_file_matches_entry(entry, &file, index.written_at_ns);
                     if clean {
                         state.insert(entry.path.clone(), Some(entry.blob_id));
                     } else {
@@ -1738,15 +1738,13 @@ impl Repository {
                     untracked.push(path);
                 }
             }
-            let metadata = match files.peek() {
-                Some((path, _)) if path == &entry.path => {
-                    files.next().map(|(_, metadata)| metadata)
-                }
+            let file = match files.peek() {
+                Some((path, _)) if path == &entry.path => files.next().map(|(_, file)| file),
                 _ => None,
             };
-            match metadata {
-                Some(metadata) if metadata.is_file() => {
-                    if file_mode(&metadata) != entry.mode {
+            match file {
+                Some(file) if file.is_file => {
+                    if file.mode != entry.mode {
                         unstaged.push(StatusEntry {
                             path: entry.path.clone(),
                             kind: ChangeKind::Modified,
@@ -1755,10 +1753,10 @@ impl Repository {
                     }
                     // Stat cache: an unchanged size/mtime/ctime is trusted
                     // unless the timestamp is as new as the index itself.
-                    if metadata_matches_entry(entry, &metadata, index.written_at_ns) {
+                    if worktree_file_matches_entry(entry, &file, index.written_at_ns) {
                         continue;
                     }
-                    let full = status_path(&self.root, &entry.path, &scan.dirs)?;
+                    let full = self.root.join(&entry.path);
                     if self.hash_worktree_entry(&full, entry.is_chunked())? != entry.blob_id {
                         unstaged.push(StatusEntry {
                             path: entry.path.clone(),
@@ -4358,6 +4356,18 @@ impl Repository {
     }
 }
 
+fn worktree_file_matches_entry(
+    entry: &IndexEntry,
+    file: &worktree::WorktreeFile,
+    index_written_at_ns: i64,
+) -> bool {
+    file.is_file
+        && file.size == entry.size
+        && file.mtime_ns == entry.mtime_ns
+        && file.ctime_ns == entry.ctime_ns
+        && entry.mtime_ns < index_written_at_ns
+}
+
 fn metadata_matches_entry(
     entry: &IndexEntry,
     metadata: &fs::Metadata,
@@ -4403,22 +4413,6 @@ fn copy_dir_all(source: &Path, destination: &Path) -> Result<(), CoreError> {
 /// A tracked file that was *replaced by a symlink* is now reported as modified
 /// (the caller's `symlink_metadata` sees a non-file) instead of failing the
 /// whole command; `add` / `checkout` still reject symlinks.
-fn status_path(
-    root: &Path,
-    relative: &str,
-    walked_dirs: &BTreeSet<String>,
-) -> Result<PathBuf, CoreError> {
-    let parent = relative
-        .rsplit_once('/')
-        .map(|(parent, _)| parent)
-        .unwrap_or("");
-    if parent.is_empty() || walked_dirs.contains(parent) {
-        Ok(root.join(relative))
-    } else {
-        worktree::safe_worktree_path(root, relative)
-    }
-}
-
 fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),

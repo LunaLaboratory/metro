@@ -265,7 +265,7 @@
 | A2 | `worktree.write` / `worktree.delete` + staging + `repo.apply` | dirty / untracked 拒否、rollback、path / symlink / サイズ / lock / crash テスト green |
 | A3 | `repo.stage` + `repo.commit`（official-only） | grant なし拒否、起動時 digest、line pin、audit、revoke、再同意 |
 | A4 | OS sandbox（D34 候補） | 必要になった時点で別決議 |
-| R1 | status / diff / fsck の読み取り最適化 | **diff / fsck 実装済み（2026-11-21）**。diff は clean で blob read 0、fsck は header_reads = objects。status と 100k 再測が残り |
+| R1 | status / diff / fsck の読み取り最適化 | **実装済み（2026-11-21）**。status 0.255 s / fsck 1.21 s（100k）。diff は 0.359 s で walk 下限のため <100 ms は未達 |
 
 暫定目標（critical を退行させない）:
 
