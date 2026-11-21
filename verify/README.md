@@ -44,6 +44,17 @@ credit by crashing the spec.
   output still runs (the harness falls back to parsing), but the JSON checks
   fail.
 
+## Headshot-Exam (fatal questions)
+
+`headshot=True` marks a fatal question. This is separate from the normal pass
+line and from the critical-score cap:
+
+* 15 or more headshot questions: `ceil(total / 5)` failures fail the whole exam.
+* fewer than 15: 2 failures fail the whole exam.
+
+Skipped questions do not count. A triggered exam fails `run.py` and the CI run
+regardless of the normal score. See `docs/HEADSHOT-EXAM.md`.
+
 Current specs:
 
 | spec | checks | points | pass line | purpose |
@@ -59,6 +70,7 @@ Current specs:
 | `v0.3-view` | 39 | 100 | 90 | sparse views and immutable pins |
 | `v0.3-package` | 55 | 100 | 90 | signed `.mpkg` install, trust, dependencies and registry |
 | `v0.3-addon` | 67 | 100 | 90 | `addon run`, Timetable lifecycle, MetroAPI read-only, permissions, capability grant, repo.apply / rollback and worktree guards（node 必須。CI 追加は node を持つ環境で） |
+| `v0.3-official` | 40 | 100 | 90 | official key / allowlist / platform / device revoke / official `repo.commit`（debug override） |
 
 The extreme gate is hard but not rigged: every check is an observable
 behaviour or invariant, and the reference implementation scores 500/500. There

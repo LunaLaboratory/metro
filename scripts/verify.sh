@@ -22,6 +22,9 @@ if ! command -v "$PY" >/dev/null 2>&1; then
 fi
 
 if [ "${VERIFY_STRICT:-0}" = "1" ]; then
+    if [ "${VERIFY_REQUIRE_L4:-0}" = "1" ]; then
+        exec "$PY" "$ROOT/verify/run.py" run --spec "$SPEC" --bin "$BIN" --out "$OUT" --strict --require-l4
+    fi
     exec "$PY" "$ROOT/verify/run.py" run --spec "$SPEC" --bin "$BIN" --out "$OUT" --strict
 fi
 exec "$PY" "$ROOT/verify/run.py" run --spec "$SPEC" --bin "$BIN" --out "$OUT"

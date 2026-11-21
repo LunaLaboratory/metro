@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .headshot import evaluate as headshot_evaluate
 from .runner import Outcome
 
 LAYER_NAMES = {
@@ -52,6 +53,8 @@ def _markdown(outcome: Outcome) -> str:
         )
     lines.append(f"- checks: {passed} passed, {len(failed)} failed, {len(skipped)} skipped")
     lines.append(f"- weighted total before penalty: {result.raw_total:.1f}")
+    headshot = headshot_evaluate(records)
+    lines.append(f"- {headshot.line()}")
     if result.capped:
         lines.append(
             f"- **critical violation: score capped at {outcome.spec.max_score * 0.55:g}** "
@@ -108,6 +111,7 @@ def _markdown(outcome: Outcome) -> str:
 
 def _json(outcome: Outcome) -> dict:
     result = outcome.score
+    headshot = headshot_evaluate(outcome.records)
     return {
         "spec": outcome.spec.name,
         "spec_version": outcome.spec.version,
@@ -116,6 +120,13 @@ def _json(outcome: Outcome) -> dict:
         "raw_score": result.raw_total,
         "capped": result.capped,
         "critical_failures": result.critical_failures,
+        "headshot": {
+            "total": headshot.total,
+            "failed": headshot.failed,
+            "allowed_failures": headshot.allowed_failures,
+            "triggered": headshot.triggered,
+            "rule": headshot.rule,
+        },
         "duration_ms": outcome.duration_ms,
         "commands": outcome.commands,
         "layers": {
@@ -144,6 +155,7 @@ def _json(outcome: Outcome) -> dict:
                 "layer": record.layer,
                 "status": record.status,
                 "critical": record.critical,
+                "headshot": record.headshot,
                 "detail": record.detail,
             }
             for record in outcome.records
@@ -152,11 +164,12 @@ def _json(outcome: Outcome) -> dict:
 
 
 def _tsv(outcome: Outcome) -> str:
-    rows = ["scenario\tcheck\tstatus\tcritical\tdetail"]
+    rows = ["scenario\tcheck\tstatus\tcritical\theadshot\tdetail"]
     for record in outcome.records:
         detail = record.detail.replace("\t", " ").replace("\n", " ")[:300]
         rows.append(
             f"{record.scenario}\t{record.id}\t{record.status}\t"
-            f"{'1' if record.critical else '0'}\t{detail}"
+            f"{'1' if record.critical else '0'}\t"
+            f"{'1' if record.headshot else '0'}\t{detail}"
         )
     return "\n".join(rows) + "\n"

@@ -1,6 +1,6 @@
 # Official key set / official native profile 仕様（D31）
 
-- 版: 1.0
+- 版: 1.1
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §8、`ADDON-V2.md`、`DECISIONS.md` D31
@@ -190,6 +190,21 @@ fedcba9876543210  retired  2025-01-01T00:00:00Z  2026-01-01T00:00:00Z
 9. 展開ツリー改ざんを run 時に検出する。
 10. `official list` / `verify` の JSON が安定している。
 
+## 9. 実装状況（v1.1 / 2026-11-21）
+
+- `metro official revoke <key_id> [--reason <text>] [--json]` を実装。
+  - `DeviceConfig::official_revocations` に追記し、同じ key の再実行は冪等。
+  - `verify_official` が device revoke を確認し、`key_revoked` を返す。
+  - device config が壊れている場合は official を fail closed にする。
+- `metro official list --json` に `revoked` を追加。
+- `METRO_OFFICIAL_ALLOWLIST`（debug/test build のみ）を追加。
+  release build は無視する。allowlist の正本は引き続き埋め込み TOML。
+- `addon build --json` / `addon show --json` に `archive_digest` を追加。
+- `verify/specs/v0_3_official.py` を追加。key / digest / platform / empty /
+  corrupt allowlist / device revoke / official `repo.commit` の 40 checks。
+- `v0.3-official` は debug binary で実行し、CI に組み込む。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
+- 2026-11-21: v1.1 実装状況（revoke / allowlist override / verify spec）を追記。

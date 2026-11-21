@@ -52,6 +52,7 @@ class CheckRecord:
     status: str  # pass | fail | skip
     detail: str = ""
     critical: bool = False
+    headshot: bool = False
     duration_ms: int = 0
 
 

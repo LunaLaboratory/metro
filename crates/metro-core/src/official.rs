@@ -71,6 +71,7 @@ pub struct OfficialStatus {
     pub source: &'static str,
     pub key_found: bool,
     pub key_usable: bool,
+    pub key_revoked: bool,
     pub digest_allowed: bool,
     pub platform_covered: bool,
     pub issues: Vec<String>,
@@ -101,6 +102,7 @@ pub fn verify_official(
                 source: keys.source,
                 key_found: false,
                 key_usable: false,
+                key_revoked: false,
                 digest_allowed: false,
                 platform_covered: false,
                 issues: vec![format!("official allowlist: {error}")],
@@ -116,6 +118,22 @@ pub fn verify_official(
     } else if !key_usable {
         issues.push("official key is retired or outside its validity window".to_owned());
     }
+    // Device-level emergency revocation (OFFICIAL-TRUST §4.2). A broken
+    // device config fails closed for official trust.
+    let key_revoked = match crate::device_config::DeviceConfig::load() {
+        Ok(config) => config
+            .official_revocations
+            .iter()
+            .any(|revocation| revocation.key_id == key_id_hex),
+        Err(error) => {
+            issues.push(format!("device config: {error}"));
+            true
+        }
+    };
+    if key_revoked {
+        issues.push("official key is revoked on this device".to_owned());
+    }
+    let key_usable = key_usable && !key_revoked;
     let entry = allowlist.addons.iter().find(|entry| {
         entry.name == name && entry.version == version && entry.digest == archive_digest
     });
@@ -133,6 +151,7 @@ pub fn verify_official(
         source: keys.source,
         key_found: key.is_some(),
         key_usable,
+        key_revoked,
         digest_allowed,
         platform_covered,
         issues,
@@ -235,7 +254,16 @@ struct AllowRecord {
 }
 
 fn load_allowlist() -> Result<OfficialAllowlist, String> {
-    let file: AllowlistFile = toml::from_str(ALLOWLIST_TOML).map_err(|error| error.to_string())?;
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("METRO_OFFICIAL_ALLOWLIST") {
+        let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        return parse_allowlist(&text);
+    }
+    parse_allowlist(ALLOWLIST_TOML)
+}
+
+fn parse_allowlist(text: &str) -> Result<OfficialAllowlist, String> {
+    let file: AllowlistFile = toml::from_str(text).map_err(|error| error.to_string())?;
     if file.version != 1 {
         return Err(format!("unsupported allowlist version {}", file.version));
     }

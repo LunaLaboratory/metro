@@ -65,6 +65,7 @@ v0.1 の規範:
 - `docs/READ-PATH-PERF.md`: status / diff / fsck の最適化仕様
 - `docs/PARALLEL-PLAN.md`: V3–V5 / addon / read path の並行実装計画（レーン・ファイル所有・受入条件）
 - `docs/WRITE-BOUNDARY.md`: V4 write 境界チェックの仕組み・baseline・CI
+- `docs/HEADSHOT-EXAM.md`: 致命的問題（Headshot-Exam）のルールと CI 集計
 - `docs/METRO-API.md`: Addon 向け MetroAPI v1（読み取り専用、v1 凍結）
 - `docs/METRO-API-V2.md`: Addon 向け MetroAPI v2（write / capability、v2）
 - `docs/TIMETABLE.md`: Addon との stdio 双方向 RPC（Timetable v0.1、凍結）

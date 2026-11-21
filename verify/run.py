@@ -21,6 +21,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from mverify import runner  # noqa: E402
+from mverify.headshot import evaluate as headshot_evaluate  # noqa: E402
 from mverify.report import write as write_report  # noqa: E402
 
 
@@ -69,6 +70,18 @@ def cmd_run(args: argparse.Namespace) -> int:
             f"pass line: {spec.pass_line:g} — "
             f"{'PASS' if result.total >= spec.pass_line and not result.capped else 'FAIL'}"
         )
+    headshot = headshot_evaluate(outcome.records)
+    print(headshot.line())
+    if headshot.triggered:
+        return 1
+    if args.require_l4:
+        l4 = [record for record in outcome.records if record.layer == "L4"]
+        if l4 and all(record.status == "skip" for record in l4):
+            print(
+                "required L4 layer was skipped (install strace or unset --require-l4)",
+                file=sys.stderr,
+            )
+            return 1
     if args.strict and (result.total < spec.max_score or result.capped):
         return 1
     if args.fail_under is not None and result.total < args.fail_under:
@@ -140,6 +153,11 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--only", default=None, help="run scenarios whose id/group contains this")
     run_parser.add_argument("--timeout", type=float, default=30.0, help="per-command timeout (s)")
     run_parser.add_argument("--fail-under", type=float, default=None, help="exit 1 below this score")
+    run_parser.add_argument(
+        "--require-l4",
+        action="store_true",
+        help="exit 1 when the spec has an L4 layer but every L4 check was skipped",
+    )
     run_parser.add_argument(
         "--strict",
         action="store_true",

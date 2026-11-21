@@ -82,6 +82,18 @@ rl.on("line", async (line) => {
           stage: true,
         });
         result = { applied };
+      } else if (args[0] === "apply-ops") {
+        const fs = require("node:fs");
+        fs.writeFileSync(process.env.METRO_ADDON_STAGING + "/new.txt", "new\n");
+        const applied = await call("repo.apply", {
+          changes: [
+            { op: "put", path: "new.txt", staging: "new.txt" },
+            { op: "delete", path: "b.txt" },
+            { op: "rename", from: "a.txt", to: "moved.txt" },
+          ],
+          stage: true,
+        });
+        result = { applied };
       } else if (args[0] === "guards") {
         const paths = ["../outside", "/etc/passwd", ".metro/config.toml", "src", "missing.txt", "tracked.txt"];
         const codes = {};
@@ -365,6 +377,7 @@ def repo_apply(ctx):
         "apply.file",
         repo.path("applied.txt").read_text(encoding="utf-8") == "applied\n",
         "applied.txt content differs",
+        headshot=True,
     )
     status = repo.ok("status", "--json").json()
     ctx.check(
@@ -379,7 +392,64 @@ def repo_apply(ctx):
         "apply.rollback.file",
         not repo.path("applied.txt").exists(),
         "rollback did not remove the added file",
+        headshot=True,
     )
+
+
+@SPEC.scenario(
+    "repo-apply-ops",
+    layer="L2",
+    weight=15,
+    description="repo.apply put/delete/rename and rollback restores every file",
+)
+def repo_apply_ops(ctx):
+    if shutil.which("node") is None:
+        ctx.skip("node.available", "node is not available")
+        return
+    repo, key = setup(ctx)
+    repo.write("a.txt", "a\n")
+    repo.write("b.txt", "b\n")
+    repo.ok("add", "a.txt", "b.txt")
+    repo.ok("commit", "-m", "base")
+    repo.write(
+        "src-ops/metro.toml",
+        addon_manifest_v2(
+            "ops-addon",
+            ("worktree.write", "worktree.delete", "repo.stage"),
+        ),
+    )
+    repo.write("src-ops/addon.js", ADDON_JS)
+    repo.ok("addon", "build", "src-ops", "--key", key, "--out", "ops-addon.maps")
+    installed = repo.run(
+        "addon",
+        "install",
+        "ops-addon.maps",
+        "--grant",
+        "worktree.write,worktree.delete,repo.stage",
+    )
+    ctx.eq("ops.install", installed.code, 0, headshot=True)
+
+    ran = repo.run("addon", "run", "ops-addon", "--json", "--", "apply-ops")
+    ctx.eq("ops.run.exit", ran.code, 0, headshot=True)
+    applied = ran.json()["result"]["applied"]
+    ctx.eq(
+        "ops.changed",
+        sorted(applied["changed"]),
+        ["a.txt", "b.txt", "moved.txt", "new.txt"],
+        headshot=True,
+    )
+    ctx.eq("ops.staged", applied["staged"], True, headshot=True)
+    ctx.missing("ops.a.removed", repo.path("a.txt"), headshot=True)
+    ctx.missing("ops.b.removed", repo.path("b.txt"), headshot=True)
+    ctx.file("ops.moved", repo.path("moved.txt"), "a\n", headshot=True)
+    ctx.file("ops.new", repo.path("new.txt"), "new\n", headshot=True)
+
+    rolled = repo.run("addon", "apply", "--rollback", applied["txid"])
+    ctx.eq("ops.rollback.exit", rolled.code, 0, headshot=True)
+    ctx.file("ops.rollback.a", repo.path("a.txt"), "a\n", headshot=True)
+    ctx.file("ops.rollback.b", repo.path("b.txt"), "b\n", headshot=True)
+    ctx.missing("ops.rollback.moved", repo.path("moved.txt"), headshot=True)
+    ctx.missing("ops.rollback.new", repo.path("new.txt"), headshot=True)
 
 
 @SPEC.scenario(

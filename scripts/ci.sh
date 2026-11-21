@@ -51,6 +51,22 @@ if [ "$NODE_MAJOR" -lt 22 ]; then
     exit 127
 fi
 
+# Crash-layer verification (L4) is mandatory: a green run must not silently
+# skip the syscall/crash checks. Install strace (or run the L4 job in a
+# container/root environment that has it).
+if ! command -v strace >/dev/null 2>&1; then
+    cat >&2 <<EOF
+CI requires 'strace' for the L4 crash checks.
+
+Install it (Debian/Ubuntu: sudo apt install strace) or run CI in an
+environment that provides it. Set METRO_NO_STRACE=1 only for a non-safety
+smoke run; the canonical gate must keep it.
+EOF
+    if [ "${METRO_NO_STRACE:-0}" != "1" ]; then
+        exit 127
+    fi
+fi
+
 export METRO_USER_NAME=${METRO_USER_NAME:-ci}
 export METRO_USER_EMAIL=${METRO_USER_EMAIL:-ci@example.com}
 export LC_ALL=C
@@ -92,7 +108,14 @@ fi
 step "verification specs"
 # v0.3-remote is paused while the remote/origin CLI is disabled
 # (REMOTE_CLI_ENABLED = false in metro-cli). Re-enable both together.
-VERIFY_ROOT=${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}}
+VERIFY_ROOT=${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}}/verify-ci
+rm -rf "$VERIFY_ROOT"
+mkdir -p "$VERIFY_ROOT"
+if command -v strace >/dev/null 2>&1; then
+    export VERIFY_REQUIRE_L4=1
+else
+    export VERIFY_REQUIRE_L4=0
+fi
 for spec in \
     v0.1-base \
     v0.2-line \
@@ -107,6 +130,34 @@ for spec in \
 do
     VERIFY_STRICT=1 sh scripts/verify.sh "$spec" "$VERIFY_ROOT/verify-$spec"
 done
+
+step "official trust spec (debug override)"
+# METRO_OFFICIAL_KEYS / METRO_OFFICIAL_ALLOWLIST are debug-only overrides.
+cargo build --locked -p metro-cli
+METRO_BIN="${CARGO_TARGET_DIR:-target}/debug/metro" VERIFY_STRICT=1 VERIFY_REQUIRE_L4=0 \
+    sh scripts/verify.sh v0.3-official "$VERIFY_ROOT/verify-v0.3-official"
+
+if [ "${METRO_REMOTE:-0}" = "1" ]; then
+    step "remote spec (opt-in)"
+    VERIFY_STRICT=1 sh scripts/verify.sh v0.3-remote "$VERIFY_ROOT/verify-v0.3-remote"
+fi
+
+step "Headshot-Exam"
+python3 verify/headshot.py --self-test
+python3 verify/headshot.py --root "$VERIFY_ROOT"
+
+step "verification selftest"
+OUT="$VERIFY_ROOT/verify-selftest" sh scripts/verify-selftest.sh
+
+if [ "${METRO_COVERAGE:-0}" = "1" ]; then
+    step "coverage"
+    sh scripts/coverage.sh
+fi
+
+if [ "${METRO_POWERLOSS:-0}" = "1" ]; then
+    step "unsafe power-loss matrix (opt-in)"
+    sh scripts/powerloss-unsafe.sh "${METRO_POWERLOSS_ROUNDS:-10}"
+fi
 
 step "cargo-deny"
 cargo deny check

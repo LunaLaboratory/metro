@@ -41,20 +41,28 @@ nightly（任意）: WSL cron / Windows タスク
 6. decode fuzz 1,000,000 回
 7. performance gate（2,000 files、構造カウンタ込み）
 8. 10 spec strict（v0.1 / v0.2 / extreme / signing / storage / merge / reset / view / package / addon）
-   - `v0.3-remote` は remote / origin CLI の無効化中は実行しない
-9. `cargo deny check`
-10. `cargo audit`
+   - `v0.3-remote` は remote / origin CLI の無効化中は実行しない（`METRO_REMOTE=1` で任意実行）
+9. `v0.3-official`（debug binary + `METRO_OFFICIAL_KEYS` / `METRO_OFFICIAL_ALLOWLIST`）
+10. Headshot-Exam（`verify/headshot.py --root`）
+11. verification selftest（`scripts/verify-selftest.sh`）
+12. `cargo deny check`
+13. `cargo audit`
 
 - `cargo-deny` / `cargo-audit` は**必須**。未導入なら CI は失敗する（skip しない）。
 - python3 も必須（spec 実行のため）。
 - `node` 22 以上も必須。`v0.3-addon` は実 Node addon を起動するため、
   未導入なら CI は起動時に失敗する（skip で緑にしない）。
+- **`strace` も必須**。L4 crash 検証を skip したまま green にしない。
+  どうしても無い環境では `METRO_NO_STRACE=1` を明示した非安全 smoke のみ許可する。
+- `v0.3-official` は debug-only override を使うため、release バイナリではなく
+  `target/debug/metro` で実行する。release は override を無視する。
+- Headshot-Exam は通常の score / pass line と独立。詳細は `docs/HEADSHOT-EXAM.md`。
 - 実行環境は WSL2 + ext4 を前提とする。`/mnt/*`（9p）は対象外。
 - ARM64 のビルド確認はリリースゲート（D27）。通常 CI には含めず、RPi4 ネイティブまたは
   `METRO_CROSS=1 sh scripts/ci.sh`（cross gcc 必要）で実行する。手順は `docs/RELEASE.md`。
-- 検証実績（2026-11-19）: この環境で `scripts/ci.sh` が rc=0。10 spec（263 / 734 / 526 / 58 /
-  182 / 37 / 24 / 39 / 55 / 47 = 1,965）、cargo-deny 全項目 ok、cargo-audit 0 件。
-  Node 22.14.0 と Node 24.22.3 の両方で `v0.3-addon` 47/47、full CI は 24.22.3 で green。
+- 検証実績（2026-11-21）: WSL Ubuntu 26.04 + Zig `zig cc` で `scripts/ci.sh` が rc=0。
+  10 spec + `v0.3-official`、Headshot-Exam / selftest / deny / audit すべて green。
+  spec の passed 数は strace / root の有無で変わるため固定値にしない。
   `v0.3-remote` は CLI 無効化中で対象外。
 - nightly の smoke（2,000 files / 1 run）も `nightly-bench.sh` で完走を確認。
 

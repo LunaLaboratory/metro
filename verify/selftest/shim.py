@@ -70,7 +70,14 @@ def main() -> int:
 
     code = run(real, args)
 
-    # 6. --line leaks into .metro/current.
+    # 6. checkout truncates an untracked file (data-loss mutant).
+    if mutant == "checkout_deletes_untracked" and args and args[0] == "checkout" and code == 0:
+        try:
+            (pathlib.Path("keep.txt")).write_bytes(b"")
+        except OSError:
+            pass
+
+    # 7. --line leaks into .metro/current.
     if mutant == "line_opt_writes_current" and "--line" in args and code == 0:
         try:
             (pathlib.Path(".metro") / "current").write_text("0" * 32 + "\n", encoding="utf-8")

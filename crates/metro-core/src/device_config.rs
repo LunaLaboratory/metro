@@ -37,6 +37,20 @@ pub struct DeviceConfig {
     /// Stable id for D32 capability grants (32 lowercase hex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installation_id: Option<String>,
+    /// Emergency official-key revocations. Append-only and never cleared by
+    /// `official list`; persisted in the device config (OFFICIAL-TRUST §4.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub official_revocations: Vec<OfficialRevocation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfficialRevocation {
+    /// 16 lowercase hex characters (the official key id).
+    pub key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub revoked_at: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +76,7 @@ impl Default for DeviceConfig {
             node: NodeConfig::default(),
             cache: CacheConfig::default(),
             installation_id: None,
+            official_revocations: Vec::new(),
         }
     }
 }
@@ -90,6 +105,19 @@ impl DeviceConfig {
             if mib == 0 {
                 return Err(CoreError::Config(
                     "cache.addons_max_mib must be greater than zero".to_owned(),
+                ));
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for revocation in &self.official_revocations {
+            if !is_hex16(&revocation.key_id) {
+                return Err(CoreError::Config(
+                    "official_revocations.key_id must be 16 lowercase hex characters".to_owned(),
+                ));
+            }
+            if !seen.insert(revocation.key_id.as_str()) {
+                return Err(CoreError::Config(
+                    "duplicate official revocation key_id".to_owned(),
                 ));
             }
         }
@@ -147,6 +175,13 @@ impl DeviceConfig {
     pub fn save(&self) -> Result<(), CoreError> {
         self.save_to(&device_config_path()?)
     }
+}
+
+fn is_hex16(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 /// `%LOCALAPPDATA%\metro\config.toml` on Windows,
@@ -216,6 +251,7 @@ mod tests {
                 addons_max_mib: Some(64),
             },
             installation_id: None,
+            official_revocations: Vec::new(),
         };
         config.save_to(&path).unwrap();
         assert_eq!(DeviceConfig::load_from(&path).unwrap(), Some(config));

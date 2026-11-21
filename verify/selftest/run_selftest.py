@@ -37,6 +37,7 @@ MUTANTS = {
     "from_ignored": ["line.add.from.parent"],
     "invalid_name_allowed": ["line.names.add.00-empty.exit"],
     "line_opt_writes_current": ["option.current_unchanged"],
+    "checkout_deletes_untracked": ["base.checkout.untracked.kept"],
 }
 
 

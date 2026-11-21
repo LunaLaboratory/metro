@@ -129,6 +129,8 @@ pub struct BuiltPackage {
     pub name: String,
     pub version: String,
     pub digest: String,
+    /// Whole `.maps` archive digest (D31 official allowlist key).
+    pub archive_digest: String,
     pub key_id: String,
     pub path: PathBuf,
 }
@@ -402,6 +404,7 @@ impl PackageManager {
         let bytes = writer
             .write(SignatureBlock::new(raw_id, signature))
             .map_err(package_error)?;
+        let archive_digest = blake3::hash(&bytes).to_hex().to_string();
         let output = if output.is_absolute() {
             output.to_path_buf()
         } else {
@@ -412,6 +415,7 @@ impl PackageManager {
             name: manifest.package.name,
             version: manifest.package.version,
             digest: digest.to_hex().to_string(),
+            archive_digest,
             key_id: key_id.to_owned(),
             path: output,
         })

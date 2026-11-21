@@ -98,6 +98,7 @@ commands:
   official list [--json]
   official allowlist [--json]
   official verify <file.maps> [--json]
+  official revoke <key_id> [--reason <text>] [--json]
   migrate";
 
 fn main() -> ExitCode {
@@ -1519,14 +1520,97 @@ fn write_grant_audit(repo: &Repository, action: &str, name: &str) {
 fn cmd_official(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let action = args
         .first()
-        .ok_or_else(|| usage("official requires list | allowlist | verify"))?;
+        .ok_or_else(|| usage("official requires list | allowlist | verify | revoke"))?;
     let rest = &args[1..];
     match action.as_str() {
         "list" | "ls" => cmd_official_list(global, rest),
         "allowlist" => cmd_official_allowlist(global, rest),
         "verify" => cmd_official_verify(global, rest),
+        "revoke" => cmd_official_revoke(global, rest),
         other => Err(usage(format!("unknown official action: {other}"))),
     }
+}
+
+fn cmd_official_revoke(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut key_id: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--reason" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| usage("official revoke --reason requires a value"))?;
+                reason = Some(value.clone());
+            }
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown official revoke option: {value}")))
+            }
+            value => {
+                if key_id.is_some() {
+                    return Err(usage("official revoke takes one key_id"));
+                }
+                key_id = Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let key_id = key_id.ok_or_else(|| usage("official revoke <key_id>"))?;
+    if !is_lower_hex16(&key_id) {
+        return Err(usage(
+            "official revoke key_id must be 16 lowercase hex characters",
+        ));
+    }
+    let mut config = DeviceConfig::load().map_err(CliError::Core)?;
+    let already = config
+        .official_revocations
+        .iter()
+        .any(|entry| entry.key_id == key_id);
+    let revoked_at = now_seconds();
+    if !already {
+        config
+            .official_revocations
+            .push(metro_core::device_config::OfficialRevocation {
+                key_id: key_id.clone(),
+                reason: reason.clone(),
+                revoked_at,
+            });
+        config.save().map_err(CliError::Core)?;
+    }
+    if json {
+        println!(
+            "{{\"revoked\":{{\"key_id\":{},\"reason\":{},\"revoked_at\":{},\"already\":{}}}}}",
+            json_string(&key_id),
+            reason
+                .as_ref()
+                .map(|value| json_string(value))
+                .unwrap_or_else(|| "null".to_owned()),
+            revoked_at,
+            already
+        );
+    } else if already {
+        println!("already revoked {key_id}");
+    } else {
+        println!("revoked {key_id}");
+    }
+    Ok(EXIT_OK)
+}
+
+fn is_lower_hex16(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
 }
 
 fn cmd_official_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
@@ -1538,17 +1622,33 @@ fn cmd_official_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     }
     let (keys, source) = official_keys();
+    let revoked: BTreeSet<String> = DeviceConfig::load()
+        .map(|config| {
+            config
+                .official_revocations
+                .into_iter()
+                .map(|entry| entry.key_id)
+                .collect()
+        })
+        .unwrap_or_default();
     if json {
         let items: Vec<String> = keys
             .iter()
             .map(|key| {
+                let key_id = key.key_id_hex();
+                let is_revoked = revoked.contains(&key_id);
                 format!(
-                    "{{\"key_id\":{},\"status\":{},\"not_before\":{},\"not_after\":{}}}",
-                    json_string(&key.key_id_hex()),
-                    json_string(match key.status {
-                        metro_core::OfficialKeyStatus::Active => "active",
-                        metro_core::OfficialKeyStatus::Retired => "retired",
+                    "{{\"key_id\":{},\"status\":{},\"revoked\":{},\"not_before\":{},\"not_after\":{}}}",
+                    json_string(&key_id),
+                    json_string(if is_revoked {
+                        "revoked"
+                    } else {
+                        match key.status {
+                            metro_core::OfficialKeyStatus::Active => "active",
+                            metro_core::OfficialKeyStatus::Retired => "retired",
+                        }
                     }),
+                    is_revoked,
                     key.not_before,
                     key.not_after
                         .map(|value| value.to_string())
@@ -1564,13 +1664,19 @@ fn cmd_official_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
     } else {
         println!("official key set ({source})");
         for key in keys {
-            println!(
-                "  {}  {}  not_before={} not_after={}",
-                key.key_id_hex(),
+            let key_id = key.key_id_hex();
+            let status = if revoked.contains(&key_id) {
+                "revoked"
+            } else {
                 match key.status {
                     metro_core::OfficialKeyStatus::Active => "active",
                     metro_core::OfficialKeyStatus::Retired => "retired",
-                },
+                }
+            };
+            println!(
+                "  {}  {}  not_before={} not_after={}",
+                key_id,
+                status,
                 key.not_before,
                 key.not_after
                     .map(|value| value.to_string())
@@ -1665,11 +1771,12 @@ fn cmd_official_verify(global: &Global, args: &[String]) -> Result<u8, CliError>
     );
     if json {
         println!(
-            "{{\"official\":{{\"official\":{},\"source\":{},\"key_found\":{},\"key_usable\":{},\"digest_allowed\":{},\"platform_covered\":{},\"platform\":{},\"issues\":[{}]}}}}",
+            "{{\"official\":{{\"official\":{},\"source\":{},\"key_found\":{},\"key_usable\":{},\"key_revoked\":{},\"digest_allowed\":{},\"platform_covered\":{},\"platform\":{},\"issues\":[{}]}}}}",
             status.official(),
             json_string(status.source),
             status.key_found,
             status.key_usable,
+            status.key_revoked,
             status.digest_allowed,
             status.platform_covered,
             json_string(addon_platform()),
@@ -1688,6 +1795,7 @@ fn cmd_official_verify(global: &Global, args: &[String]) -> Result<u8, CliError>
         );
         println!("  key found {}", status.key_found);
         println!("  key usable {}", status.key_usable);
+        println!("  key revoked {}", status.key_revoked);
         println!("  digest allowed {}", status.digest_allowed);
         println!(
             "  platform {} {}",
@@ -3177,10 +3285,11 @@ fn cmd_addon_build(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .build(Path::new(&source), &key, Path::new(&output))?;
     if json {
         println!(
-            "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"path\":{}}}}}",
+            "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"archive_digest\":{},\"key_id\":{},\"path\":{}}}}}",
             json_string(&built.name),
             json_string(&built.version),
             json_string(&built.digest),
+            json_string(&built.archive_digest),
             json_string(&built.key_id),
             json_string(&built.path.display().to_string())
         );
@@ -3262,10 +3371,11 @@ fn cmd_addon_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
             None => "null".to_owned(),
         };
         println!(
-            "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"owner\":{},\"source\":{},\"path\":{},\"enabled\":{},\"description\":{},\"license\":{},\"dependencies\":{{{}}},\"addon\":{}}}}}",
+            "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"archive_digest\":{},\"key_id\":{},\"owner\":{},\"source\":{},\"path\":{},\"enabled\":{},\"description\":{},\"license\":{},\"dependencies\":{{{}}},\"addon\":{}}}}}",
             json_string(&view.name),
             json_string(&view.package.version),
             json_string(&view.package.digest),
+            json_string(&view.package.archive_digest),
             json_string(&view.package.key_id),
             json_string(&view.package.owner),
             json_string(&view.package.source),

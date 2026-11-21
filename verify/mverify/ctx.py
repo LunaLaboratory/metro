@@ -94,6 +94,7 @@ class Ctx:
         detail: str = "",
         *,
         critical: bool = False,
+        headshot: bool = False,
     ) -> bool:
         if check_id in self._seen:
             raise ValueError(f"duplicate check id in {self.scenario_id}: {check_id}")
@@ -111,11 +112,12 @@ class Ctx:
                 status=status,
                 detail="" if condition else detail,
                 critical=critical,
+                headshot=headshot,
             )
         )
         return condition
 
-    def skip(self, check_id: str, reason: str) -> None:
+    def skip(self, check_id: str, reason: str, *, headshot: bool = False) -> None:
         if check_id in self._seen:
             raise ValueError(f"duplicate check id in {self.scenario_id}: {check_id}")
         self._seen.add(check_id)
@@ -128,68 +130,115 @@ class Ctx:
                 layer=self.layer,
                 status="skip",
                 detail=reason,
+                headshot=headshot,
             )
         )
 
-    def eq(self, check_id: str, actual: Any, expected: Any, *, critical: bool = False) -> bool:
+    def eq(
+        self,
+        check_id: str,
+        actual: Any,
+        expected: Any,
+        *,
+        critical: bool = False,
+        headshot: bool = False,
+    ) -> bool:
         return self.check(
             check_id,
             actual == expected,
             f"expected {expected!r}, got {actual!r}",
             critical=critical,
+            headshot=headshot,
         )
 
-    def ne(self, check_id: str, actual: Any, unexpected: Any) -> bool:
+    def ne(self, check_id: str, actual: Any, unexpected: Any, *, headshot: bool = False) -> bool:
         return self.check(
-            check_id, actual != unexpected, f"did not expect {unexpected!r}"
+            check_id,
+            actual != unexpected,
+            f"did not expect {unexpected!r}",
+            headshot=headshot,
         )
 
-    def ok(self, check_id: str, result: Result, *, critical: bool = False) -> bool:
+    def ok(
+        self,
+        check_id: str,
+        result: Result,
+        *,
+        critical: bool = False,
+        headshot: bool = False,
+    ) -> bool:
         return self.check(
             check_id,
             result.code == 0,
             f"{fmt(result)}: expected exit 0, got {result.code}"
             + (f" (timeout)" if result.timed_out else ""),
             critical=critical,
+            headshot=headshot,
         )
 
-    def bad(self, check_id: str, result: Result, *, critical: bool = False) -> bool:
+    def bad(
+        self,
+        check_id: str,
+        result: Result,
+        *,
+        critical: bool = False,
+        headshot: bool = False,
+    ) -> bool:
         return self.check(
             check_id,
             result.code != 0,
             f"{fmt(result)}: expected non-zero exit, got 0",
             critical=critical,
+            headshot=headshot,
         )
 
-    def contains(self, check_id: str, text: str, needle: str) -> bool:
+    def contains(
+        self, check_id: str, text: str, needle: str, *, headshot: bool = False
+    ) -> bool:
         return self.check(
-            check_id, needle in text, f"output does not contain {needle!r}: {text[:300]!r}"
+            check_id,
+            needle in text,
+            f"output does not contain {needle!r}: {text[:300]!r}",
+            headshot=headshot,
         )
 
-    def not_contains(self, check_id: str, text: str, needle: str) -> bool:
+    def not_contains(
+        self, check_id: str, text: str, needle: str, *, headshot: bool = False
+    ) -> bool:
         return self.check(
             check_id,
             needle not in text,
             f"output unexpectedly contains {needle!r}: {text[:300]!r}",
+            headshot=headshot,
         )
 
-    def file(self, check_id: str, path: Path, expected: bytes | str) -> bool:
+    def file(
+        self, check_id: str, path: Path, expected: bytes | str, *, headshot: bool = False
+    ) -> bool:
         want = expected.encode() if isinstance(expected, str) else expected
         try:
             got = Path(path).read_bytes()
         except OSError as error:
-            return self.check(check_id, False, f"cannot read {path}: {error}")
+            return self.check(check_id, False, f"cannot read {path}: {error}", headshot=headshot)
         return self.check(
             check_id,
             got == want,
             f"{path}: expected {want[:120]!r}, got {got[:120]!r}",
+            headshot=headshot,
         )
 
-    def missing(self, check_id: str, path: Path) -> bool:
-        return self.check(check_id, not Path(path).exists(), f"{path} unexpectedly exists")
+    def missing(self, check_id: str, path: Path, *, headshot: bool = False) -> bool:
+        return self.check(
+            check_id,
+            not Path(path).exists(),
+            f"{path} unexpectedly exists",
+            headshot=headshot,
+        )
 
-    def exists(self, check_id: str, path: Path) -> bool:
-        return self.check(check_id, Path(path).exists(), f"{path} is missing")
+    def exists(self, check_id: str, path: Path, *, headshot: bool = False) -> bool:
+        return self.check(
+            check_id, Path(path).exists(), f"{path} is missing", headshot=headshot
+        )
 
     # ------------------------------------------------------------ diagnostics
     def _save_diagnostic(self, check_id: str, detail: str) -> None:
