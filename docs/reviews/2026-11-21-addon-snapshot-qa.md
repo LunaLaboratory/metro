@@ -129,6 +129,9 @@
 | M-8 | addon の読み取りは live worktree で snapshot 分離なし | Medium（設計） | 外部変更が見える。line pin は commit 先だけ | snapshot read API を追加するか、「live + line pin」を仕様として明記 |
 | M-9 | addon に汎用 ref 書き込み API がない | Low（設計） | `repo.commit` 以外は ref を書けない | セキュリティ上は意図どおり。必要になったら capability と監査を設計 |
 | M-10 | addon は OS sandbox ではない | Low（設計） | 同一ユーザー権限で動く。API 境界のみ | 信頼できる addon のみ実行する運用を明記。必要なら container / namespace |
+| M-11 | Object format migration が object を書き換えない | Medium | `migrate_format` は config の版だけ更新。既存 object は v1 のまま | 既存 ID は安定。将来 encoding を変える場合は旧 reader 維持か、ref / index / tag / tombstone を含む原子的な ID 移行が必要 |
+| M-12 | ref は型を持たない | Low | `line_head` は任意の ObjectId を返し、commit 型は fsck / 呼び出し側が検査 | ref 形式に kind を足すか、読み取り時に commit 型を必須検査する |
+| M-13 | ObjectId に repo / line の salt がない | Low（設計） | 同一内容は別 repo / line でも同じ ID | 重複排除の利点。相関性を避ける要件が出たら salt / namespace を別途設計 |
 
 ### M-1 / M-2 の補足
 
@@ -165,6 +168,89 @@ revision を root に含めないと、`repo.blob` の実行中に GC がその 
 4. **M-5 / M-7**: chunk 閾値変更の影響（ObjectId / format / cache）を評価
 5. **M-8**: addon の読み取りを live とするか snapshot とするかを仕様で明文化
 
-## 5. 変更履歴
+## 5. 設計レビュー Q1: Snapshot / Patch
+
+ユーザー評価（2026-11-21）:
+
+| 項目 | 評価 | コメント |
+|---|---|---|
+| Snapshot中心 | 適切 | 履歴の正を一本化できる |
+| Content-addressed | 適切 | 重複排除と不変性に優れる |
+| FastCDC | 適切 | 大容量ファイルの部分共有に有効 |
+| Diff cache | 適切 | 非権威キャッシュとして合理的 |
+| GC設計 | 適切 | 到達可能性の管理が単純 |
+| Object format migration | 要確認 | 既存 ObjectId との互換性が重要 |
+
+決定: **A（Snapshot中心）を維持**。Patch は表示・転送・キャッシュの派生物に限定し、
+履歴の正にはしない。B / C は採用しない。
+
+## 6. 設計レビュー Q2: Commit / Line の参照構造
+
+比較案:
+
+- A. Commit参照型: Line → Commit → Tree
+- B. Tree参照型: Line → Tree（履歴は別管理）
+- C. 複合型: Line → Commit + Tree
+
+ユーザー推奨は A（親子関係・履歴・merge base・メタデータの一貫性）。
+
+### 現在の Metro は A（Commit参照型）
+
+事実確認:
+
+- `Ref { head: ObjectId, generation: u64 }` は **commit ID** を保持する
+  （`crates/metro-core/src/refs.rs`）
+- `commit_with_tx` は新しい commit を作り、その commit ID を
+  `write_ref_update_tx` で line ref に書く
+- commit が `tree: ObjectId` を持ち、tree は commit からのみ辿る
+- `line.toml` の `parent` は fork 元の **commit ID**
+- tag ref の head、tombstone の head、sideline の head も commit ID
+- `MountEntry.head` は nested line の head（commit ID）
+- `repo.lines` の `head`、`repo.head`、`repo.show` の revision も commit ID
+- `log` は commit の `parents` を辿る
+- tree を直接指す永続 ref は存在しない（pin は commit / tree / blob / chunklist を
+  型付きで保持できるが、line head ではない）
+
+したがって「Line / Sideline の Head は Tree を指す」という以前の説明は誤り。
+**Line / Sideline / tag / tombstone / mount はすべて Commit を指す**。
+
+## 7. ObjectId の仕様（レビュー）
+
+`crates/metro-format/src/lib.rs` の実装:
+
+```text
+ObjectId = BLAKE3-256(
+    MAGIC "METROOBJ\0" (9 bytes)
+  || object_type (1 byte: commit=1, tree=2, blob=3, chunklist=5)
+  || format_version (1 byte)
+  || payload_len (u32 LE, 4 bytes)
+  || payload
+)
+```
+
+- **Object Type はハッシュ入力に含まれる**。同じ payload でも blob と tree は別 ID
+- **format version も含まれる**。v1 と v2 で同じ payload でも別 ID
+- payload 長も含まれるため、長さの異なる object は明確に分離される
+- `hash_blob_stream` も同じ header を hash する
+- 表示は `b3:<64 hex>`（`ObjectId::from_hex` は `b3:` 省略も受理）
+- ObjectId に repo / line の salt はない（同一内容は共有される）
+
+### Object format migration
+
+- 現在の `migrate_format` は **`config.toml` の format_version を v2 に上げるだけ**で、
+  既存 object を再エンコードしない
+- 既存の v1 object は v1 のまま読め、**ObjectId も変わらない**
+- 新しい書き込みは、必要な場合だけ v2 を使う
+  - Mount / ChunkList を含む tree
+  - ChunkList
+  - 署名付き commit
+- したがって v0.1 → v0.2 の移行で既存 ID は安定
+- 将来、同じ意味の object を別 encoding で書き直すと **ID が変わる**。
+  その場合は旧 reader を残すか、ref / index / tag / tombstone を含む
+  ID 移行を原子的に行う必要がある（未実装）
+
+## 8. 変更履歴
 
 - 2026-11-21: 初版。Q&A、訂正、弱点 M-1〜M-10、優先アクションを記録。
+- 2026-11-21: 設計レビュー Q1（Snapshot/Patch）と Q2（Commit/Line）、ObjectId 仕様、
+  format migration の確認結果、弱点 M-11〜M-13 を追記。
