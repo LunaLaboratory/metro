@@ -154,6 +154,7 @@ const REPO_ALLOW: &[&str] = &[
     "remotes.toml",
     "merge.toml",
     "audit/",
+    "addons/",
     "packages/",
     "cache/addons/",
     "keys/",

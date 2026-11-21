@@ -96,6 +96,9 @@ pub struct InstalledPackage {
     pub version: String,
     /// BLAKE3 digest of the canonical tar body, lowercase hex.
     pub digest: String,
+    /// BLAKE3 digest of the whole `.maps` archive (D31 allowlist key).
+    #[serde(default)]
+    pub archive_digest: String,
     pub key_id: String,
     /// Ed25519 signature over `signing_message`, lowercase hex.
     pub signature: String,
@@ -176,6 +179,9 @@ impl PackageRegistry {
                 )));
             }
             parse_hex::<32>(&entry.digest, "digest")?;
+            if !entry.archive_digest.is_empty() {
+                parse_hex::<32>(&entry.archive_digest, "archive digest")?;
+            }
             parse_hex::<8>(&entry.key_id, "key id")?;
             parse_hex::<64>(&entry.signature, "signature")?;
             for (dependency, requirement) in &entry.dependencies {
@@ -886,6 +892,7 @@ impl PackageManager {
         let entry = InstalledPackage {
             version: version.clone(),
             digest: check.digest_hex.clone(),
+            archive_digest: blake3::hash(&bytes).to_hex().to_string(),
             key_id: key.id.clone(),
             signature: hex_bytes(&check.signature.signature),
             owner: key.owner.clone(),

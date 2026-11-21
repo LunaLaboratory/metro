@@ -6,6 +6,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod addon;
 pub mod addon_api;
+pub mod addon_apply;
 pub mod addon_cache;
 pub mod addon_grant;
 pub mod addon_index;
@@ -20,6 +21,7 @@ pub mod fsck;
 pub mod index;
 pub mod line;
 pub mod merge;
+pub mod official;
 pub mod package;
 pub mod pin;
 pub mod reachability;
@@ -38,6 +40,7 @@ pub use addon::{
     AddonCommand, AddonError, AddonOutcome, MethodError, MethodHandler, SessionOptions,
 };
 pub use addon_api::{AddonApi, ApiError};
+pub use addon_apply::{apply, rollback, ApplyContext, ApplyResult, APPLY_TIMEOUT_SECS};
 pub use addon_cache::{AddonCache, CacheMetadata, CachedAddon, CachedAddonView};
 pub use addon_grant::{Capability, GrantEntry, GrantIdentity, GrantState, GrantStore, Grants};
 pub use addon_index::{AddonIndex, GlobalIndex, HostTrust, IndexError};
@@ -50,6 +53,10 @@ pub use index::{Index, IndexEntry};
 pub use line::{LineMeta, LineStore};
 pub use metro_storage::profile;
 pub use metro_storage::Durability;
+pub use official::{
+    official_allowlist, official_key_map, official_keys, verify_official, OfficialAllowlist,
+    OfficialKey, OfficialKeyStatus, OfficialStatus,
+};
 pub use package::{
     BuiltPackage, ExtractedPackage, InstallOptions, InstallOutcome, InstalledPackage,
     InstalledPackageRecord, InstalledPackageView, PackageManager, PackageRegistry,

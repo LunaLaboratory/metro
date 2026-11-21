@@ -2,7 +2,7 @@
 
 - 版: 1.0
 
-- 状態: **A1 実装済み（2026-11-21）。A2 / A3 は実装中**
+- 状態: **A1 / A2 実装済み（2026-11-21）。A3 は実装済み・D31 official native の再承認待ち**
 - 関連: `VRW.md` §7、`VRW-API.md`、`OFFICIAL-TRUST.md`、`METRO-API-V2.md`、`PACKAGE.md`
 - 目的: `manifest = 2` / `api = 2` の schema、grant、CLI UX、`repo.apply` を実装可能な粒度で固定する。
 

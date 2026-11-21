@@ -1,6 +1,6 @@
 # package / addon 仕様（D23 決定済み）
 
-- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）・A1（manifest=2 / capability / grant）は実装済み。P4 の cache / index / reflash 配線も実装済み（HTTP fetch は無効化）。daemon・自動実行・書き込み API は D25 により v0.4 へ延期。D30–D33（unsafe / official native / capability / `metro-vrw`）は仕様決定済み・A2 / A3 実装中**
+- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）・A1（manifest=2 / capability / grant）・A2（repo.apply / rollback）・A3（repo.commit official / line pin）は実装済み。P4 の cache / index / reflash 配線も実装済み（HTTP fetch は無効化）。daemon・自動実行・書き込み API は D25 により v0.4 へ延期。D30–D33（unsafe / official native / capability / `metro-vrw`）は実装済み、D31 は再承認待ち**
 - 日付: 2026-11-16
 - 関連: `DECISIONS.md` D23 / `V0.2.5-SIGNING.md` / `REMOTE.md`
 

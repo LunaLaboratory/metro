@@ -1622,6 +1622,134 @@ fn config_get_and_set_durability_mode() {
 }
 
 #[test]
+fn addon_v2_repo_apply_and_rollback() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+    let generated = metro_env(&dir, &["key", "generate"], &envs);
+    let id = stdout(&generated)
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .strip_prefix("key ")
+        .unwrap()
+        .to_owned();
+    assert!(
+        metro_env(&dir, &["key", "trust", &id, "--owner", "alice"], &envs)
+            .status
+            .success()
+    );
+    fs::write(dir.path().join("base.txt"), b"base\n").unwrap();
+    assert!(metro(&dir, &["add", "base.txt"]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "base"]).status.success());
+
+    let source = dir.path().join("apply-addon");
+    fs::create_dir_all(source.join("bin")).unwrap();
+    fs::write(
+        source.join("metro.toml"),
+        "manifest = 2\n[package]\nname = \"apply-addon\"\nversion = \"1.0.0\"\n[package.compat]\nmetro = \">=0.1.0,<1.0.0\"\n[addon]\napi = 2\nruntime = \"node\"\n[addon.capabilities]\nallow = [\"worktree.write\", \"repo.stage\"]\n[addon.entry]\nany = \"bin/addon.js\"\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("bin/addon.js"),
+        r#"
+const fs = require("node:fs");
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+rl.on("line", (line) => {
+  if (line === "") return;
+  const message = JSON.parse(line);
+  if (message.type === "request" && message.method === "addon.run") {
+    send({ type: "notification", method: "addon.progress", params: { phase: "started" } });
+    fs.writeFileSync(process.env.METRO_ADDON_STAGING + "/new.txt", "hello\n");
+    send({ type: "request", id: "a-1", method: "repo.apply", params: {
+      changes: [{ op: "put", path: "new.txt", staging: "new.txt" }],
+      stage: true,
+    } });
+    return;
+  }
+  if (message.type === "response" && message.id === "a-1") {
+    send({ type: "response", id: "m-1", result: {
+      ok: true,
+      txid: message.result.txid,
+      changed: message.result.changed,
+      staged: message.result.staged,
+    } });
+    return;
+  }
+  if (message.type === "error" && message.id === "a-1") {
+    send({ type: "error", id: "m-1", error: message.error });
+    return;
+  }
+  if (message.type === "notification" && message.method === "addon.shutdown") process.exit(0);
+});
+"#,
+    )
+    .unwrap();
+    let archive = dir.path().join("apply-addon.maps");
+    assert!(metro_env(
+        &dir,
+        &[
+            "addon",
+            "build",
+            "apply-addon",
+            "--key",
+            &id,
+            "--out",
+            archive.to_str().unwrap()
+        ],
+        &envs
+    )
+    .status
+    .success());
+    assert!(
+        metro_env(
+            &dir,
+            &[
+                "addon",
+                "install",
+                archive.to_str().unwrap(),
+                "--grant",
+                "worktree.write,repo.stage"
+            ],
+            &envs
+        )
+        .status
+        .success(),
+        "install failed"
+    );
+
+    let ran = metro_env(&dir, &["addon", "run", "apply-addon", "--json"], &envs);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let body = stdout(&ran);
+    assert!(body.contains("\"ok\":true"), "{body}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("new.txt")).unwrap(),
+        "hello\n"
+    );
+    let status = stdout(&metro(&dir, &["status", "--json"]));
+    assert!(status.contains("\"path\":\"new.txt\""), "{status}");
+    assert!(status.contains("\"status\":\"added\""), "{status}");
+    let txid = body
+        .split("\"txid\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_owned();
+
+    let rolled = metro(&dir, &["addon", "apply", "--rollback", &txid]);
+    assert!(rolled.status.success(), "{}", stderr(&rolled));
+    assert!(!dir.path().join("new.txt").exists());
+}
+
+#[test]
 fn addon_v2_capabilities_require_a_matching_grant() {
     if Command::new("node").arg("--version").output().is_err() {
         return;

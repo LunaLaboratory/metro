@@ -1,0 +1,351 @@
+//! Official key set and official native profile (D31 / OFFICIAL-TRUST.md).
+//!
+//! The official key set and digest allowlist are compiled into the binary and
+//! updated at release time; metro never fetches them over the network. A
+//! debug/test build may replace the key set with `METRO_OFFICIAL_KEYS`, a path
+//! to a small TOML file. Release builds ignore that variable.
+//!
+//! `official = true` in a manifest is only a claim. The profile is verified
+//! against this module before `repo.commit` can be granted.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Deserialize;
+
+const ALLOWLIST_TOML: &str = include_str!("official_allowlist.toml");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfficialKeyStatus {
+    Active,
+    Retired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfficialKey {
+    pub key_id: [u8; 8],
+    pub public_key: [u8; 32],
+    pub not_before: i64,
+    pub not_after: Option<i64>,
+    pub status: OfficialKeyStatus,
+}
+
+impl OfficialKey {
+    pub fn key_id_hex(&self) -> String {
+        hex(&self.key_id)
+    }
+
+    pub fn public_key_hex(&self) -> String {
+        hex(&self.public_key)
+    }
+
+    pub fn usable_at(&self, now: i64) -> bool {
+        self.status == OfficialKeyStatus::Active
+            && now >= self.not_before
+            && self.not_after.map(|end| now < end).unwrap_or(true)
+    }
+}
+
+/// Release key set. Empty until the first official release keys exist; fail
+/// closed means no addon is official until then.
+pub const OFFICIAL_KEYS: &[OfficialKey] = &[];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfficialAddon {
+    pub name: String,
+    pub version: String,
+    pub digest: String,
+    pub platforms: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OfficialAllowlist {
+    pub version: u32,
+    pub addons: Vec<OfficialAddon>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfficialStatus {
+    /// `builtin` or `override`.
+    pub source: &'static str,
+    pub key_found: bool,
+    pub key_usable: bool,
+    pub digest_allowed: bool,
+    pub platform_covered: bool,
+    pub issues: Vec<String>,
+}
+
+impl OfficialStatus {
+    pub fn official(&self) -> bool {
+        self.key_found && self.key_usable && self.digest_allowed && self.platform_covered
+    }
+}
+
+/// Verify the official native profile for one installed/cached package.
+///
+/// `key_id_hex` is the package signer; `archive_digest` is the whole `.maps`
+/// BLAKE3 digest; `platform` is the host platform key.
+pub fn verify_official(
+    name: &str,
+    version: &str,
+    key_id_hex: &str,
+    archive_digest: &str,
+    platform: &str,
+) -> OfficialStatus {
+    let keys = active_key_set();
+    let allowlist = match load_allowlist() {
+        Ok(allowlist) => allowlist,
+        Err(error) => {
+            return OfficialStatus {
+                source: keys.source,
+                key_found: false,
+                key_usable: false,
+                digest_allowed: false,
+                platform_covered: false,
+                issues: vec![format!("official allowlist: {error}")],
+            }
+        }
+    };
+    let mut issues = Vec::new();
+    let key = keys.keys.iter().find(|key| key.key_id_hex() == key_id_hex);
+    let now = now_seconds();
+    let key_usable = key.map(|key| key.usable_at(now)).unwrap_or(false);
+    if key.is_none() {
+        issues.push("signer is not in the official key set".to_owned());
+    } else if !key_usable {
+        issues.push("official key is retired or outside its validity window".to_owned());
+    }
+    let entry = allowlist.addons.iter().find(|entry| {
+        entry.name == name && entry.version == version && entry.digest == archive_digest
+    });
+    let digest_allowed = entry.is_some();
+    if !digest_allowed {
+        issues.push("archive digest is not in the official allowlist".to_owned());
+    }
+    let platform_covered = entry
+        .map(|entry| entry.platforms.iter().any(|item| item == platform))
+        .unwrap_or(false);
+    if !platform_covered {
+        issues.push(format!("official allowlist does not cover {platform}"));
+    }
+    OfficialStatus {
+        source: keys.source,
+        key_found: key.is_some(),
+        key_usable,
+        digest_allowed,
+        platform_covered,
+        issues,
+    }
+}
+
+struct KeySet {
+    source: &'static str,
+    keys: Vec<OfficialKey>,
+}
+
+fn active_key_set() -> KeySet {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("METRO_OFFICIAL_KEYS") {
+        match load_key_override(Path::new(&path)) {
+            Ok(keys) => {
+                return KeySet {
+                    source: "override",
+                    keys,
+                }
+            }
+            Err(_) => {
+                return KeySet {
+                    source: "override",
+                    keys: Vec::new(),
+                }
+            }
+        }
+    }
+    KeySet {
+        source: "builtin",
+        keys: OFFICIAL_KEYS.to_vec(),
+    }
+}
+
+#[derive(Deserialize)]
+struct KeysFile {
+    #[serde(default)]
+    keys: Vec<KeyRecord>,
+}
+
+#[derive(Deserialize)]
+struct KeyRecord {
+    key_id: String,
+    public_key: String,
+    #[serde(default)]
+    not_before: i64,
+    #[serde(default)]
+    not_after: Option<i64>,
+    #[serde(default = "default_active")]
+    status: String,
+}
+
+fn default_active() -> String {
+    "active".to_owned()
+}
+
+fn load_key_override(path: &Path) -> Result<Vec<OfficialKey>, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let file: KeysFile = toml::from_str(&text).map_err(|error| error.to_string())?;
+    file.keys
+        .into_iter()
+        .map(|record| {
+            let key_id = parse_hex::<8>(&record.key_id, "key_id")?;
+            let public_key = parse_hex::<32>(&record.public_key, "public_key")?;
+            let status = match record.status.as_str() {
+                "active" => OfficialKeyStatus::Active,
+                "retired" => OfficialKeyStatus::Retired,
+                other => return Err(format!("unknown key status: {other}")),
+            };
+            Ok(OfficialKey {
+                key_id,
+                public_key,
+                not_before: record.not_before,
+                not_after: record.not_after,
+                status,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct AllowlistFile {
+    version: u32,
+    #[serde(default)]
+    addons: Vec<AllowRecord>,
+}
+
+#[derive(Deserialize)]
+struct AllowRecord {
+    name: String,
+    version: String,
+    digest: String,
+    #[serde(default)]
+    platforms: Vec<String>,
+}
+
+fn load_allowlist() -> Result<OfficialAllowlist, String> {
+    let file: AllowlistFile = toml::from_str(ALLOWLIST_TOML).map_err(|error| error.to_string())?;
+    if file.version != 1 {
+        return Err(format!("unsupported allowlist version {}", file.version));
+    }
+    let addons = file
+        .addons
+        .into_iter()
+        .map(|record| {
+            parse_hex::<32>(&record.digest, "digest")?;
+            Ok(OfficialAddon {
+                name: record.name,
+                version: record.version,
+                digest: record.digest,
+                platforms: record.platforms,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(OfficialAllowlist {
+        version: file.version,
+        addons,
+    })
+}
+
+pub fn official_allowlist() -> Result<OfficialAllowlist, String> {
+    load_allowlist()
+}
+
+pub fn official_keys() -> (Vec<OfficialKey>, &'static str) {
+    let set = active_key_set();
+    (set.keys, set.source)
+}
+
+/// Map of key id -> key, for CLI display.
+pub fn official_key_map() -> BTreeMap<String, OfficialKey> {
+    let (keys, _) = official_keys();
+    keys.into_iter()
+        .map(|key| (key.key_id_hex(), key))
+        .collect()
+}
+
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn parse_hex<const N: usize>(value: &str, what: &str) -> Result<[u8; N], String> {
+    if value.len() != N * 2 {
+        return Err(format!("{what} must be {} hex characters", N * 2));
+    }
+    let mut out = [0u8; N];
+    for (index, byte) in out.iter_mut().enumerate() {
+        let pair = &value[index * 2..index * 2 + 2];
+        if !pair
+            .bytes()
+            .all(|item| item.is_ascii_hexdigit() && !item.is_ascii_uppercase())
+        {
+            return Err(format!("{what} must be lowercase hex"));
+        }
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| format!("{what} is not hex"))?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_release_set_fails_closed() {
+        let status = verify_official(
+            "official-tool",
+            "1.2.3",
+            "0123456789abcdef",
+            &"a".repeat(64),
+            "linux-x86_64",
+        );
+        assert!(!status.official());
+        assert!(!status.key_found);
+        assert!(!status.digest_allowed);
+    }
+
+    #[test]
+    fn allowlist_parses() {
+        let allowlist = official_allowlist().unwrap();
+        assert_eq!(allowlist.version, 1);
+    }
+
+    #[test]
+    fn key_validity_window_and_retirement() {
+        let key = OfficialKey {
+            key_id: [1; 8],
+            public_key: [2; 32],
+            not_before: 100,
+            not_after: Some(200),
+            status: OfficialKeyStatus::Active,
+        };
+        assert!(!key.usable_at(99));
+        assert!(key.usable_at(100));
+        assert!(key.usable_at(199));
+        assert!(!key.usable_at(200));
+        let retired = OfficialKey {
+            status: OfficialKeyStatus::Retired,
+            ..key.clone()
+        };
+        assert!(!retired.usable_at(150));
+        assert_eq!(key.key_id_hex(), "0101010101010101");
+    }
+}

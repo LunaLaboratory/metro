@@ -415,3 +415,22 @@ metro addon revoke <name> [--capability <name>]
 - 実行時は `METRO_ADDON_API` / `METRO_ADDON_CAPABILITIES` / `METRO_ADDON_STAGING` を渡す。
   `api = 2` の read は暗黙に許可。write は grant された capability のみ。
 - `repo.commit` は official native profile（D31）実装まで grant を拒否する。
+
+### 11.2 `repo.apply` / rollback（D32 A2–A3）
+
+```text
+metro addon apply --rollback <txid>
+```
+
+- `repo.apply` は `changes`（put / delete / rename）、`stage`、`commit` を 1 要求で適用する。
+  capability は put/rename=`worktree.write`、delete=`worktree.delete`、stage=`repo.stage`、
+  commit=`repo.commit`。1 つでも未 grant なら全体を拒否する。
+- 対象 path に unstaged / untracked があれば全体を拒否（`WORKTREE_DIRTY`）。
+- 旧内容を `.metro/addons/apply/<txid>/backup/` に退避し、marker を先に書く。
+  crash 後は `addon apply --rollback <txid>` で worktree を復元できる。
+- staging は addon の private dir。symlink / 特殊 file / 64 MiB per file / 256 MiB per request /
+  traversal を拒否する。`repo.apply` の host 上限は 300 秒。
+- `repo.commit` は official native（`addon.native.official = true`、official key set、
+  archive digest allowlist、platform entry）を満たす場合だけ grant できる。
+  run 時は line を pin し、commit は pin line にのみ行う。
+- `metro official list|allowlist|verify <file.maps>` で official key / allowlist を確認できる。

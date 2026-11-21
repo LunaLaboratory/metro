@@ -9,9 +9,13 @@ use std::time::Duration;
 
 use metro_core::addon::{self, AddonCommand, MethodError, MethodHandler, SessionOptions};
 use metro_core::addon_api::AddonApi;
+use metro_core::addon_apply::{self, ApplyContext};
 use metro_core::addon_grant::{self, Capability, GrantIdentity, GrantState, GrantStore};
 use metro_core::addon_index::{
     device_official_cache_dir, fetch_reflash, plan_reflash_in, DisabledFetcher, FetchedAddon,
+};
+use metro_core::official::{
+    official_allowlist, official_keys, verify_official, OfficialStatus,
 };
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
@@ -85,6 +89,7 @@ commands:
   addon install <file> [--update] [--force] [--grant <caps> | --no-grant]
   addon grant <name> --capabilities <list>
   addon revoke <name> [--capability <name>]
+  addon apply --rollback <txid>
   addon list [--all] [--json]
   addon show <name>
   addon verify <name|file>
@@ -92,6 +97,9 @@ commands:
   addon run <name> [-- <args>...]
   addon cache list | load <file> | unload <name[@version]|digest> | prune [--max-mib N] | clear
   addon cache reflash <name[@version|@latest]>
+  official list [--json]
+  official allowlist [--json]
+  official verify <file.maps> [--json]
   migrate";
 
 fn main() -> ExitCode {
@@ -300,6 +308,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "gc" => cmd_gc(&global, rest),
         "key" => cmd_key(&global, rest),
         "addon" => cmd_addon(&global, rest),
+        "official" => cmd_official(&global, rest),
         "verify" => cmd_verify(&global, rest),
         "merge" => cmd_merge(&global, rest),
         "view" => cmd_view(&global, rest),
@@ -1326,6 +1335,12 @@ struct AddonPermissions<'a> {
     repo_read: bool,
     worktree_read: bool,
     capabilities: BTreeSet<Capability>,
+    apply_repo: Option<&'a Repository>,
+    line_id: LineId,
+    staging: Option<PathBuf>,
+    addon_name: String,
+    addon_version: String,
+    addon_digest: String,
 }
 
 fn apply_capabilities(params: &serde_json::Value) -> BTreeSet<Capability> {
@@ -1373,6 +1388,27 @@ impl MethodHandler for AddonPermissions<'_> {
                             ));
                         }
                     }
+                    if let (Some(repo), Some(staging)) = (self.apply_repo, self.staging.as_deref())
+                    {
+                        let context = ApplyContext {
+                            repo,
+                            line_id: self.line_id,
+                            staging,
+                            capabilities: &self.capabilities,
+                            addon_name: &self.addon_name,
+                            addon_version: &self.addon_version,
+                            addon_digest: &self.addon_digest,
+                        };
+                        return addon_apply::apply(&context, params).map_err(|error| MethodError {
+                            code: error.code,
+                            message: error.message,
+                            data: error.data,
+                        });
+                    }
+                    return Err(MethodError::new(
+                        "METHOD_NOT_FOUND",
+                        "repo.apply is not available in this session",
+                    ));
                 }
                 _ => {
                     return Err(MethodError::new(
@@ -1482,6 +1518,195 @@ fn write_grant_audit(repo: &Repository, action: &str, name: &str) {
     );
 }
 
+fn cmd_official(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let action = args
+        .first()
+        .ok_or_else(|| usage("official requires list | allowlist | verify"))?;
+    let rest = &args[1..];
+    match action.as_str() {
+        "list" | "ls" => cmd_official_list(global, rest),
+        "allowlist" => cmd_official_allowlist(global, rest),
+        "verify" => cmd_official_verify(global, rest),
+        other => Err(usage(format!("unknown official action: {other}"))),
+    }
+}
+
+fn cmd_official_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value => return Err(usage(format!("unknown official list option: {value}"))),
+        }
+    }
+    let (keys, source) = official_keys();
+    if json {
+        let items: Vec<String> = keys
+            .iter()
+            .map(|key| {
+                format!(
+                    "{{\"key_id\":{},\"status\":{},\"not_before\":{},\"not_after\":{}}}",
+                    json_string(&key.key_id_hex()),
+                    json_string(match key.status {
+                        metro_core::OfficialKeyStatus::Active => "active",
+                        metro_core::OfficialKeyStatus::Retired => "retired",
+                    }),
+                    key.not_before,
+                    key.not_after
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "null".to_owned())
+                )
+            })
+            .collect();
+        println!(
+            "{{\"source\":{},\"keys\":[{}]}}",
+            json_string(source),
+            items.join(",")
+        );
+    } else {
+        println!("official key set ({source})");
+        for key in keys {
+            println!(
+                "  {}  {}  not_before={} not_after={}",
+                key.key_id_hex(),
+                match key.status {
+                    metro_core::OfficialKeyStatus::Active => "active",
+                    metro_core::OfficialKeyStatus::Retired => "retired",
+                },
+                key.not_before,
+                key.not_after
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "-".to_owned())
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_official_allowlist(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value => return Err(usage(format!("unknown official allowlist option: {value}"))),
+        }
+    }
+    let allowlist = official_allowlist().map_err(CliError::Addon)?;
+    if json {
+        let items: Vec<String> = allowlist
+            .addons
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{{\"name\":{},\"version\":{},\"digest\":{},\"platforms\":[{}]}}",
+                    json_string(&entry.name),
+                    json_string(&entry.version),
+                    json_string(&entry.digest),
+                    entry
+                        .platforms
+                        .iter()
+                        .map(|platform| json_string(platform))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })
+            .collect();
+        println!("{{\"addons\":[{}]}}", items.join(","));
+    } else if allowlist.addons.is_empty() {
+        println!("official allowlist is empty");
+    } else {
+        for entry in allowlist.addons {
+            println!(
+                "{} {} {} {}",
+                entry.name,
+                entry.version,
+                entry.digest,
+                entry.platforms.join(",")
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_official_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut path: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown official verify option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("official verify takes one .maps file"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("official verify <file.maps>"))?;
+    require_maps_archive(&path, "official verify")?;
+    let bytes =
+        std::fs::read(&path).map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    let package = metro_package::PackageReader::read(&bytes)
+        .map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    let addon = package
+        .manifest
+        .addon
+        .as_ref()
+        .ok_or_else(|| usage(format!("{path} is a data package, not an addon")))?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    let key_id = hex_lower(&package.signature.key_id);
+    let status = official_status(
+        &package.manifest.package.name,
+        &package.manifest.package.version,
+        &key_id,
+        addon,
+        &digest,
+    );
+    if json {
+        println!(
+            "{{\"official\":{{\"official\":{},\"source\":{},\"key_found\":{},\"key_usable\":{},\"digest_allowed\":{},\"platform_covered\":{},\"platform\":{},\"issues\":[{}]}}}}",
+            status.official(),
+            json_string(status.source),
+            status.key_found,
+            status.key_usable,
+            status.digest_allowed,
+            status.platform_covered,
+            json_string(addon_platform()),
+            status
+                .issues
+                .iter()
+                .map(|issue| json_string(issue))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    } else {
+        println!(
+            "official {} ({})",
+            if status.official() { "yes" } else { "no" },
+            status.source
+        );
+        println!("  key found {}", status.key_found);
+        println!("  key usable {}", status.key_usable);
+        println!("  digest allowed {}", status.digest_allowed);
+        println!(
+            "  platform {} {}",
+            addon_platform(),
+            status.platform_covered
+        );
+        for issue in &status.issues {
+            println!("  issue {issue}");
+        }
+    }
+    Ok(if status.official() {
+        EXIT_OK
+    } else {
+        EXIT_GENERAL
+    })
+}
+
 fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let action = args.first().ok_or_else(|| {
         usage("addon requires build | install | list | show | verify | remove | run | cache")
@@ -1492,6 +1717,7 @@ fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "install" => cmd_addon_install(global, rest),
         "grant" => cmd_addon_grant(global, rest),
         "revoke" => cmd_addon_revoke(global, rest),
+        "apply" => cmd_addon_apply(global, rest),
         "list" | "ls" => cmd_addon_list(global, rest),
         "show" => cmd_addon_show(global, rest),
         "verify" => cmd_addon_verify(global, rest),
@@ -2184,9 +2410,36 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     }
     if granted.contains(&Capability::RepoCommit) {
-        return Err(usage(format!(
-            "{target_name}: repo.commit requires the official native profile, which is not available yet"
-        )));
+        if !addon.is_official() {
+            return Err(usage(format!(
+                "{target_name}: repo.commit requires addon.native.official = true"
+            )));
+        }
+        let archive_digest = if Path::new(&target).is_file() {
+            std::fs::read(&target)
+                .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+                .unwrap_or_default()
+        } else {
+            manager
+                .list()?
+                .into_iter()
+                .find(|record| record.name == target_name)
+                .map(|record| record.package.archive_digest)
+                .unwrap_or_default()
+        };
+        let status = official_status(
+            &target_name,
+            &verification.version,
+            &verification.key_id,
+            &addon,
+            &archive_digest,
+        );
+        if !status.official() {
+            return Err(usage(format!(
+                "{target_name}: repo.commit is not allowed: {}",
+                status.issues.join("; ")
+            )));
+        }
     }
 
     let package_dir_raw = package_dir.clone();
@@ -2288,6 +2541,12 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
             .iter()
             .any(|value| value == "worktree.read"),
         capabilities: granted,
+        apply_repo: Some(&repo),
+        line_id: repo.line_id(),
+        staging: staging_dir.clone(),
+        addon_name: target_name.clone(),
+        addon_version: verification.version.clone(),
+        addon_digest: verification.digest.clone(),
     };
     let outcome = addon::run_child(&command, &options, &mut handler);
     let _ = std::fs::remove_dir_all(&workdir);
@@ -2520,9 +2779,25 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
         Vec::new()
     };
     if grant_caps.contains(&Capability::RepoCommit) {
-        return Err(usage(
-            "repo.commit requires the official native profile, which is not available yet",
-        ));
+        let official = addon
+            .as_ref()
+            .filter(|addon| addon.is_official())
+            .ok_or_else(|| usage("repo.commit requires addon.native.official = true"))?;
+        let archive_digest = blake3::hash(&bytes).to_hex().to_string();
+        let key_id = hex_lower(&package.signature.key_id);
+        let status = official_status(
+            &package.manifest.package.name,
+            &package.manifest.package.version,
+            &key_id,
+            official,
+            &archive_digest,
+        );
+        if !status.official() {
+            return Err(usage(format!(
+                "repo.commit is not allowed: {}",
+                status.issues.join("; ")
+            )));
+        }
     }
 
     let repo = global.open()?;
@@ -2587,6 +2862,25 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
         );
     }
     Ok(EXIT_OK)
+}
+
+fn official_status(
+    name: &str,
+    version: &str,
+    key_id: &str,
+    addon: &metro_package::manifest::Addon,
+    archive_digest: &str,
+) -> OfficialStatus {
+    let platform = addon_platform();
+    let entry_present = addon.entry.contains_key(platform) || addon.entry.contains_key("any");
+    let mut status = verify_official(name, version, key_id, archive_digest, platform);
+    if !entry_present {
+        status.platform_covered = false;
+        status
+            .issues
+            .push(format!("package has no entry for {platform}"));
+    }
+    status
 }
 
 fn capability_description(capability: Capability) -> &'static str {
@@ -2686,16 +2980,29 @@ fn cmd_addon_grant(global: &Global, args: &[String]) -> Result<u8, CliError> {
             )));
         }
     }
-    if requested.contains(&Capability::RepoCommit) {
-        return Err(usage(
-            "repo.commit requires the official native profile, which is not available yet",
-        ));
-    }
     let record = manager
         .list()?
         .into_iter()
         .find(|record| record.name == name)
         .ok_or_else(|| usage(format!("{name} is not installed")))?;
+    if requested.contains(&Capability::RepoCommit) {
+        if !addon.is_official() {
+            return Err(usage("repo.commit requires addon.native.official = true"));
+        }
+        let status = official_status(
+            &name,
+            &record.package.version,
+            &record.package.key_id,
+            &addon,
+            &record.package.archive_digest,
+        );
+        if !status.official() {
+            return Err(usage(format!(
+                "repo.commit is not allowed: {}",
+                status.issues.join("; ")
+            )));
+        }
+    }
     let mut device = DeviceConfig::load()?;
     let device_id = device.ensure_installation_id()?;
     let identity = GrantIdentity {
@@ -2785,6 +3092,42 @@ fn cmd_addon_revoke(global: &Global, args: &[String]) -> Result<u8, CliError> {
             Some(capability) => println!("revoked {} from {name}", capability.as_str()),
             None => println!("revoked all capabilities for {name}"),
         }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut txid: Option<String> = None;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--rollback" => {
+                index += 1;
+                txid = Some(
+                    args.get(index)
+                        .ok_or_else(|| usage("--rollback requires a txid"))?
+                        .clone(),
+                );
+            }
+            value => return Err(usage(format!("unknown addon apply option: {value}"))),
+        }
+        index += 1;
+    }
+    let txid = txid.ok_or_else(|| usage("addon apply --rollback <txid>"))?;
+    let repo = global.open()?;
+    let restored = addon_apply::rollback(&repo, &txid)
+        .map_err(|error| CliError::Addon(format!("{}: {}", error.code, error.message)))?;
+    write_grant_audit(&repo, "rollback", &txid);
+    if json {
+        println!(
+            "{{\"rollback\":{{\"txid\":{},\"restored\":{}}}}}",
+            json_string(&txid),
+            restored
+        );
+    } else {
+        println!("rolled back {restored} path(s) for {txid}");
     }
     Ok(EXIT_OK)
 }

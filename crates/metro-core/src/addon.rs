@@ -385,6 +385,9 @@ fn session_loop<H: MethodHandler>(
                                             .to_owned(),
                                     ));
                                 }
+                                // METRO-API v2 §5: heartbeat activity extends the
+                                // handler deadline (host apply is capped separately).
+                                deadline = Instant::now() + options.request_timeout;
                             }
                             other => {
                                 return Err(AddonError::Protocol(format!(

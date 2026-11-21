@@ -74,6 +74,14 @@ rl.on("line", async (line) => {
           caps: process.env.METRO_ADDON_CAPABILITIES || "",
           staging: Boolean(process.env.METRO_ADDON_STAGING),
         };
+      } else if (args[0] === "apply") {
+        const fs = require("node:fs");
+        fs.writeFileSync(process.env.METRO_ADDON_STAGING + "/applied.txt", "applied\n");
+        const applied = await call("repo.apply", {
+          changes: [{ op: "put", path: "applied.txt", staging: "applied.txt" }],
+          stage: true,
+        });
+        result = { applied };
       } else if (args[0] === "guards") {
         const paths = ["../outside", "/etc/passwd", ".metro/config.toml", "src", "missing.txt", "tracked.txt"];
         const codes = {};
@@ -317,6 +325,61 @@ def build_addon_v2(repo, key, name="cap-addon"):
     archive = f"{name}.maps"
     repo.ok("addon", "build", source, "--key", key, "--out", archive)
     return archive
+
+
+@SPEC.scenario(
+    "repo-apply",
+    layer="L2",
+    weight=15,
+    description="repo.apply put+stage and addon apply --rollback",
+)
+def repo_apply(ctx):
+    if shutil.which("node") is None:
+        ctx.skip("node.available", "node is not available")
+        return
+    repo, key = setup(ctx)
+    repo.write("base.txt", "base\n")
+    repo.ok("add", "base.txt")
+    repo.ok("commit", "-m", "base")
+    repo.write(
+        "src-apply/metro.toml",
+        addon_manifest_v2("apply-addon", ("worktree.write", "repo.stage")),
+    )
+    repo.write("src-apply/addon.js", ADDON_JS)
+    repo.ok("addon", "build", "src-apply", "--key", key, "--out", "apply-addon.maps")
+    installed = repo.run(
+        "addon",
+        "install",
+        "apply-addon.maps",
+        "--grant",
+        "worktree.write,repo.stage",
+    )
+    ctx.eq("apply.install", installed.code, 0, critical=True)
+
+    ran = repo.run("addon", "run", "apply-addon", "--json", "--", "apply")
+    ctx.eq("apply.run.exit", ran.code, 0, critical=True)
+    applied = ran.json()["result"]["applied"]
+    ctx.eq("apply.changed", applied["changed"], ["applied.txt"])
+    ctx.eq("apply.staged", applied["staged"], True)
+    ctx.check(
+        "apply.file",
+        repo.path("applied.txt").read_text(encoding="utf-8") == "applied\n",
+        "applied.txt content differs",
+    )
+    status = repo.ok("status", "--json").json()
+    ctx.check(
+        "apply.status",
+        any(item["path"] == "applied.txt" and item["status"] == "added" for item in status["staged"]),
+        f"applied.txt is not staged: {status}",
+    )
+
+    rolled = repo.run("addon", "apply", "--rollback", applied["txid"])
+    ctx.eq("apply.rollback.exit", rolled.code, 0, critical=True)
+    ctx.check(
+        "apply.rollback.file",
+        not repo.path("applied.txt").exists(),
+        "rollback did not remove the added file",
+    )
 
 
 @SPEC.scenario(
