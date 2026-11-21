@@ -10,7 +10,8 @@
 sh scripts/ci.sh
 ```
 
-- 10 spec / 1,965 チェックが strict で green であること。
+- 10 spec が strict で green であること（skip は環境依存。2026-11-21 の WSL では
+  1,798 passed / 7 skipped）。
 - Node 22 以上が必要（`v0.3-addon`）。22 未満は CI が起動時に拒否する。
   2026-11-19 は Node 22.14.0 と 24.22.3 で確認済み。
 - `cargo-deny` / `cargo-audit` も green であること。
@@ -118,6 +119,11 @@ npm publish --access public
   - `0.0.0-stage` は staged publishing の placeholder として残る。`latest` は `0.1.0` なので
     通常の install には影響しない。不要なら `npm deprecate @neko-makura/metro-addon-sdk@0.0.0-stage "..."`
     で非推奨表示にできる（削除はしない）。
+- **2026-11-21 `0.2.1` 公開完了**:
+  - `latest` は `0.2.1`（`npm view @neko-makura/metro-addon-sdk version` で確認）。
+  - MetroAPI v2 の `repo.apply` / `repo.stage` / `repo.commit` と capability / staging 型、
+    `METRO_API_VERSION_MAX` を含む。`api = 2` の context テストを追加。
+  - `npm test` 49 tests / `npm pack --dry-run`（`0.2.1`、17.7 kB）を確認。
 - **staged publishing は毎回必須ではない**。`npm stage publish` を選んだ場合だけ、
   各バージョンに maintainer の approve（2FA）が必要。通常の `npm publish` は OTP で直接公開できる。
 
