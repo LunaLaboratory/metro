@@ -1,6 +1,6 @@
 # Durability unsafe 仕様（D30）
 
-- 版: 1.2
+- 版: 1.3
 
 - 状態: **実装済み（CLI / audit。2026-11-21）。100k 正式値と電源断 VM は残り**
 - 関連: `VRW.md` §6、`VRW-API.md`、`BENCHMARK.md`
@@ -197,7 +197,7 @@ metro config set durability.mode critical
 
 ---
 
-## 10. 実装状況（v1.2）
+## 10. 実装状況（v1.3）
 
 U0 として以下を実装した。
 
@@ -232,14 +232,30 @@ U0 の残りとして 2026-11-21（W5）に以下を実装した。
 
 未実装（残り）:
 
-- 100k の WSL ext4 正式比較（O0）。2026-11-21 の実行はホストの `C:` 枯渇で中断。
-  Windows NTFS の 100k も完走したが、単発・温度不一致・ホスト競合で比較不能
-  （gc が両モード critical 固定なのに 33 倍差が出るなど）。10k の完走値と
-  Windows の生データは `docs/bench/2026-11-21-w5-100k.md`。
+- Windows NTFS 100k の正式比較。単発の生値はホスト競合・温度不一致で比較不能
+  （gc が両モード critical 固定なのに 33 倍差）。再測定条件は
+  `docs/bench/2026-11-21-w5-100k.md` §6。
 - unsafe × 電源断 VM マトリクス（§9.8）。必要セットアップは同ベンチ資料 §7。
+- 100k の cold（`drop_caches` は root が必要）。
 
-10k add の参考値: critical 2.457 s / unsafe 0.648 s（約3.8倍、U0 時点）。
-詳細は `docs/bench/2026-11-20-unsafe-u0.md`。
+2026-11-21 の WSL2/ext4 100k（warm、3 反復中央値）:
+
+| 操作 | critical | unsafe |
+|---|---:|---:|
+| add（初回） | 31.770 | 4.893 |
+| commit（初回） | 0.609 | 0.251 |
+| add（全変更） | 28.688 | 5.115 |
+| commit（変更後） | 0.518 | 0.277 |
+| checkout | 2.130 | 2.106 |
+| gc --pack | 1.870 | 1.869 |
+| fsck | 2.308 | 2.237 |
+
+- write 系は unsafe で 1.9–6.5× 高速。読み取り / gc は critical 固定で差なし。
+- critical は 2026-11-15 の参考値から退行していない。
+- 詳細・反復値・環境: `docs/bench/2026-11-21-w5-100k.md`。
+
+10k add の参考値（W5 再測）: critical 2.571 s / unsafe 0.433 s（約 5.9 倍）。
+旧 U0 時点の値（2.457 / 0.648）は `docs/bench/2026-11-20-unsafe-u0.md`。
 
 ## 変更履歴
 
@@ -247,3 +263,5 @@ U0 の残りとして 2026-11-21（W5）に以下を実装した。
 - 2026-11-20: v1.1 §10 実装状況（U0）を追記。
 - 2026-11-21: v1.2 `config get|set durability.mode` と audit fsync 対応を追記。
   100k 正式値・電源断 VM は残りと明記。
+- 2026-11-21: v1.3 WSL2/ext4 100k × 3 反復を完了し、§10 に中央値を追記。
+  Windows 正式値・cold・電源断 VM は残り。
