@@ -204,6 +204,49 @@ test("unknown method after addon.run returns METHOD_NOT_FOUND and continues", as
   assert.equal(await harness.waitClose(), 0);
 });
 
+test("api 2 is accepted and exposes granted capabilities and staging", async () => {
+  const previousCaps = process.env.METRO_ADDON_CAPABILITIES;
+  const previousStaging = process.env.METRO_ADDON_STAGING;
+  process.env.METRO_ADDON_CAPABILITIES = "worktree.write,repo.stage";
+  process.env.METRO_ADDON_STAGING = "/tmp/metro-staging-test";
+
+  try {
+    let seen;
+    const harness = createHarness(async (ctx) => {
+      seen = {
+        capabilities: [...ctx.capabilities],
+        staging: ctx.staging,
+      };
+    });
+
+    harness.send({
+      type: "request",
+      id: "m-1",
+      method: "addon.run",
+      params: { api: 2, protocol: PROTOCOL, args: [] },
+    });
+
+    const started = await harness.nextFrame();
+    assert.equal(started.type, "notification");
+    assert.deepEqual(started.params, { phase: "started" });
+
+    const response = await harness.nextFrame();
+    assert.equal(response.type, "response");
+    assert.deepEqual(seen, {
+      capabilities: ["worktree.write", "repo.stage"],
+      staging: "/tmp/metro-staging-test",
+    });
+
+    harness.send(shutdownFrame());
+    assert.equal(await harness.waitClose(), 0);
+  } finally {
+    if (previousCaps === undefined) delete process.env.METRO_ADDON_CAPABILITIES;
+    else process.env.METRO_ADDON_CAPABILITIES = previousCaps;
+    if (previousStaging === undefined) delete process.env.METRO_ADDON_STAGING;
+    else process.env.METRO_ADDON_STAGING = previousStaging;
+  }
+});
+
 test("invalid addon.run params return INVALID_PARAMS without started", async () => {
   const harness = createHarness(async () => {});
 

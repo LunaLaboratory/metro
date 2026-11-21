@@ -7,6 +7,7 @@ export {
   MAX_OUTSTANDING_REQUESTS,
   MAX_QUEUE_FRAMES,
   METRO_API_VERSION,
+  METRO_API_VERSION_MAX,
   TIMETABLE_VERSION,
 } from "./protocol.js";
 export type { JsonObject, JsonValue } from "./json.js";
