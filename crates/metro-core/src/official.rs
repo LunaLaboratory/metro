@@ -9,6 +9,7 @@
 //! against this module before `repo.commit` can be granted.
 
 use std::collections::BTreeMap;
+#[cfg(debug_assertions)]
 use std::path::Path;
 
 use serde::Deserialize;
@@ -167,12 +168,14 @@ fn active_key_set() -> KeySet {
     }
 }
 
+#[cfg(debug_assertions)]
 #[derive(Deserialize)]
 struct KeysFile {
     #[serde(default)]
     keys: Vec<KeyRecord>,
 }
 
+#[cfg(debug_assertions)]
 #[derive(Deserialize)]
 struct KeyRecord {
     key_id: String,
@@ -185,10 +188,12 @@ struct KeyRecord {
     status: String,
 }
 
+#[cfg(debug_assertions)]
 fn default_active() -> String {
     "active".to_owned()
 }
 
+#[cfg(debug_assertions)]
 fn load_key_override(path: &Path) -> Result<Vec<OfficialKey>, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
     let file: KeysFile = toml::from_str(&text).map_err(|error| error.to_string())?;
