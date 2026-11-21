@@ -132,6 +132,7 @@
 | M-11 | Object format migration が object を書き換えない | Medium | `migrate_format` は config の版だけ更新。既存 object は v1 のまま | 既存 ID は安定。将来 encoding を変える場合は旧 reader 維持か、ref / index / tag / tombstone を含む原子的な ID 移行が必要 |
 | M-12 | ref は型を持たない | Low | `line_head` は任意の ObjectId を返し、commit 型は fsck / 呼び出し側が検査 | ref 形式に kind を足すか、読み取り時に commit 型を必須検査する |
 | M-13 | ObjectId に repo / line の salt がない | Low（設計） | 同一内容は別 repo / line でも同じ ID | 重複排除の利点。相関性を避ける要件が出たら salt / namespace を別途設計 |
+| M-14 | 低レベル API が raw ObjectId を受ける | Medium | `RefStore::update` / `write_current_head` は任意の ObjectId を書ける。型検査は呼び出し側と fsck のみ | `CommitId` / `TreeId` などの typed ID を導入し、低レベル API の引数を型付きにする |
 
 ### M-1 / M-2 の補足
 
@@ -249,8 +250,76 @@ ObjectId = BLAKE3-256(
   その場合は旧 reader を残すか、ref / index / tag / tombstone を含む
   ID 移行を原子的に行う必要がある（未実装）
 
-## 8. 変更履歴
+## 8. 設計レビュー Q3: Ref の型安全性
+
+ユーザー評価（2026-11-21）:
+
+- ObjectId は問題なし（type / version / length の分離、repo をまたぐ共有、streaming hash の一貫性）
+- M-11 は要注意（完全再エンコード時の ID 移行）
+- M-12 は改善推奨（typed ID によるコンパイル時防止）
+- M-13 は評価保留
+
+比較案:
+
+- A. 現状維持: `ObjectId` のまま、読み込み・更新・fsck で検証
+- B. 型付きID: `CommitId` / `TreeId` / `BlobId` / `ChunkListId` を導入。ディスク形式は不変
+- C. 型付きRef: `Ref` に参照先の Object Type を持たせ、永続化時にも検証
+- D. 独自案
+
+### 現在の Metro は A
+
+- `Ref { head: ObjectId, generation }`。型は `ObjectId` のみ
+- `Commit { tree: ObjectId, parents: Vec<ObjectId> }`
+- `TreeEntry { id: ObjectId, kind }`（kind は別フィールド）
+- `MountEntry.head: ObjectId`
+- `RefStore::update(expected_generation, head: ObjectId)` は任意の ID を受け付ける
+- `write_current_head(head: ObjectId, ...)` も任意の ID を受け付ける
+- ただし読み取り側は `read_commit` が Object Type を検査し、
+  `head_commit` / `log` は commit 以外で失敗する
+- `reachability` は line ref が commit でない場合 `ref_not_commit` を記録し、
+  `gc` は fail-closed する
+- `fsck` も ref / tag / tombstone / mount の型を検査する
+
+つまり **A + 実行時検証**。コンパイル時の誤用防止はない。
+
+### 方針案: B を基本、C は必要時
+
+レビュー推奨（B + C）に同意するが、順序は分ける。
+
+1. **B を先に導入**（ディスク形式は不変）
+   - domain に `CommitId` / `TreeId` / `BlobId` / `ChunkListId` を
+     `#[repr(transparent)]` の newtype として追加
+   - `ObjectId` は storage / wire / hash の共通表現として残す
+   - `Commit { tree: TreeId, parents: Vec<CommitId> }`
+   - `Ref { head: CommitId, generation }`
+   - `MountEntry.head: CommitId`
+   - `TreeEntry` は `EntryId::{Tree(TreeId), Blob(BlobId), ChunkList(ChunkListId), Mount(CommitId)}`
+   - `IndexEntry.blob_id` は `BlobOrChunkId` のような型で表現
+   - 変換は object 読み込み時に header の type を検証して行う
+   - JSON / TOML / CLI では `b3:` 文字列との相互変換を境界で行う
+2. **A の実行時検証は維持**
+   - ディスク破損・外部書き込み・旧データは型で防げないため
+   - `decode_ref` / `read_commit` / `fsck` / `reachability` の検査は残す
+3. **C は必要になった時点で ref format v2**
+   - 現在の ref は `REF_MAGIC + version + head(32) + generation(8) + checksum(32)`。
+     `version` フィールドがあるため、v2 で kind byte を追加できる
+   - v1 ref は「commit」とみなして後方互換に読む
+   - ただし line / tag / tombstone / mount は現状すべて commit なので、
+     C の便益は「外部 writer や将来の非 commit ref」に限られる
+   - そのため v1.x では B + A を優先し、C は format 変更を伴う別決議にする
+
+### C を今すぐ採らない理由
+
+- 現在の永続 ref はすべて commit を指す運用で、kind byte の追加は
+  ref 形式・checksum・全 reader の変更を伴う
+- B でアプリケーション層の誤用は防げる
+- ディスク破損は A の fsck / decode 検証で検出できる
+- C を足すなら ref format v2 として、v1 を commit とみなす移行が必要
+
+## 9. 変更履歴
 
 - 2026-11-21: 初版。Q&A、訂正、弱点 M-1〜M-10、優先アクションを記録。
 - 2026-11-21: 設計レビュー Q1（Snapshot/Patch）と Q2（Commit/Line）、ObjectId 仕様、
   format migration の確認結果、弱点 M-11〜M-13 を追記。
+- 2026-11-21: 設計レビュー Q3（Ref の型安全性、A 現状 / B 基本 / C 必要時）と
+  弱点 M-14 を追記。B の typed ID 導入案を記載。
