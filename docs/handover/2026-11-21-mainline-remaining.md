@@ -26,7 +26,7 @@
 | 2 | unsafe × 電源断 VM マトリクス | `docs/VM-POWERLOSS.md` の QEMU セットアップを unsafe 用 boot に変更。1 サイクル 50–80 秒。仕様 §9.8 |
 | 3 | official revoke（端末 revocation） | `OFFICIAL-TRUST.md` §4.2。device config に `official-revocations.toml`。install / run / verify で拒否 |
 | 4 | D31 official native profile の再承認 | A3 実装後の承認。`OFFICIAL-TRUST.md` |
-| 5 | SDK 0.2.1 の npm publish | 0.2.0 は公開済み。0.2.1 は `METRO_API_VERSION_MAX` export と api=2 context テストを追加。OTP が必要 |
+| 5 | ~~SDK 0.2.1 の npm publish~~ | **完了（2026-11-21）**。`METRO_API_VERSION_MAX` export と api=2 context テストを含む 0.2.1 を公開、install smoke 確認済み |
 | 6 | `official verify` の JSON / `addon verify` の profile 表示拡張 | 任意。現状は text 中心 |
 
 ## 3. WSL 測定の再現メモ
