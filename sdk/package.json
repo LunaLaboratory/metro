@@ -1,7 +1,7 @@
 {
   "name": "@neko-makura/metro-addon-sdk",
   "version": "0.2.0",
-  "description": "Types and runtime for Metro addons (Timetable v0.1 / MetroAPI v1)",
+  "description": "Types and runtime for Metro addons (Timetable v0.1 / MetroAPI v1-v2)",
   "type": "module",
   "engines": {
     "node": ">=22 <27"
@@ -21,6 +21,9 @@
     "README.md"
   ],
   "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
