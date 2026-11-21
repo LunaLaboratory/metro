@@ -62,13 +62,27 @@ rl.on("line", async (line) => {
     try {
       let result;
       if (args[0] === "perm") {
-      const result = {};
-      try { await call("repo.head", {}); result.repo = "OK"; } catch (error) { result.repo = error.code; }
-      try { await call("worktree.read", { path: "tracked.txt" }); result.worktree = "OK"; } catch (error) { result.worktree = error.code; }
-      send({ type: "response", id: "m-1", result: { permissions: result } });
-      return;
-    }
-    if (args[0] === "guards") {
+        const result = {};
+        try { await call("repo.head", {}); result.repo = "OK"; } catch (error) { result.repo = error.code; }
+        try { await call("worktree.read", { path: "tracked.txt" }); result.worktree = "OK"; } catch (error) { result.worktree = error.code; }
+        send({ type: "response", id: "m-1", result: { permissions: result } });
+        return;
+      }
+      if (args[0] === "caps") {
+        result = {
+          api: process.env.METRO_ADDON_API,
+          caps: process.env.METRO_ADDON_CAPABILITIES || "",
+          staging: Boolean(process.env.METRO_ADDON_STAGING),
+        };
+      } else if (args[0] === "apply") {
+        const fs = require("node:fs");
+        fs.writeFileSync(process.env.METRO_ADDON_STAGING + "/applied.txt", "applied\n");
+        const applied = await call("repo.apply", {
+          changes: [{ op: "put", path: "applied.txt", staging: "applied.txt" }],
+          stage: true,
+        });
+        result = { applied };
+      } else if (args[0] === "guards") {
         const paths = ["../outside", "/etc/passwd", ".metro/config.toml", "src", "missing.txt", "tracked.txt"];
         const codes = {};
         for (const path of paths) {
@@ -283,6 +297,132 @@ def protocol_errors(ctx):
         ran = repo.run("addon", "run", "smoke-addon", "--json", "--", mode)
         ctx.check(f"{mode}.fails", ran.code != 0, f"addon run should fail for {mode}")
     ctx.eq("protocol.fsck", repo.run("fsck").code, 0, critical=True)
+
+
+def addon_manifest_v2(name="cap-addon", capabilities=("worktree.write", "repo.stage")):
+    listed = ", ".join(f'"{value}"' for value in capabilities)
+    return (
+        "manifest = 2\n"
+        "[package]\n"
+        f'name = "{name}"\n'
+        'version = "1.0.0"\n'
+        "[package.compat]\n"
+        'metro = ">=0.1.0,<1.0.0"\n'
+        "[addon]\n"
+        "api = 2\n"
+        'runtime = "node"\n'
+        "[addon.capabilities]\n"
+        f"allow = [{listed}]\n"
+        "[addon.entry]\n"
+        'any = "addon.js"\n'
+    )
+
+
+def build_addon_v2(repo, key, name="cap-addon"):
+    source = f"src-{name}"
+    repo.write(f"{source}/metro.toml", addon_manifest_v2(name))
+    repo.write(f"{source}/addon.js", ADDON_JS)
+    archive = f"{name}.maps"
+    repo.ok("addon", "build", source, "--key", key, "--out", archive)
+    return archive
+
+
+@SPEC.scenario(
+    "repo-apply",
+    layer="L2",
+    weight=15,
+    description="repo.apply put+stage and addon apply --rollback",
+)
+def repo_apply(ctx):
+    if shutil.which("node") is None:
+        ctx.skip("node.available", "node is not available")
+        return
+    repo, key = setup(ctx)
+    repo.write("base.txt", "base\n")
+    repo.ok("add", "base.txt")
+    repo.ok("commit", "-m", "base")
+    repo.write(
+        "src-apply/metro.toml",
+        addon_manifest_v2("apply-addon", ("worktree.write", "repo.stage")),
+    )
+    repo.write("src-apply/addon.js", ADDON_JS)
+    repo.ok("addon", "build", "src-apply", "--key", key, "--out", "apply-addon.maps")
+    installed = repo.run(
+        "addon",
+        "install",
+        "apply-addon.maps",
+        "--grant",
+        "worktree.write,repo.stage",
+    )
+    ctx.eq("apply.install", installed.code, 0, critical=True)
+
+    ran = repo.run("addon", "run", "apply-addon", "--json", "--", "apply")
+    ctx.eq("apply.run.exit", ran.code, 0, critical=True)
+    applied = ran.json()["result"]["applied"]
+    ctx.eq("apply.changed", applied["changed"], ["applied.txt"])
+    ctx.eq("apply.staged", applied["staged"], True)
+    ctx.check(
+        "apply.file",
+        repo.path("applied.txt").read_text(encoding="utf-8") == "applied\n",
+        "applied.txt content differs",
+    )
+    status = repo.ok("status", "--json").json()
+    ctx.check(
+        "apply.status",
+        any(item["path"] == "applied.txt" and item["status"] == "added" for item in status["staged"]),
+        f"applied.txt is not staged: {status}",
+    )
+
+    rolled = repo.run("addon", "apply", "--rollback", applied["txid"])
+    ctx.eq("apply.rollback.exit", rolled.code, 0, critical=True)
+    ctx.check(
+        "apply.rollback.file",
+        not repo.path("applied.txt").exists(),
+        "rollback did not remove the added file",
+    )
+
+
+@SPEC.scenario(
+    "capability-grant",
+    layer="L2",
+    weight=10,
+    description="manifest=2 capabilities require a matching grant; revoke disables run",
+)
+def capability_grant(ctx):
+    if shutil.which("node") is None:
+        ctx.skip("node.available", "node is not available")
+        return
+    repo, key = setup(ctx)
+    repo.write("tracked.txt", "head\n")
+    repo.ok("add", "tracked.txt")
+    repo.ok("commit", "-m", "base")
+    archive = build_addon_v2(repo, key)
+    installed = repo.run("addon", "install", archive, "--no-grant")
+    ctx.eq("grant.install", installed.code, 0, critical=True)
+
+    listed = repo.ok("addon", "list", "--json").json()["addons"]
+    item = next((entry for entry in listed if entry["name"] == "cap-addon"), None)
+    ctx.check("grant.listed", item is not None, "cap-addon is not listed")
+    if item:
+        ctx.eq("grant.state.none", item["grant_state"], "none")
+        ctx.eq("grant.requested", item["capabilities_requested"], ["worktree.write", "repo.stage"])
+
+    denied = repo.run("addon", "run", "cap-addon", "--", "caps")
+    ctx.bad("grant.denied", denied)
+
+    granted = repo.run(
+        "addon", "grant", "cap-addon", "--capabilities", "worktree.write,repo.stage"
+    )
+    ctx.eq("grant.exit", granted.code, 0, critical=True)
+    ran = repo.run("addon", "run", "cap-addon", "--json", "--", "caps")
+    ctx.eq("grant.run.exit", ran.code, 0, critical=True)
+    result = ran.json()["result"]
+    ctx.eq("grant.api", result["api"], "2")
+    ctx.eq("grant.caps", result["caps"], "worktree.write,repo.stage")
+    ctx.eq("grant.staging", result["staging"], True)
+
+    ctx.eq("grant.revoke", repo.run("addon", "revoke", "cap-addon").code, 0)
+    ctx.bad("grant.revoked.run", repo.run("addon", "run", "cap-addon", "--", "caps"))
 
 
 @SPEC.scenario(

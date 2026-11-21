@@ -11,10 +11,21 @@ use serde::{Deserialize, Serialize};
 use crate::PackageError;
 
 pub const MANIFEST_VERSION: u32 = 1;
+pub const MANIFEST_VERSION_V2: u32 = 2;
 pub const ADDON_API_VERSION: u32 = 1;
+pub const ADDON_API_VERSION_V2: u32 = 2;
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub const MAX_DEPENDENCIES: usize = 256;
 pub const READ_ONLY_PERMISSIONS: [&str; 2] = ["repo.read", "worktree.read"];
+/// Capabilities implemented by the initial v2 host.
+pub const CAPABILITIES: [&str; 4] = [
+    "worktree.write",
+    "worktree.delete",
+    "repo.stage",
+    "repo.commit",
+];
+/// Known capability names that are reserved but not implemented yet.
+pub const RESERVED_CAPABILITIES: [&str; 3] = ["repo.ref", "repo.gc", "net"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,10 +69,51 @@ pub struct Addon {
     pub api: u32,
     #[serde(default = "default_runtime")]
     pub runtime: String,
-    #[serde(default)]
-    pub permissions: Vec<String>,
+    /// `manifest = 1` only. `Some([])` is still a write of the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<String>>,
+    /// `manifest = 2` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    /// `manifest = 2` only. Self-declared official native profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<Native>,
     /// platform -> package-relative executable path.
     pub entry: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capabilities {
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Native {
+    #[serde(default)]
+    pub official: bool,
+}
+
+impl Addon {
+    pub fn permissions(&self) -> &[String] {
+        self.permissions.as_deref().unwrap_or(&[])
+    }
+
+    pub fn capabilities(&self) -> &[String] {
+        self.capabilities
+            .as_ref()
+            .map(|capabilities| capabilities.allow.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn is_official(&self) -> bool {
+        self.native
+            .as_ref()
+            .map(|native| native.official)
+            .unwrap_or(false)
+    }
 }
 
 fn default_runtime() -> String {
@@ -87,9 +139,9 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> Result<(), PackageError> {
-        if self.manifest != MANIFEST_VERSION {
+        if self.manifest != MANIFEST_VERSION && self.manifest != MANIFEST_VERSION_V2 {
             return Err(PackageError::Unsupported(format!(
-                "manifest version {} is not supported (want {MANIFEST_VERSION})",
+                "manifest version {} is not supported (want {MANIFEST_VERSION} or {MANIFEST_VERSION_V2})",
                 self.manifest
             )));
         }
@@ -117,11 +169,70 @@ impl Manifest {
                 .map_err(|error| PackageError::Manifest(format!("dependency {name}: {error}")))?;
         }
         if let Some(addon) = &self.addon {
-            if addon.api != ADDON_API_VERSION {
-                return Err(PackageError::Unsupported(format!(
-                    "addon api {} is not supported (want {ADDON_API_VERSION})",
-                    addon.api
-                )));
+            match self.manifest {
+                MANIFEST_VERSION => {
+                    if addon.api != ADDON_API_VERSION {
+                        return Err(PackageError::Unsupported(format!(
+                            "addon api {} is not supported with manifest 1 (want {ADDON_API_VERSION})",
+                            addon.api
+                        )));
+                    }
+                    if addon.capabilities.is_some() {
+                        return Err(PackageError::Manifest(
+                            "manifest 1 addons must use permissions, not capabilities".to_owned(),
+                        ));
+                    }
+                    if addon.native.is_some() {
+                        return Err(PackageError::Manifest(
+                            "manifest 1 addons cannot declare addon.native".to_owned(),
+                        ));
+                    }
+                    for permission in addon.permissions() {
+                        if !READ_ONLY_PERMISSIONS.contains(&permission.as_str()) {
+                            return Err(PackageError::Manifest(format!(
+                                "unknown or unsupported permission: {permission}"
+                            )));
+                        }
+                    }
+                }
+                MANIFEST_VERSION_V2 => {
+                    if addon.api != ADDON_API_VERSION_V2 {
+                        return Err(PackageError::Unsupported(format!(
+                            "addon api {} is not supported with manifest 2 (want {ADDON_API_VERSION_V2})",
+                            addon.api
+                        )));
+                    }
+                    if addon.permissions.is_some() {
+                        return Err(PackageError::Manifest(
+                            "manifest 2 addons must use [addon.capabilities], not permissions"
+                                .to_owned(),
+                        ));
+                    }
+                    let mut seen = std::collections::BTreeSet::new();
+                    for capability in addon.capabilities() {
+                        if !CAPABILITIES.contains(&capability.as_str()) {
+                            if RESERVED_CAPABILITIES.contains(&capability.as_str()) {
+                                return Err(PackageError::Unsupported(format!(
+                                    "capability {capability} is reserved but not implemented"
+                                )));
+                            }
+                            return Err(PackageError::Manifest(format!(
+                                "unknown capability: {capability}"
+                            )));
+                        }
+                        if !seen.insert(capability) {
+                            return Err(PackageError::Manifest(format!(
+                                "duplicate capability: {capability}"
+                            )));
+                        }
+                    }
+                    if addon.is_official() && addon.runtime != "exec" {
+                        return Err(PackageError::Manifest(
+                            "official native addons require runtime = \"exec\"".to_owned(),
+                        ));
+                    }
+                }
+                _ => unreachable!(),
             }
             if addon.runtime != "exec" && addon.runtime != "node" {
                 return Err(PackageError::Unsupported(format!(
@@ -133,13 +244,6 @@ impl Manifest {
                 return Err(PackageError::Manifest(
                     "addon.entry must list at least one platform".to_owned(),
                 ));
-            }
-            for permission in &addon.permissions {
-                if !READ_ONLY_PERMISSIONS.contains(&permission.as_str()) {
-                    return Err(PackageError::Manifest(format!(
-                        "unknown or unsupported permission: {permission}"
-                    )));
-                }
             }
             for (platform, path) in &addon.entry {
                 let valid_platform = !platform.is_empty()
@@ -164,6 +268,10 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.manifest == MANIFEST_VERSION_V2
     }
 
     /// Metros that satisfy `package.compat.metro` (empty range allows any).
@@ -265,7 +373,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_manifest_version_and_fields() {
-        let text = "manifest = 2\n[package]\nname = \"demo\"\nversion = \"1.0.0\"\n";
+        let text = "manifest = 3\n[package]\nname = \"demo\"\nversion = \"1.0.0\"\n";
         assert!(matches!(
             Manifest::parse(text),
             Err(PackageError::Unsupported(_))
@@ -302,6 +410,42 @@ mod tests {
         assert!(Manifest::parse(&manifest_entry).is_err());
         let platform = base.replace("linux-x86_64", "linux/x86");
         assert!(Manifest::parse(&platform).is_err());
+    }
+
+    #[test]
+    fn manifest_v2_capabilities_and_native() {
+        let base = "manifest = 2\n[package]\nname = \"demo\"\nversion = \"1.2.3\"\n[addon]\napi = 2\nruntime = \"exec\"\n[addon.capabilities]\nallow = [\"worktree.write\", \"repo.stage\"]\n[addon.native]\nofficial = true\n[addon.entry]\nlinux-x86_64 = \"bin/demo\"\n";
+        let parsed = Manifest::parse(base).unwrap();
+        let addon = parsed.addon.as_ref().unwrap();
+        assert_eq!(addon.capabilities(), ["worktree.write", "repo.stage"]);
+        assert!(addon.is_official());
+
+        let with_permissions = base.replace(
+            "[addon.capabilities]",
+            "permissions = []\n[addon.capabilities]",
+        );
+        assert!(Manifest::parse(&with_permissions).is_err());
+
+        let v1_with_capabilities = base
+            .replace("manifest = 2", "manifest = 1")
+            .replace("api = 2", "api = 1");
+        assert!(Manifest::parse(&v1_with_capabilities).is_err());
+
+        let unknown = base.replace("repo.stage", "repo.write");
+        assert!(Manifest::parse(&unknown).is_err());
+        let reserved = base.replace("repo.stage", "repo.gc");
+        assert!(Manifest::parse(&reserved).is_err());
+        let duplicate = base.replace(
+            "\"worktree.write\", \"repo.stage\"",
+            "\"worktree.write\", \"worktree.write\"",
+        );
+        assert!(Manifest::parse(&duplicate).is_err());
+
+        let node_official = base.replace("runtime = \"exec\"", "runtime = \"node\"");
+        assert!(Manifest::parse(&node_official).is_err());
+
+        let api_mismatch = base.replace("api = 2", "api = 1");
+        assert!(Manifest::parse(&api_mismatch).is_err());
     }
 
     #[test]

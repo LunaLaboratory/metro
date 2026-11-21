@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn reader_rejects_manifest_problems() {
         let unknown = raw_package(
-            "manifest = 2\n[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+            "manifest = 3\n[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
             &[],
         );
         assert!(matches!(

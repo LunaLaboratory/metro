@@ -85,9 +85,25 @@ A handler that throws produces an `error` response with `INTERNAL_ERROR` (or
 the thrown `RpcError` code). Throwing a `RpcError` lets an addon return its own
 method error while keeping the session alive.
 
-## MetroAPI v1
+## MetroAPI v2 (api = 2)
 
-All methods return Promises. Result fields documented in
+An addon started with `addon.api = 2` receives `ctx.capabilities` (granted
+capability names) and `ctx.staging` (the private staging directory, or `null`).
+The SDK accepts `addon.run.params.api` 1 or 2 and exposes typed `repo.apply`
+helpers:
+
+```ts
+const result = await ctx.repo.apply({
+  changes: [{ op: "put", path: "src/a.txt", staging: "a.txt" }],
+  stage: true,
+});
+```
+
+`repo.apply` requires a granted write capability; `repo.commit` is only granted
+for official native addons. The SDK does not write files itself: use
+`ctx.staging` with your own runtime filesystem calls.
+
+## MetroAPI v1All methods return Promises. Result fields documented in
 `docs/METRO-API.md` are typed; unknown fields returned by a newer Metro are
 preserved but ignored by the SDK's own validation.
 

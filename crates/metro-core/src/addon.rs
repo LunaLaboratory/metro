@@ -44,6 +44,7 @@ pub const RUN_ID: &str = "m-1";
 pub const PROGRESS_METHOD: &str = "addon.progress";
 pub const SHUTDOWN_METHOD: &str = "addon.shutdown";
 pub const API_VERSION: u32 = 1;
+pub const API_VERSION_V2: u32 = 2;
 pub const PROTOCOL_VERSION: &str = "timetable/0.1";
 
 /// A method error returned to the addon. Codes come from MetroAPI v1 §5.
@@ -309,7 +310,14 @@ pub fn run_child<H: MethodHandler>(
             exit_code,
             stderr,
         }),
-        Err(error) => Err(error),
+        Err(error) => {
+            let stderr = stderr.trim();
+            if stderr.is_empty() {
+                Err(error)
+            } else {
+                Err(AddonError::Exited(format!("{error}; stderr: {stderr}")))
+            }
+        }
     }
 }
 
@@ -377,6 +385,9 @@ fn session_loop<H: MethodHandler>(
                                             .to_owned(),
                                     ));
                                 }
+                                // METRO-API v2 §5: heartbeat activity extends the
+                                // handler deadline (host apply is capped separately).
+                                deadline = Instant::now() + options.request_timeout;
                             }
                             other => {
                                 return Err(AddonError::Protocol(format!(

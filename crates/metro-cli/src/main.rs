@@ -1,22 +1,26 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use metro_core::addon::{self, AddonCommand, MethodError, MethodHandler, SessionOptions};
 use metro_core::addon_api::AddonApi;
+use metro_core::addon_apply::{self, ApplyContext};
+use metro_core::addon_grant::{self, Capability, GrantIdentity, GrantState, GrantStore};
 use metro_core::addon_index::{
     device_official_cache_dir, fetch_reflash, plan_reflash_in, DisabledFetcher, FetchedAddon,
 };
+use metro_core::official::{official_allowlist, official_keys, verify_official, OfficialStatus};
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
     unified_diff, AddonCache, CacheMetadata, CachedAddonView, ChangeKind, CoreError, DeviceConfig,
-    DiffOutput, Durability, FsckReport, IndexEntry, InstallOptions, InstallOutcome, KeyRecord,
-    LineMeta, LogEntry, MergeOutcome, PackageVerification, Repository, Status, StatusEntry,
+    DiffOutput, Durability, FsckReport, IndexEntry, InstallOptions, InstallOutcome,
+    InstalledPackageRecord, KeyRecord, LineMeta, LogEntry, MergeOutcome, PackageVerification,
+    Repository, Status, StatusEntry,
 };
 use metro_domain::{Commit, LineId, Object, ObjectId};
 
@@ -46,6 +50,8 @@ commands:
   init [--durability critical|unsafe] [<dir>]
   add <path>... | add -A
   commit -m <msg> [--sign <key-id>]
+  config get durability.mode [--json]
+  config set durability.mode <critical|unsafe> [--yes]
   status [--short]
   log [-n <count>] [--oneline]
   diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
@@ -78,7 +84,10 @@ commands:
   key generate | key list | key trust <id> --owner <name> | key revoke <id>
   verify [<rev>] [--all]
   addon build <dir> --key <id> --out <file>
-  addon install <file> [--update] [--force]
+  addon install <file> [--update] [--force] [--grant <caps> | --no-grant]
+  addon grant <name> --capabilities <list>
+  addon revoke <name> [--capability <name>]
+  addon apply --rollback <txid>
   addon list [--all] [--json]
   addon show <name>
   addon verify <name|file>
@@ -86,6 +95,9 @@ commands:
   addon run <name> [-- <args>...]
   addon cache list | load <file> | unload <name[@version]|digest> | prune [--max-mib N] | clear
   addon cache reflash <name[@version|@latest]>
+  official list [--json]
+  official allowlist [--json]
+  official verify <file.maps> [--json]
   migrate";
 
 fn main() -> ExitCode {
@@ -277,6 +289,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "init" => cmd_init(&global, rest),
         "add" => cmd_add(&global, rest),
         "commit" => cmd_commit(&global, rest),
+        "config" => cmd_config(&global, rest),
         "status" => cmd_status(&global, rest),
         "log" => cmd_log(&global, rest),
         "diff" => cmd_diff(&global, rest),
@@ -293,6 +306,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "gc" => cmd_gc(&global, rest),
         "key" => cmd_key(&global, rest),
         "addon" => cmd_addon(&global, rest),
+        "official" => cmd_official(&global, rest),
         "verify" => cmd_verify(&global, rest),
         "merge" => cmd_merge(&global, rest),
         "view" => cmd_view(&global, rest),
@@ -1312,11 +1326,44 @@ fn print_keys_json(keys: &[KeyRecord]) {
     println!("{out}");
 }
 
-/// Enforces the addon manifest's permission list (default deny).
+/// Enforces the addon manifest's permissions / granted capabilities.
 struct AddonPermissions<'a> {
     api: AddonApi<'a>,
+    v2: bool,
     repo_read: bool,
     worktree_read: bool,
+    capabilities: BTreeSet<Capability>,
+    apply_repo: Option<&'a Repository>,
+    line_id: LineId,
+    staging: Option<PathBuf>,
+    addon_name: String,
+    addon_version: String,
+    addon_digest: String,
+}
+
+fn apply_capabilities(params: &serde_json::Value) -> BTreeSet<Capability> {
+    let mut needed = BTreeSet::new();
+    let Some(changes) = params.get("changes").and_then(serde_json::Value::as_array) else {
+        return needed;
+    };
+    for change in changes {
+        match change.get("op").and_then(serde_json::Value::as_str) {
+            Some("put") | Some("rename") => {
+                needed.insert(Capability::WorktreeWrite);
+            }
+            Some("delete") => {
+                needed.insert(Capability::WorktreeDelete);
+            }
+            _ => {}
+        }
+    }
+    if params.get("stage").and_then(serde_json::Value::as_bool) == Some(true) {
+        needed.insert(Capability::RepoStage);
+    }
+    if params.get("commit").is_some() {
+        needed.insert(Capability::RepoCommit);
+    }
+    needed
 }
 
 impl MethodHandler for AddonPermissions<'_> {
@@ -1325,18 +1372,63 @@ impl MethodHandler for AddonPermissions<'_> {
         method: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, MethodError> {
-        let allowed = if method == "worktree.read" {
-            self.worktree_read
-        } else if method.starts_with("repo.") {
-            self.repo_read
+        if self.v2 {
+            match method {
+                "worktree.read" => {}
+                m if m.starts_with("repo.") && m != "repo.apply" => {}
+                "repo.apply" => {
+                    for capability in apply_capabilities(params) {
+                        if !self.capabilities.contains(&capability) {
+                            return Err(MethodError::with_data(
+                                "PERMISSION_DENIED",
+                                format!("the addon was not granted {}", capability.as_str()),
+                                serde_json::json!({"capability": capability.as_str()}),
+                            ));
+                        }
+                    }
+                    if let (Some(repo), Some(staging)) = (self.apply_repo, self.staging.as_deref())
+                    {
+                        let context = ApplyContext {
+                            repo,
+                            line_id: self.line_id,
+                            staging,
+                            capabilities: &self.capabilities,
+                            addon_name: &self.addon_name,
+                            addon_version: &self.addon_version,
+                            addon_digest: &self.addon_digest,
+                        };
+                        return addon_apply::apply(&context, params).map_err(|error| MethodError {
+                            code: error.code,
+                            message: error.message,
+                            data: error.data,
+                        });
+                    }
+                    return Err(MethodError::new(
+                        "METHOD_NOT_FOUND",
+                        "repo.apply is not available in this session",
+                    ));
+                }
+                _ => {
+                    return Err(MethodError::new(
+                        "PERMISSION_DENIED",
+                        format!("method {method} is not available to addons"),
+                    ))
+                }
+            }
         } else {
-            false
-        };
-        if !allowed {
-            return Err(MethodError::new(
-                "PERMISSION_DENIED",
-                format!("the addon does not declare permission for {method}"),
-            ));
+            let allowed = if method == "worktree.read" {
+                self.worktree_read
+            } else if method.starts_with("repo.") {
+                self.repo_read
+            } else {
+                false
+            };
+            if !allowed {
+                return Err(MethodError::new(
+                    "PERMISSION_DENIED",
+                    format!("the addon does not declare permission for {method}"),
+                ));
+            }
         }
         self.api
             .dispatch(method, params)
@@ -1348,6 +1440,271 @@ impl MethodHandler for AddonPermissions<'_> {
     }
 }
 
+fn addon_grant_identity(
+    repo: &Repository,
+    record: &InstalledPackageRecord,
+) -> Result<GrantIdentity, CliError> {
+    let device_id = DeviceConfig::load()?.installation_id.unwrap_or_default();
+    Ok(GrantIdentity {
+        digest: record.package.digest.clone(),
+        version: record.package.version.clone(),
+        key_id: record.package.key_id.clone(),
+        repo_id: repo.line_id().to_hex(),
+        user_id: addon_grant::current_user_id(),
+        device_id,
+    })
+}
+
+fn addon_grant_state(
+    repo: &Repository,
+    record: &InstalledPackageRecord,
+    addon: &metro_package::manifest::Addon,
+) -> (GrantState, BTreeSet<Capability>) {
+    if addon.capabilities().is_empty() {
+        return (GrantState::None, BTreeSet::new());
+    }
+    let identity = match addon_grant_identity(repo, record) {
+        Ok(identity) => identity,
+        Err(_) => return (GrantState::Unknown, BTreeSet::new()),
+    };
+    let store = GrantStore::new(repo.metro_dir());
+    (
+        store.state(&record.name, &identity),
+        store.granted_capabilities(&record.name, &identity),
+    )
+}
+
+fn parse_capabilities(value: &str) -> Result<Vec<Capability>, CliError> {
+    let mut out = Vec::new();
+    for item in value.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let capability =
+            Capability::parse(item).ok_or_else(|| usage(format!("unknown capability: {item}")))?;
+        out.push(capability);
+    }
+    if out.is_empty() {
+        return Err(usage("capability list is empty"));
+    }
+    let mut seen = BTreeSet::new();
+    for capability in &out {
+        if !seen.insert(*capability) {
+            return Err(usage(format!(
+                "duplicate capability: {}",
+                capability.as_str()
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn capability_strings(capabilities: &BTreeSet<Capability>) -> String {
+    capabilities
+        .iter()
+        .map(|capability| json_string(capability.as_str()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn write_grant_audit(repo: &Repository, action: &str, name: &str) {
+    let _ = metro_core::audit::record(
+        repo.metro_dir(),
+        &format!("addon.{action}.{name}"),
+        ObjectId::ZERO,
+    );
+}
+
+fn cmd_official(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let action = args
+        .first()
+        .ok_or_else(|| usage("official requires list | allowlist | verify"))?;
+    let rest = &args[1..];
+    match action.as_str() {
+        "list" | "ls" => cmd_official_list(global, rest),
+        "allowlist" => cmd_official_allowlist(global, rest),
+        "verify" => cmd_official_verify(global, rest),
+        other => Err(usage(format!("unknown official action: {other}"))),
+    }
+}
+
+fn cmd_official_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value => return Err(usage(format!("unknown official list option: {value}"))),
+        }
+    }
+    let (keys, source) = official_keys();
+    if json {
+        let items: Vec<String> = keys
+            .iter()
+            .map(|key| {
+                format!(
+                    "{{\"key_id\":{},\"status\":{},\"not_before\":{},\"not_after\":{}}}",
+                    json_string(&key.key_id_hex()),
+                    json_string(match key.status {
+                        metro_core::OfficialKeyStatus::Active => "active",
+                        metro_core::OfficialKeyStatus::Retired => "retired",
+                    }),
+                    key.not_before,
+                    key.not_after
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "null".to_owned())
+                )
+            })
+            .collect();
+        println!(
+            "{{\"source\":{},\"keys\":[{}]}}",
+            json_string(source),
+            items.join(",")
+        );
+    } else {
+        println!("official key set ({source})");
+        for key in keys {
+            println!(
+                "  {}  {}  not_before={} not_after={}",
+                key.key_id_hex(),
+                match key.status {
+                    metro_core::OfficialKeyStatus::Active => "active",
+                    metro_core::OfficialKeyStatus::Retired => "retired",
+                },
+                key.not_before,
+                key.not_after
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "-".to_owned())
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_official_allowlist(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value => return Err(usage(format!("unknown official allowlist option: {value}"))),
+        }
+    }
+    let allowlist = official_allowlist().map_err(CliError::Addon)?;
+    if json {
+        let items: Vec<String> = allowlist
+            .addons
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{{\"name\":{},\"version\":{},\"digest\":{},\"platforms\":[{}]}}",
+                    json_string(&entry.name),
+                    json_string(&entry.version),
+                    json_string(&entry.digest),
+                    entry
+                        .platforms
+                        .iter()
+                        .map(|platform| json_string(platform))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })
+            .collect();
+        println!("{{\"addons\":[{}]}}", items.join(","));
+    } else if allowlist.addons.is_empty() {
+        println!("official allowlist is empty");
+    } else {
+        for entry in allowlist.addons {
+            println!(
+                "{} {} {} {}",
+                entry.name,
+                entry.version,
+                entry.digest,
+                entry.platforms.join(",")
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_official_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut path: Option<String> = None;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown official verify option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("official verify takes one .maps file"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("official verify <file.maps>"))?;
+    require_maps_archive(&path, "official verify")?;
+    let bytes =
+        std::fs::read(&path).map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    let package = metro_package::PackageReader::read(&bytes)
+        .map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    let addon = package
+        .manifest
+        .addon
+        .as_ref()
+        .ok_or_else(|| usage(format!("{path} is a data package, not an addon")))?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    let key_id = hex_lower(&package.signature.key_id);
+    let status = official_status(
+        &package.manifest.package.name,
+        &package.manifest.package.version,
+        &key_id,
+        addon,
+        &digest,
+    );
+    if json {
+        println!(
+            "{{\"official\":{{\"official\":{},\"source\":{},\"key_found\":{},\"key_usable\":{},\"digest_allowed\":{},\"platform_covered\":{},\"platform\":{},\"issues\":[{}]}}}}",
+            status.official(),
+            json_string(status.source),
+            status.key_found,
+            status.key_usable,
+            status.digest_allowed,
+            status.platform_covered,
+            json_string(addon_platform()),
+            status
+                .issues
+                .iter()
+                .map(|issue| json_string(issue))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    } else {
+        println!(
+            "official {} ({})",
+            if status.official() { "yes" } else { "no" },
+            status.source
+        );
+        println!("  key found {}", status.key_found);
+        println!("  key usable {}", status.key_usable);
+        println!("  digest allowed {}", status.digest_allowed);
+        println!(
+            "  platform {} {}",
+            addon_platform(),
+            status.platform_covered
+        );
+        for issue in &status.issues {
+            println!("  issue {issue}");
+        }
+    }
+    Ok(if status.official() {
+        EXIT_OK
+    } else {
+        EXIT_GENERAL
+    })
+}
+
 fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let action = args.first().ok_or_else(|| {
         usage("addon requires build | install | list | show | verify | remove | run | cache")
@@ -1356,6 +1713,9 @@ fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
     match action.as_str() {
         "build" => cmd_addon_build(global, rest),
         "install" => cmd_addon_install(global, rest),
+        "grant" => cmd_addon_grant(global, rest),
+        "revoke" => cmd_addon_revoke(global, rest),
+        "apply" => cmd_addon_apply(global, rest),
         "list" | "ls" => cmd_addon_list(global, rest),
         "show" => cmd_addon_show(global, rest),
         "verify" => cmd_addon_verify(global, rest),
@@ -1393,33 +1753,65 @@ fn cmd_addon_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
         let items: Vec<String> = packages
             .iter()
             .map(|(record, addon)| {
-                let (kind, api, permissions, platforms) = match addon {
-                    Some(addon) => (
-                        "addon",
-                        addon.api.to_string(),
+                let (grant_state, granted, requested, official, api) = match addon {
+                    Some(addon) => {
+                        let (state, granted) = addon_grant_state(&repo, record, addon);
+                        (
+                            state,
+                            granted,
+                            addon.capabilities(),
+                            addon.is_official(),
+                            addon.api.to_string(),
+                        )
+                    }
+                    None => (
+                        GrantState::None,
+                        BTreeSet::new(),
+                        &[] as &[String],
+                        false,
+                        "null".to_owned(),
+                    ),
+                };
+                let kind = if addon.is_some() { "addon" } else { "data" };
+                let permissions = addon
+                    .as_ref()
+                    .map(|addon| {
                         addon
-                            .permissions
+                            .permissions()
                             .iter()
                             .map(|value| json_string(value))
                             .collect::<Vec<_>>()
-                            .join(","),
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                let platforms = addon
+                    .as_ref()
+                    .map(|addon| {
                         addon
                             .entry
                             .keys()
                             .map(|value| json_string(value))
                             .collect::<Vec<_>>()
-                            .join(","),
-                    ),
-                    None => ("data", "null".to_owned(), String::new(), String::new()),
-                };
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                let requested = requested
+                    .iter()
+                    .map(|value| json_string(value))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 format!(
-                    "{{\"name\":{},\"version\":{},\"kind\":{},\"api\":{},\"permissions\":[{}],\"platforms\":[{}]}}",
+                    "{{\"name\":{},\"version\":{},\"kind\":{},\"api\":{},\"permissions\":[{}],\"platforms\":[{}],\"official\":{},\"capabilities_requested\":[{}],\"capabilities_granted\":[{}],\"grant_state\":{}}}",
                     json_string(&record.name),
                     json_string(&record.package.version),
                     json_string(kind),
                     api,
                     permissions,
-                    platforms
+                    platforms,
+                    official,
+                    requested,
+                    capability_strings(&granted),
+                    json_string(grant_state.as_str())
                 )
             })
             .collect();
@@ -1429,14 +1821,25 @@ fn cmd_addon_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
     } else {
         for (record, addon) in packages {
             match addon {
-                Some(addon) => println!(
-                    "{} {} addon api={} permissions={} platforms={}",
-                    record.name,
-                    record.package.version,
-                    addon.api,
-                    addon.permissions.join(","),
-                    addon.entry.keys().cloned().collect::<Vec<_>>().join(",")
-                ),
+                Some(addon) => {
+                    let (state, granted) = addon_grant_state(&repo, &record, &addon);
+                    println!(
+                        "{} {} addon api={} official={} permissions={} capabilities={} grant={} granted={} platforms={}",
+                        record.name,
+                        record.package.version,
+                        addon.api,
+                        addon.is_official(),
+                        addon.permissions().join(","),
+                        addon.capabilities().join(","),
+                        state.as_str(),
+                        granted
+                            .iter()
+                            .map(|capability| capability.as_str())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        addon.entry.keys().cloned().collect::<Vec<_>>().join(",")
+                    );
+                }
                 None => println!("{} {} data", record.name, record.package.version),
             }
         }
@@ -1945,7 +2348,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     }
 
-    let Some((manifest, package_dir, _verification)) = resolved else {
+    let Some((manifest, package_dir, verification)) = resolved else {
         return Err(usage(format!(
             "addon {target} is neither installed nor cached"
         )));
@@ -1954,14 +2357,90 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .addon
         .clone()
         .ok_or_else(|| usage(format!("{target_name} is a data package, not an addon")))?;
-    if addon.api != addon::API_VERSION {
+    if addon.api != addon::API_VERSION && addon.api != addon::API_VERSION_V2 {
         return Err(usage(format!(
-            "{target_name} requires addon api {}, but metro implements {}",
+            "{target_name} requires addon api {}, but metro implements {} and {}",
             addon.api,
-            addon::API_VERSION
+            addon::API_VERSION,
+            addon::API_VERSION_V2
         )));
     }
 
+    let (grant_state, granted) = if addon.api == addon::API_VERSION_V2 {
+        let device_id = DeviceConfig::load()?.installation_id.unwrap_or_default();
+        let identity = GrantIdentity {
+            digest: verification.digest.clone(),
+            version: verification.version.clone(),
+            key_id: verification.key_id.clone(),
+            repo_id: repo.line_id().to_hex(),
+            user_id: addon_grant::current_user_id(),
+            device_id,
+        };
+        let store = GrantStore::new(repo.metro_dir());
+        (
+            store.state(&target_name, &identity),
+            store.granted_capabilities(&target_name, &identity),
+        )
+    } else {
+        (GrantState::None, BTreeSet::new())
+    };
+    if addon.api == addon::API_VERSION_V2 && !addon.capabilities().is_empty() {
+        match grant_state {
+            GrantState::Granted => {}
+            GrantState::None => {
+                return Err(usage(format!(
+                    "{target_name} requests capabilities but has no grant; run `metro addon grant {target_name} --capabilities ...`"
+                )))
+            }
+            GrantState::Stale => {
+                return Err(usage(format!(
+                    "{target_name} has a stale grant (package, repo, user or device changed); grant it again"
+                )))
+            }
+            GrantState::Revoked => {
+                return Err(usage(format!("{target_name} has been revoked")))
+            }
+            GrantState::Unknown => {
+                return Err(usage(format!(
+                    "{target_name}: the grant store is corrupt or unreadable"
+                )))
+            }
+        }
+    }
+    if granted.contains(&Capability::RepoCommit) {
+        if !addon.is_official() {
+            return Err(usage(format!(
+                "{target_name}: repo.commit requires addon.native.official = true"
+            )));
+        }
+        let archive_digest = if Path::new(&target).is_file() {
+            std::fs::read(&target)
+                .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+                .unwrap_or_default()
+        } else {
+            manager
+                .list()?
+                .into_iter()
+                .find(|record| record.name == target_name)
+                .map(|record| record.package.archive_digest)
+                .unwrap_or_default()
+        };
+        let status = official_status(
+            &target_name,
+            &verification.version,
+            &verification.key_id,
+            &addon,
+            &archive_digest,
+        );
+        if !status.official() {
+            return Err(usage(format!(
+                "{target_name}: repo.commit is not allowed: {}",
+                status.issues.join("; ")
+            )));
+        }
+    }
+
+    let package_dir_raw = package_dir.clone();
     let package_dir = package_dir
         .canonicalize()
         .map_err(|error| CliError::Addon(format!("package directory: {error}")))?;
@@ -1976,7 +2455,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 addon.entry.keys().cloned().collect::<Vec<_>>().join(", ")
             ))
         })?;
-    let entry_file = package_dir.join(entry);
+    let entry_file = package_dir_raw.join(entry);
     let entry_file = if entry_file.is_absolute() {
         entry_file
     } else {
@@ -2006,7 +2485,21 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
 
     let workdir = addon_workdir()?;
-    let command = match addon.runtime.as_str() {
+    let needs_staging = granted.iter().any(|capability| {
+        matches!(
+            capability,
+            Capability::WorktreeWrite
+                | Capability::WorktreeDelete
+                | Capability::RepoStage
+                | Capability::RepoCommit
+        )
+    });
+    let staging_dir = if needs_staging {
+        Some(addon_staging_dir()?)
+    } else {
+        None
+    };
+    let mut command = match addon.runtime.as_str() {
         "exec" => AddonCommand::new(&entry_real),
         "node" => AddonCommand::new(resolve_node()?).arg(entry_file.to_string_lossy().to_string()),
         other => {
@@ -2016,23 +2509,48 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     }
     .cwd(&workdir)
-    .env("METRO_ADDON_API", addon::API_VERSION.to_string())
+    .env("METRO_ADDON_API", addon.api.to_string())
     .env("METRO_ADDON_PROTOCOL", addon::PROTOCOL_VERSION)
     .env("METRO_REPO_ROOT", repo.root().display().to_string());
+    if !granted.is_empty() {
+        command = command.env(
+            "METRO_ADDON_CAPABILITIES",
+            granted
+                .iter()
+                .map(|capability| capability.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    if let Some(staging) = &staging_dir {
+        command = command.env("METRO_ADDON_STAGING", staging.display().to_string());
+    }
     let options = SessionOptions {
         args: addon_args,
+        api: addon.api,
         ..SessionOptions::default()
     };
     let mut handler = AddonPermissions {
         api: AddonApi::new(&repo),
-        repo_read: addon.permissions.iter().any(|value| value == "repo.read"),
+        v2: addon.api == addon::API_VERSION_V2,
+        repo_read: addon.permissions().iter().any(|value| value == "repo.read"),
         worktree_read: addon
-            .permissions
+            .permissions()
             .iter()
             .any(|value| value == "worktree.read"),
+        capabilities: granted,
+        apply_repo: Some(&repo),
+        line_id: repo.line_id(),
+        staging: staging_dir.clone(),
+        addon_name: target_name.clone(),
+        addon_version: verification.version.clone(),
+        addon_digest: verification.digest.clone(),
     };
     let outcome = addon::run_child(&command, &options, &mut handler);
     let _ = std::fs::remove_dir_all(&workdir);
+    if let Some(staging) = staging_dir {
+        let _ = std::fs::remove_dir_all(staging);
+    }
 
     let outcome = outcome.map_err(|error| CliError::Addon(error.to_string()))?;
     if outcome.killed {
@@ -2149,16 +2667,51 @@ fn addon_workdir() -> Result<PathBuf, CliError> {
     Ok(path)
 }
 
+fn addon_staging_dir() -> Result<PathBuf, CliError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "metro-addon-staging-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path)
+        .map_err(|error| CliError::Addon(format!("addon staging directory: {error}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(path)
+}
+
 fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut path: Option<String> = None;
     let mut json = global.json;
     let mut update = false;
     let mut force = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut grant: Option<String> = None;
+    let mut no_grant = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
             "--json" => json = true,
             "--update" | "-u" => update = true,
             "--force" | "-f" => force = true,
+            "--yes" | "-y" => {}
+            "--no-grant" => no_grant = true,
+            "--grant" => {
+                index += 1;
+                grant = Some(
+                    args.get(index)
+                        .ok_or_else(|| usage("--grant requires a capability list"))?
+                        .clone(),
+                );
+            }
+            value if value.starts_with("--grant=") => {
+                grant = Some(value["--grant=".len()..].to_owned());
+            }
             value if value.starts_with('-') => {
                 return Err(usage(format!("unknown addon install option: {value}")))
             }
@@ -2169,46 +2722,410 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 path = Some(value.to_owned());
             }
         }
+        index += 1;
     }
-    let path = path.ok_or_else(|| usage("addon install <file> [--update] [--force]"))?;
+    if grant.is_some() && no_grant {
+        return Err(usage("--grant and --no-grant are mutually exclusive"));
+    }
+    let path =
+        path.ok_or_else(|| usage("addon install <file> [--update] [--force] [--grant <caps>]"))?;
     require_maps_archive(&path, "addon install")?;
+
+    let bytes =
+        std::fs::read(&path).map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    let package = metro_package::PackageReader::read(&bytes)
+        .map_err(|error| CliError::Addon(format!("{path}: {error}")))?;
+    let addon = package.manifest.addon.clone();
+    let requested: Vec<Capability> = match &addon {
+        Some(addon) if addon.api == addon::API_VERSION_V2 => addon
+            .capabilities()
+            .iter()
+            .map(|value| {
+                Capability::parse(value)
+                    .ok_or_else(|| usage(format!("unknown capability in manifest: {value}")))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) if grant.is_some() => {
+            return Err(usage("manifest 1 addons have no capabilities to grant"))
+        }
+        _ => Vec::new(),
+    };
+
+    let grant_caps = if grant.is_some() || no_grant || !requested.is_empty() {
+        if no_grant {
+            Vec::new()
+        } else if let Some(spec) = &grant {
+            let capabilities = parse_capabilities(spec)?;
+            for capability in &capabilities {
+                if !requested.contains(capability) {
+                    return Err(usage(format!(
+                        "{} does not request {}",
+                        package.manifest.package.name,
+                        capability.as_str()
+                    )));
+                }
+            }
+            capabilities
+        } else if std::io::stdin().is_terminal() {
+            prompt_capabilities(&package.manifest.package.name, &requested)?
+        } else {
+            return Err(usage(
+                "this addon requests capabilities; pass --grant <list> or --no-grant",
+            ));
+        }
+    } else {
+        Vec::new()
+    };
+    if grant_caps.contains(&Capability::RepoCommit) {
+        let official = addon
+            .as_ref()
+            .filter(|addon| addon.is_official())
+            .ok_or_else(|| usage("repo.commit requires addon.native.official = true"))?;
+        let archive_digest = blake3::hash(&bytes).to_hex().to_string();
+        let key_id = hex_lower(&package.signature.key_id);
+        let status = official_status(
+            &package.manifest.package.name,
+            &package.manifest.package.version,
+            &key_id,
+            official,
+            &archive_digest,
+        );
+        if !status.official() {
+            return Err(usage(format!(
+                "repo.commit is not allowed: {}",
+                status.issues.join("; ")
+            )));
+        }
+    }
+
     let repo = global.open()?;
     let outcome = repo
         .package_manager()
         .install(Path::new(&path), &InstallOptions { update, force })?;
-    match outcome {
-        InstallOutcome::Installed(record) => {
-            if json {
-                println!(
-                    "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"status\":\"installed\"}}}}",
-                    json_string(&record.name),
-                    json_string(&record.package.version),
-                    json_string(&record.package.digest),
-                    json_string(&record.package.key_id)
-                );
-            } else {
-                println!(
-                    "installed {} {} ({})",
-                    record.name, record.package.version, record.package.digest
+    let (record, status) = match outcome {
+        InstallOutcome::Installed(record) => (record, "installed"),
+        InstallOutcome::AlreadyInstalled(record) => (record, "already-installed"),
+    };
+    let mut granted: Vec<Capability> = Vec::new();
+    if !grant_caps.is_empty() {
+        let mut device = DeviceConfig::load()?;
+        let device_id = device.ensure_installation_id()?;
+        let identity = GrantIdentity {
+            digest: record.package.digest.clone(),
+            version: record.package.version.clone(),
+            key_id: record.package.key_id.clone(),
+            repo_id: repo.line_id().to_hex(),
+            user_id: addon_grant::current_user_id(),
+            device_id,
+        };
+        GrantStore::new(repo.metro_dir()).grant(&record.name, &identity, &grant_caps)?;
+        write_grant_audit(&repo, "grant", &record.name);
+        granted = grant_caps;
+    }
+    let granted_json = granted
+        .iter()
+        .map(|capability| json_string(capability.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    if json {
+        println!(
+            "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"status\":{},\"granted\":[{}]}}}}",
+            json_string(&record.name),
+            json_string(&record.package.version),
+            json_string(&record.package.digest),
+            json_string(&record.package.key_id),
+            json_string(status),
+            granted_json
+        );
+    } else if status == "already-installed" {
+        println!(
+            "{} {} is already installed",
+            record.name, record.package.version
+        );
+    } else {
+        println!(
+            "installed {} {} ({})",
+            record.name, record.package.version, record.package.digest
+        );
+    }
+    if !granted.is_empty() && !json {
+        println!(
+            "granted {} for {}",
+            granted
+                .iter()
+                .map(|capability| capability.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            record.name
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn official_status(
+    name: &str,
+    version: &str,
+    key_id: &str,
+    addon: &metro_package::manifest::Addon,
+    archive_digest: &str,
+) -> OfficialStatus {
+    let platform = addon_platform();
+    let entry_present = addon.entry.contains_key(platform) || addon.entry.contains_key("any");
+    let mut status = verify_official(name, version, key_id, archive_digest, platform);
+    if !entry_present {
+        status.platform_covered = false;
+        status
+            .issues
+            .push(format!("package has no entry for {platform}"));
+    }
+    status
+}
+
+fn capability_description(capability: Capability) -> &'static str {
+    match capability {
+        Capability::WorktreeWrite => "change worktree files",
+        Capability::WorktreeDelete => "delete worktree files",
+        Capability::RepoStage => "update the index",
+        Capability::RepoCommit => "commit to the pinned line",
+    }
+}
+
+fn prompt_capabilities(name: &str, requested: &[Capability]) -> Result<Vec<Capability>, CliError> {
+    eprintln!("{name} requests:");
+    for capability in requested {
+        eprintln!(
+            "  {:<16} {}",
+            capability.as_str(),
+            capability_description(*capability)
+        );
+    }
+    eprint!("Grant these capabilities? [y/N] ");
+    use std::io::Write as _;
+    std::io::stderr()
+        .flush()
+        .map_err(|error| CliError::Addon(format!("prompt: {error}")))?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|error| CliError::Addon(format!("prompt: {error}")))?;
+    if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(requested.to_vec())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn cmd_addon_grant(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut name: Option<String> = None;
+    let mut capabilities: Option<String> = None;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--capabilities" | "--capability" => {
+                index += 1;
+                capabilities = Some(
+                    args.get(index)
+                        .ok_or_else(|| usage("--capabilities requires a list"))?
+                        .clone(),
                 );
             }
-        }
-        InstallOutcome::AlreadyInstalled(record) => {
-            if json {
-                println!(
-                    "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"status\":\"already-installed\"}}}}",
-                    json_string(&record.name),
-                    json_string(&record.package.version),
-                    json_string(&record.package.digest),
-                    json_string(&record.package.key_id)
-                );
-            } else {
-                println!(
-                    "{} {} is already installed",
-                    record.name, record.package.version
-                );
+            value if value.starts_with("--capabilities=") => {
+                capabilities = Some(value["--capabilities=".len()..].to_owned());
+            }
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown addon grant option: {value}")))
+            }
+            value => {
+                if name.is_some() {
+                    return Err(usage("addon grant takes one name"));
+                }
+                name = Some(value.to_owned());
             }
         }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| usage("addon grant <name> --capabilities <list>"))?;
+    let spec = capabilities.ok_or_else(|| usage("addon grant requires --capabilities"))?;
+    let requested = parse_capabilities(&spec)?;
+    let repo = global.open()?;
+    let manager = repo.package_manager();
+    let view = manager.show(&name)?;
+    let addon = view
+        .manifest
+        .addon
+        .clone()
+        .ok_or_else(|| usage(format!("{name} is a data package, not an addon")))?;
+    if addon.api != addon::API_VERSION_V2 {
+        return Err(usage(format!(
+            "{name} is an api=1 addon and has no capabilities"
+        )));
+    }
+    let declared: Vec<Capability> = addon
+        .capabilities()
+        .iter()
+        .map(|value| {
+            Capability::parse(value)
+                .ok_or_else(|| usage(format!("unknown capability in manifest: {value}")))
+        })
+        .collect::<Result<_, _>>()?;
+    for capability in &requested {
+        if !declared.contains(capability) {
+            return Err(usage(format!(
+                "{name} does not request {}",
+                capability.as_str()
+            )));
+        }
+    }
+    let record = manager
+        .list()?
+        .into_iter()
+        .find(|record| record.name == name)
+        .ok_or_else(|| usage(format!("{name} is not installed")))?;
+    if requested.contains(&Capability::RepoCommit) {
+        if !addon.is_official() {
+            return Err(usage("repo.commit requires addon.native.official = true"));
+        }
+        let status = official_status(
+            &name,
+            &record.package.version,
+            &record.package.key_id,
+            &addon,
+            &record.package.archive_digest,
+        );
+        if !status.official() {
+            return Err(usage(format!(
+                "repo.commit is not allowed: {}",
+                status.issues.join("; ")
+            )));
+        }
+    }
+    let mut device = DeviceConfig::load()?;
+    let device_id = device.ensure_installation_id()?;
+    let identity = GrantIdentity {
+        digest: record.package.digest.clone(),
+        version: record.package.version.clone(),
+        key_id: record.package.key_id.clone(),
+        repo_id: repo.line_id().to_hex(),
+        user_id: addon_grant::current_user_id(),
+        device_id,
+    };
+    let entry = GrantStore::new(repo.metro_dir()).grant(&name, &identity, &requested)?;
+    write_grant_audit(&repo, "grant", &name);
+    if json {
+        println!(
+            "{{\"grant\":{{\"name\":{},\"digest\":{},\"version\":{},\"capabilities\":[{}],\"revoked\":{}}}}}",
+            json_string(&name),
+            json_string(&entry.digest),
+            json_string(&entry.version),
+            entry
+                .capabilities
+                .iter()
+                .map(|capability| json_string(capability.as_str()))
+                .collect::<Vec<_>>()
+                .join(","),
+            entry.revoked
+        );
+    } else {
+        println!(
+            "granted {} to {} {}",
+            entry
+                .capabilities
+                .iter()
+                .map(|capability| capability.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            name,
+            entry.version
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_addon_revoke(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut name: Option<String> = None;
+    let mut capability: Option<Capability> = None;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--capability" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| usage("--capability requires a name"))?;
+                capability = Some(
+                    Capability::parse(value)
+                        .ok_or_else(|| usage(format!("unknown capability: {value}")))?,
+                );
+            }
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown addon revoke option: {value}")))
+            }
+            value => {
+                if name.is_some() {
+                    return Err(usage("addon revoke takes one name"));
+                }
+                name = Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| usage("addon revoke <name> [--capability <name>]"))?;
+    let repo = global.open()?;
+    GrantStore::new(repo.metro_dir()).revoke(&name, capability)?;
+    write_grant_audit(&repo, "revoke", &name);
+    if json {
+        println!(
+            "{{\"revoked\":{},\"capability\":{}}}",
+            json_string(&name),
+            capability
+                .map(|capability| json_string(capability.as_str()))
+                .unwrap_or_else(|| "null".to_owned())
+        );
+    } else {
+        match capability {
+            Some(capability) => println!("revoked {} from {name}", capability.as_str()),
+            None => println!("revoked all capabilities for {name}"),
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut txid: Option<String> = None;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--rollback" => {
+                index += 1;
+                txid = Some(
+                    args.get(index)
+                        .ok_or_else(|| usage("--rollback requires a txid"))?
+                        .clone(),
+                );
+            }
+            value => return Err(usage(format!("unknown addon apply option: {value}"))),
+        }
+        index += 1;
+    }
+    let txid = txid.ok_or_else(|| usage("addon apply --rollback <txid>"))?;
+    let repo = global.open()?;
+    let restored = addon_apply::rollback(&repo, &txid)
+        .map_err(|error| CliError::Addon(format!("{}: {}", error.code, error.message)))?;
+    write_grant_audit(&repo, "rollback", &txid);
+    if json {
+        println!(
+            "{{\"rollback\":{{\"txid\":{},\"restored\":{}}}}}",
+            json_string(&txid),
+            restored
+        );
+    } else {
+        println!("rolled back {restored} path(s) for {txid}");
     }
     Ok(EXIT_OK)
 }
@@ -2299,6 +3216,26 @@ fn cmd_addon_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let name = name.ok_or_else(|| usage("addon show <name>"))?;
     let repo = global.open()?;
     let view = repo.package_manager().show(&name)?;
+    let addon = view.manifest.addon.clone();
+    let (grant_state, granted) = match &addon {
+        Some(_) => {
+            let device_id = DeviceConfig::load()?.installation_id.unwrap_or_default();
+            let identity = GrantIdentity {
+                digest: view.package.digest.clone(),
+                version: view.package.version.clone(),
+                key_id: view.package.key_id.clone(),
+                repo_id: repo.line_id().to_hex(),
+                user_id: addon_grant::current_user_id(),
+                device_id,
+            };
+            let store = GrantStore::new(repo.metro_dir());
+            (
+                store.state(&name, &identity),
+                store.granted_capabilities(&name, &identity),
+            )
+        }
+        None => (GrantState::None, BTreeSet::new()),
+    };
     if json {
         let dependencies: Vec<String> = view
             .manifest
@@ -2307,6 +3244,23 @@ fn cmd_addon_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
             .iter()
             .map(|(name, range)| format!("{}:{}", json_string(name), json_string(range)))
             .collect();
+        let addon_json = match &addon {
+            Some(addon) => format!(
+                "{{\"api\":{},\"official\":{},\"runtime\":{},\"capabilities_requested\":[{}],\"capabilities_granted\":[{}],\"grant_state\":{}}}",
+                addon.api,
+                addon.is_official(),
+                json_string(&addon.runtime),
+                addon
+                    .capabilities()
+                    .iter()
+                    .map(|value| json_string(value))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                capability_strings(&granted),
+                json_string(grant_state.as_str())
+            ),
+            None => "null".to_owned(),
+        };
         println!(
             "{{\"package\":{{\"name\":{},\"version\":{},\"digest\":{},\"key_id\":{},\"owner\":{},\"source\":{},\"path\":{},\"enabled\":{},\"description\":{},\"license\":{},\"dependencies\":{{{}}},\"addon\":{}}}}}",
             json_string(&view.name),
@@ -2320,7 +3274,7 @@ fn cmd_addon_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
             json_string(&view.manifest.package.description),
             json_string(&view.manifest.package.license),
             dependencies.join(","),
-            view.manifest.addon.is_some()
+            addon_json
         );
     } else {
         println!("package {} {}", view.name, view.package.version);
@@ -2335,8 +3289,29 @@ fn cmd_addon_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
         if !view.manifest.package.license.is_empty() {
             println!("  license {}", view.manifest.package.license);
         }
-        if view.manifest.addon.is_some() {
-            println!("  addon yes");
+        if let Some(addon) = &addon {
+            println!("  addon api {}", addon.api);
+            println!("  runtime {}", addon.runtime);
+            if addon.is_official() {
+                println!("  profile official-native");
+            }
+            if !addon.permissions().is_empty() {
+                println!("  permissions {}", addon.permissions().join(","));
+            }
+            if !addon.capabilities().is_empty() {
+                println!("  capabilities {}", addon.capabilities().join(","));
+            }
+            println!("  grant {}", grant_state.as_str());
+            if !granted.is_empty() {
+                println!(
+                    "  granted {}",
+                    granted
+                        .iter()
+                        .map(|capability| capability.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
         }
         for (name, range) in &view.manifest.package.dependencies {
             println!("  dependency {name} {range}");
@@ -3648,6 +4623,108 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
         );
     } else if !global.quiet {
         println!("Initialized empty metro repository in {}", target.display());
+    }
+    Ok(EXIT_OK)
+}
+
+const DURABILITY_KEY: &str = "durability.mode";
+
+fn cmd_config(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let subcommand = args
+        .first()
+        .ok_or_else(|| usage("config requires a subcommand: get, set"))?;
+    let rest = &args[1..];
+    match subcommand.as_str() {
+        "get" => cmd_config_get(global, rest),
+        "set" => cmd_config_set(global, rest),
+        other => Err(usage(format!("unknown config subcommand: {other}"))),
+    }
+}
+
+fn cmd_config_get(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut key: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown config get option: {value}")))
+            }
+            value => {
+                if key.is_some() {
+                    return Err(usage("config get takes exactly one key"));
+                }
+                key = Some(value);
+            }
+        }
+    }
+    let key = key.ok_or_else(|| usage("config get requires a key (durability.mode)"))?;
+    if key != DURABILITY_KEY {
+        return Err(usage(format!(
+            "unknown config key: {key} (expected {DURABILITY_KEY})"
+        )));
+    }
+    let repo = global.open()?;
+    let durability = repo.durability();
+    if json {
+        println!(
+            "{{\"key\":{},\"value\":{}}}",
+            json_string(DURABILITY_KEY),
+            json_string(durability_name(durability))
+        );
+    } else {
+        println!("{}", durability_name(durability));
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_config_set(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut key: Option<&str> = None;
+    let mut value: Option<&str> = None;
+    let mut yes = false;
+    for arg in args {
+        match arg.as_str() {
+            "--yes" => yes = true,
+            other if other.starts_with('-') => {
+                return Err(usage(format!("unknown config set option: {other}")))
+            }
+            other => {
+                if key.is_none() {
+                    key = Some(other);
+                } else if value.is_none() {
+                    value = Some(other);
+                } else {
+                    return Err(usage("config set takes exactly <key> <value>"));
+                }
+            }
+        }
+    }
+    let key = key.ok_or_else(|| usage("config set requires <key> <value>"))?;
+    let value = value.ok_or_else(|| usage("config set requires <key> <value>"))?;
+    if key != DURABILITY_KEY {
+        return Err(usage(format!(
+            "unknown config key: {key} (expected {DURABILITY_KEY})"
+        )));
+    }
+    let durability = parse_durability(value)?;
+    if durability == Durability::Unsafe && !yes {
+        return Err(usage("config set durability.mode unsafe requires --yes"));
+    }
+    let mut repo = global.open()?;
+    repo.set_durability(durability)?;
+    if durability == Durability::Unsafe {
+        eprintln!(
+            "warning: durability.mode=unsafe\n  fsync is disabled. A power loss or crash can lose recent writes.\n  commit verification and gc/pack durability remain enabled.\n  This mode is intended for benchmarks and presentations only."
+        );
+    }
+    if global.json {
+        println!(
+            "{{\"key\":{},\"value\":{}}}",
+            json_string(DURABILITY_KEY),
+            json_string(durability_name(durability))
+        );
+    } else if !global.quiet {
+        println!("{DURABILITY_KEY} = {}", durability_name(durability));
     }
     Ok(EXIT_OK)
 }

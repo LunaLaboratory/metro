@@ -12,11 +12,15 @@ export {
 export type { JsonObject, JsonValue } from "./json.js";
 export type { Logger } from "./log.js";
 export type {
+  Capability,
   CommitEntry,
   LineEntry,
   Page,
   PageParams,
   RepoApi,
+  RepoApplyChange,
+  RepoApplyParams,
+  RepoApplyResult,
   RepoDiffParams,
   RepoDiffResult,
   RepoDiffTarget,

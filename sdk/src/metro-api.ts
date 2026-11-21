@@ -125,6 +125,34 @@ export interface RepoApi {
   diff(params?: RepoDiffParams): Promise<RepoDiffResult>;
   tags(params?: PageParams): Promise<RepoTagsResult>;
   lines(params?: PageParams): Promise<RepoLinesResult>;
+  /** MetroAPI v2 only. Requires a granted write capability. */
+  apply(params: RepoApplyParams): Promise<RepoApplyResult>;
+}
+
+/** Capability names accepted by `manifest = 2`. */
+export type Capability =
+  | "worktree.write"
+  | "worktree.delete"
+  | "repo.stage"
+  | "repo.commit";
+
+export type RepoApplyChange =
+  | { readonly op: "put"; readonly path: string; readonly staging: string }
+  | { readonly op: "delete"; readonly path: string }
+  | { readonly op: "rename"; readonly from: string; readonly to: string };
+
+export interface RepoApplyParams {
+  readonly changes: readonly RepoApplyChange[];
+  readonly stage?: boolean;
+  readonly commit?: { readonly message: string };
+}
+
+export interface RepoApplyResult {
+  readonly changed: string[];
+  readonly staged: boolean;
+  readonly commit: string | null;
+  readonly line: string;
+  readonly txid: string;
 }
 
 export interface WorktreeApi {
@@ -272,6 +300,17 @@ function checkLines(result: JsonObject, method: string): void {
   requirePage(result, method, checkLineEntry);
 }
 
+function checkApply(result: JsonObject, method: string): void {
+  const changed = result["changed"];
+  if (!Array.isArray(changed) || !changed.every((item) => typeof item === "string")) {
+    throw malformed(method, "changed must be an array of strings");
+  }
+  requireBoolean(result, "staged", method);
+  requireNullableString(result, "commit", method);
+  requireString(result, "line", method);
+  requireString(result, "txid", method);
+}
+
 function checkWorktreeRead(result: JsonObject, method: string): void {
   requireString(result, "path", method);
   requireInteger(result, "offset", method);
@@ -348,6 +387,15 @@ export class RepoClient extends ClientBase implements RepoApi {
 
   lines(params: PageParams = {}): Promise<RepoLinesResult> {
     return this.call("repo.lines", compactParams({ limit: params.limit, cursor: params.cursor }), checkLines);
+  }
+
+  apply(params: RepoApplyParams): Promise<RepoApplyResult> {
+    const body: JsonObject = {
+      changes: params.changes as unknown as JsonValue,
+    };
+    if (params.stage !== undefined) body.stage = params.stage;
+    if (params.commit !== undefined) body.commit = params.commit as unknown as JsonValue;
+    return this.call("repo.apply", body, checkApply);
   }
 }
 

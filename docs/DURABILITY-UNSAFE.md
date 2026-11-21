@@ -1,8 +1,8 @@
 # Durability unsafe 仕様（D30）
 
-- 版: 1.1
+- 版: 1.3
 
-- 状態: **仕様決定済み（2026-11-19）。実装前**
+- 状態: **実装済み（CLI / audit。2026-11-21）。100k 正式値と電源断 VM は残り**
 - 関連: `VRW.md` §6、`VRW-API.md`、`BENCHMARK.md`
 - 目的: `durability.mode = "unsafe"` の設定・CLI・警告・不変条件を固定する。
 
@@ -197,7 +197,7 @@ metro config set durability.mode critical
 
 ---
 
-## 10. 実装状況（v1.1）
+## 10. 実装状況（v1.3）
 
 U0 として以下を実装した。
 
@@ -208,17 +208,71 @@ U0 として以下を実装した。
 - `status --json` の `"durability"`、`commit` / `fsck` の警告
 - `file_fsync` カウンタによる CLI テスト
 
-未実装（U0 の残り）:
+U0 の残りとして 2026-11-21（W5）に以下を実装した。
 
-- `metro config get|set durability.mode`
-- audit の fsync 省略
-- 100k の正式比較（O0）
-- 電源断 VM マトリクス
+- `metro config get durability.mode`（plain / `--json`）
+- `metro config set durability.mode <critical|unsafe>`
+  - `unsafe` は `--yes` 必須（§9.2）。成功時に §2.1 の警告を stderr へ出す
+  - `critical` は即時。未知キー / 未知値 / 引数不足 / 余剰引数は usage error（exit 2、書込みなし）
+  - 書込みは `Global::open()` → `Repository::set_durability` 経由（config.toml を直接編集しない）
+- audit の durability 対応
+  - `audit::record_with(metro_dir, action, head, durability)` を追加
+  - `critical`: 追記後に `sync_all`
+  - `unsafe`: fsync なし（lock / 末尾修復 / hash chain は維持）
+  - `record()` は `Critical` の薄い wrapper（repo を持たない package / remote 用）
+  - `Repository` の audit 呼出しは `self.durability()` を渡す
+  - テスト: `audit::tests::unsafe_skips_fsync_and_critical_syncs`（path 別のテスト専用カウンタ）
+- CLI テスト: `config_get_and_set_durability_mode`（get / json / `--yes` 必須 / 復帰 / usage error）
 
-10k add の参考値: critical 2.457 s / unsafe 0.648 s（約3.8倍）。
-詳細は `docs/bench/2026-11-20-unsafe-u0.md`。
+既知の差（意図的に未変更）:
+
+- `RepoConfig::save` は `atomic_write`（critical）のまま。`config set` / `init` の
+  config.toml 書込みだけは unsafe でも fsync する。安全性を下げる方向ではないため許容。
+- `package` / `remote` の audit は repo を持たない経路では `Critical` のまま。
+
+未実装（残り）:
+
+- Windows NTFS 100k の正式比較。単発の生値はホスト競合・温度不一致で比較不能
+  （gc が両モード critical 固定なのに 33 倍差）。再測定条件は
+  `docs/bench/2026-11-21-w5-100k.md` §6。
+- unsafe × 電源断 VM マトリクス（§9.8）。必要セットアップは同ベンチ資料 §8。
+
+2026-11-21 の WSL2/ext4 100k（warm、3 反復中央値）:
+
+| 操作 | critical | unsafe |
+|---|---:|---:|
+| add（初回） | 31.770 | 4.893 |
+| commit（初回） | 0.609 | 0.251 |
+| add（全変更） | 28.688 | 5.115 |
+| commit（変更後） | 0.518 | 0.277 |
+| checkout | 2.130 | 2.106 |
+| gc --pack | 1.870 | 1.869 |
+| fsck | 2.308 | 2.237 |
+
+cold（`wsl -u root` で `drop_caches`、3 反復中央値）:
+
+| 操作 | critical | unsafe |
+|---|---:|---:|
+| add（初回） | 35.416 | 9.325 |
+| commit（初回） | 0.608 | 0.287 |
+| add（全変更） | 31.292 | 6.413 |
+| checkout | 3.062 | 2.416 |
+| gc --pack | 2.314 | 2.159 |
+| fsck | 2.745 | 2.705 |
+
+- write 系は unsafe で 1.9–6.5×（warm）、1.9–4.9×（cold）高速。
+  読み取り / gc は critical 固定で差なし。
+- critical は 2026-11-15 の参考値から退行していない。
+- 詳細・反復値・環境: `docs/bench/2026-11-21-w5-100k.md`。
+
+10k add の参考値（W5 再測）: critical 2.571 s / unsafe 0.433 s（約 5.9 倍）。
+旧 U0 時点の値（2.457 / 0.648）は `docs/bench/2026-11-20-unsafe-u0.md`。
 
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-20: v1.1 §10 実装状況（U0）を追記。
+- 2026-11-21: v1.2 `config get|set durability.mode` と audit fsync 対応を追記。
+  100k 正式値・電源断 VM は残りと明記。
+- 2026-11-21: v1.3 WSL2/ext4 100k × 3 反復（warm / cold）を完了し、§10 に中央値を追記。
+  Windows 正式値・電源断 VM は残り。

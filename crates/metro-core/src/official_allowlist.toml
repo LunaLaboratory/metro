@@ -1,0 +1,4 @@
+# Official native addon digest allowlist (D31 / OFFICIAL-TRUST.md).
+# Updated at release time; never fetched at runtime.
+version = 1
+addons = []

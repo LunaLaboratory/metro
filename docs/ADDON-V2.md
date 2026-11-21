@@ -2,7 +2,7 @@
 
 - 版: 1.0
 
-- 状態: **仕様決定済み（2026-11-19）。実装前**
+- 状態: **A1 / A2 実装済み（2026-11-21）。A3 は実装済み・D31 official native の再承認待ち**
 - 関連: `VRW.md` §7、`VRW-API.md`、`OFFICIAL-TRUST.md`、`METRO-API-V2.md`、`PACKAGE.md`
 - 目的: `manifest = 2` / `api = 2` の schema、grant、CLI UX、`repo.apply` を実装可能な粒度で固定する。
 
@@ -345,3 +345,7 @@ SDK の minor bump で提供する。既存 api=1 の API は変えない。
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
+- 2026-11-21: A1（`manifest = 2` / capability / grant / audit / `addon list`）を実装。
+  `crates/metro-core/src/addon_grant.rs`、`metro-cli` の `addon install|grant|revoke|list|show`、
+  api=2 の起動（`METRO_ADDON_API` / `METRO_ADDON_CAPABILITIES` / `METRO_ADDON_STAGING`）。
+  `repo.commit` は official 未実装のため grant を拒否する。A2 / A3 は継続。

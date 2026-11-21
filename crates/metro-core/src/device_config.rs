@@ -34,6 +34,9 @@ pub struct DeviceConfig {
     pub node: NodeConfig,
     #[serde(default)]
     pub cache: CacheConfig,
+    /// Stable id for D32 capability grants (32 lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +61,7 @@ impl Default for DeviceConfig {
             format_version: DEVICE_CONFIG_FORMAT_VERSION,
             node: NodeConfig::default(),
             cache: CacheConfig::default(),
+            installation_id: None,
         }
     }
 }
@@ -66,6 +70,13 @@ impl DeviceConfig {
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.format_version != DEVICE_CONFIG_FORMAT_VERSION {
             return Err(CoreError::UnsupportedFormat(self.format_version));
+        }
+        if let Some(id) = &self.installation_id {
+            if !crate::addon_grant::is_installation_id(id) {
+                return Err(CoreError::Config(
+                    "installation_id must be 32 lowercase hex characters".to_owned(),
+                ));
+            }
         }
         if let Some(path) = &self.node.path {
             if path.is_empty() {
@@ -90,6 +101,17 @@ impl DeviceConfig {
             .addons_max_mib
             .unwrap_or(DEFAULT_ADDON_CACHE_MIB)
             .saturating_mul(1024 * 1024)
+    }
+
+    /// Return the installation id, creating and persisting one on first use.
+    pub fn ensure_installation_id(&mut self) -> Result<String, CoreError> {
+        if let Some(id) = &self.installation_id {
+            return Ok(id.clone());
+        }
+        let id = crate::addon_grant::new_installation_id();
+        self.installation_id = Some(id.clone());
+        self.save()?;
+        Ok(id)
     }
 
     pub fn load_from(path: &Path) -> Result<Option<Self>, CoreError> {
@@ -193,6 +215,7 @@ mod tests {
             cache: CacheConfig {
                 addons_max_mib: Some(64),
             },
+            installation_id: None,
         };
         config.save_to(&path).unwrap();
         assert_eq!(DeviceConfig::load_from(&path).unwrap(), Some(config));
