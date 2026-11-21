@@ -2,6 +2,7 @@ import { JsonParseError, parseJsonStrict, type JsonObject, type JsonValue } from
 
 export const TIMETABLE_VERSION = "timetable/0.1";
 export const METRO_API_VERSION = 1;
+export const METRO_API_VERSION_MAX = 2;
 
 export const MAX_MESSAGE_BYTES = 1024 * 1024;
 export const MAX_ID_BYTES = 64;

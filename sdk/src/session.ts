@@ -7,6 +7,7 @@ import { createLogger, type Logger } from "./log.js";
 import {
   RepoClient,
   WorktreeClient,
+  type Capability,
   type RpcTransport,
 } from "./metro-api.js";
 import {
@@ -14,6 +15,7 @@ import {
   MAX_OUTSTANDING_REQUESTS,
   MAX_QUEUE_FRAMES,
   METRO_API_VERSION,
+  METRO_API_VERSION_MAX,
   ProtocolError,
   TIMETABLE_VERSION,
   parseFrameBytes,
@@ -44,8 +46,14 @@ interface PendingRequest {
 type SessionState = "pre_run" | "running" | "finished" | "shutdown";
 
 function parseRunParams(params: JsonObject): string[] {
-  if (params.api !== METRO_API_VERSION) {
-    throw new RpcError("INVALID_PARAMS", `addon.run api must be ${METRO_API_VERSION}`);
+  if (
+    params.api !== METRO_API_VERSION &&
+    params.api !== METRO_API_VERSION_MAX
+  ) {
+    throw new RpcError(
+      "INVALID_PARAMS",
+      `addon.run api must be ${METRO_API_VERSION} or ${METRO_API_VERSION_MAX}`,
+    );
   }
   if (params.protocol !== TIMETABLE_VERSION) {
     throw new RpcError("INVALID_PARAMS", `addon.run protocol must be "${TIMETABLE_VERSION}"`);
@@ -465,11 +473,19 @@ export class AddonSession {
       request: (method, params) => this.request(method, params),
     };
 
+    const capabilities = (process.env.METRO_ADDON_CAPABILITIES ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter((value): value is Capability => value.length > 0);
+    const staging = process.env.METRO_ADDON_STAGING;
+
     return {
       args: Object.freeze([...args]),
       repo: new RepoClient(transport),
       worktree: new WorktreeClient(transport),
       log: this.logger,
+      capabilities: Object.freeze(capabilities),
+      staging: staging === undefined || staging === "" ? null : staging,
       progress: (value: number) => {
         this.sendProgress(value);
       },

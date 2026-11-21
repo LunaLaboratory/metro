@@ -211,7 +211,7 @@ test("invalid addon.run params return INVALID_PARAMS without started", async () 
     type: "request",
     id: "m-1",
     method: "addon.run",
-    params: { api: 2, protocol: PROTOCOL, args: [] },
+    params: { api: 3, protocol: PROTOCOL, args: [] },
   });
 
   const error = await harness.nextFrame();
