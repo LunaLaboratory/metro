@@ -983,7 +983,7 @@ fn package_install_verify_and_remove() {
 
     let show = metro(&dir, &["addon", "show", "demo", "--json"]);
     assert!(show.status.success(), "{}", stderr(&show));
-    assert!(stdout(&show).contains("\"addon\":true"));
+    assert!(stdout(&show).contains("\"addon\":{\"api\":1"));
     assert!(stdout(&show).contains("\"owner\":\"alice\""));
 
     // A second key exists but is not trusted: install and verify must reject it.
@@ -1533,4 +1533,279 @@ rl.on("line", (line) => {
     assert!(!unknown.status.success());
     let data = metro(&dir, &["addon", "list"]);
     assert!(data.status.success());
+}
+
+#[test]
+fn config_get_and_set_durability_mode() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+
+    let plain = metro(&dir, &["config", "get", "durability.mode"]);
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    assert_eq!(stdout(&plain).trim(), "critical");
+
+    let json = metro(&dir, &["config", "get", "durability.mode", "--json"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    assert_eq!(
+        stdout(&json).trim(),
+        "{\"key\":\"durability.mode\",\"value\":\"critical\"}"
+    );
+
+    // unsafe needs an explicit --yes and must not write on refusal.
+    let refused = metro(&dir, &["config", "set", "durability.mode", "unsafe"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("requires --yes"),
+        "{}",
+        stderr(&refused)
+    );
+    let still = metro(&dir, &["config", "get", "durability.mode"]);
+    assert_eq!(stdout(&still).trim(), "critical");
+
+    let unsafe_set = metro(
+        &dir,
+        &["config", "set", "durability.mode", "unsafe", "--yes"],
+    );
+    assert!(unsafe_set.status.success(), "{}", stderr(&unsafe_set));
+    assert!(
+        stderr(&unsafe_set).contains("warning: durability.mode=unsafe"),
+        "{}",
+        stderr(&unsafe_set)
+    );
+    let mode = metro(&dir, &["config", "get", "durability.mode"]);
+    assert_eq!(stdout(&mode).trim(), "unsafe");
+    let status = metro(&dir, &["status", "--json"]);
+    assert!(
+        stdout(&status).contains("\"durability\":\"unsafe\""),
+        "{}",
+        stdout(&status)
+    );
+
+    // critical is immediate and needs no --yes.
+    let critical_set = metro(&dir, &["config", "set", "durability.mode", "critical"]);
+    assert!(critical_set.status.success(), "{}", stderr(&critical_set));
+    assert!(!stderr(&critical_set).contains("warning: durability.mode=unsafe"));
+    let mode = metro(&dir, &["config", "get", "durability.mode", "--json"]);
+    assert_eq!(
+        stdout(&mode).trim(),
+        "{\"key\":\"durability.mode\",\"value\":\"critical\"}"
+    );
+
+    // Invalid invocations are usage errors and leave the config untouched.
+    for args in [
+        vec!["config", "get", "core.max_object_size"],
+        vec!["config", "get"],
+        vec!["config", "get", "durability.mode", "extra"],
+        vec!["config", "set", "durability.mode"],
+        vec!["config", "set", "durability.mode", "fast"],
+        vec!["config", "set", "core.max_object_size", "1"],
+        vec![
+            "config",
+            "set",
+            "durability.mode",
+            "unsafe",
+            "extra",
+            "--yes",
+        ],
+        vec!["config", "set", "durability.mode", "critical", "--bogus"],
+    ] {
+        let output = metro(&dir, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args={args:?} stderr={}",
+            stderr(&output)
+        );
+        let mode = metro(&dir, &["config", "get", "durability.mode"]);
+        assert_eq!(stdout(&mode).trim(), "critical", "args={args:?}");
+    }
+}
+
+#[test]
+fn addon_v2_capabilities_require_a_matching_grant() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let envs = [("HOME", home.as_path()), ("USERPROFILE", home.as_path())];
+    let generated = metro_env(&dir, &["key", "generate"], &envs);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let text = stdout(&generated);
+    let id = text
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .strip_prefix("key ")
+        .unwrap()
+        .to_owned();
+    assert!(
+        metro_env(&dir, &["key", "trust", &id, "--owner", "alice"], &envs)
+            .status
+            .success()
+    );
+    fs::write(dir.path().join("a.txt"), b"head\n").unwrap();
+    assert!(metro(&dir, &["add", "a.txt"]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "base"]).status.success());
+
+    let source = dir.path().join("cap-addon");
+    fs::create_dir_all(source.join("bin")).unwrap();
+    fs::write(
+        source.join("metro.toml"),
+        "manifest = 2\n[package]\nname = \"cap-addon\"\nversion = \"1.0.0\"\n[package.compat]\nmetro = \">=0.1.0,<1.0.0\"\n[addon]\napi = 2\nruntime = \"node\"\n[addon.capabilities]\nallow = [\"worktree.write\", \"repo.stage\"]\n[addon.entry]\nany = \"bin/addon.js\"\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("bin/addon.js"),
+        r#"
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+rl.on("line", (line) => {
+  if (line === "") return;
+  const message = JSON.parse(line);
+  if (message.type === "request" && message.method === "addon.run") {
+    send({ type: "notification", method: "addon.progress", params: { phase: "started" } });
+    send({ type: "request", id: "a-1", method: "repo.head", params: {} });
+    return;
+  }
+  if (message.type === "response" && message.id === "a-1") {
+    send({ type: "response", id: "m-1", result: {
+      ok: true,
+      api: process.env.METRO_ADDON_API,
+      caps: process.env.METRO_ADDON_CAPABILITIES || "",
+      staging: Boolean(process.env.METRO_ADDON_STAGING),
+      head: message.result.head,
+    } });
+    return;
+  }
+  if (message.type === "notification" && message.method === "addon.shutdown") process.exit(0);
+});
+"#,
+    )
+    .unwrap();
+    let archive = dir.path().join("cap-addon.maps");
+    let built = metro_env(
+        &dir,
+        &[
+            "addon",
+            "build",
+            "cap-addon",
+            "--key",
+            &id,
+            "--out",
+            archive.to_str().unwrap(),
+        ],
+        &envs,
+    );
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    // Capabilities without an explicit grant decision are refused non-interactively.
+    let undecided = metro_env(
+        &dir,
+        &["addon", "install", archive.to_str().unwrap()],
+        &envs,
+    );
+    assert!(!undecided.status.success());
+    assert!(
+        stderr(&undecided).contains("--grant"),
+        "{}",
+        stderr(&undecided)
+    );
+
+    let installed = metro_env(
+        &dir,
+        &["addon", "install", archive.to_str().unwrap(), "--no-grant"],
+        &envs,
+    );
+    assert!(installed.status.success(), "{}", stderr(&installed));
+    let listed = metro_env(&dir, &["addon", "list", "--json"], &envs);
+    let body = stdout(&listed);
+    assert!(body.contains("\"grant_state\":\"none\""), "{body}");
+    assert!(
+        body.contains("\"capabilities_requested\":[\"worktree.write\",\"repo.stage\"]"),
+        "{body}"
+    );
+
+    let refused = metro_env(&dir, &["addon", "run", "cap-addon"], &envs);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("no grant"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let bad_grant = metro_env(
+        &dir,
+        &[
+            "addon",
+            "grant",
+            "cap-addon",
+            "--capabilities",
+            "repo.commit",
+        ],
+        &envs,
+    );
+    assert!(!bad_grant.status.success());
+
+    let granted = metro_env(
+        &dir,
+        &[
+            "addon",
+            "grant",
+            "cap-addon",
+            "--capabilities",
+            "worktree.write,repo.stage",
+        ],
+        &envs,
+    );
+    assert!(granted.status.success(), "{}", stderr(&granted));
+    let listed = metro_env(&dir, &["addon", "list", "--json"], &envs);
+    assert!(
+        stdout(&listed).contains("\"grant_state\":\"granted\""),
+        "{}",
+        stdout(&listed)
+    );
+
+    let ran = metro_env(&dir, &["addon", "run", "cap-addon", "--json"], &envs);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let body = stdout(&ran);
+    assert!(body.contains("\"api\":\"2\""), "{body}");
+    assert!(
+        body.contains("\"caps\":\"worktree.write,repo.stage\""),
+        "{body}"
+    );
+    assert!(body.contains("\"staging\":true"), "{body}");
+    assert!(body.contains("\"head\":\"b3:"), "{body}");
+
+    assert!(metro_env(
+        &dir,
+        &[
+            "addon",
+            "revoke",
+            "cap-addon",
+            "--capability",
+            "worktree.write"
+        ],
+        &envs
+    )
+    .status
+    .success());
+    let ran = metro_env(&dir, &["addon", "run", "cap-addon", "--json"], &envs);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    assert!(
+        stdout(&ran).contains("\"caps\":\"repo.stage\""),
+        "{}",
+        stdout(&ran)
+    );
+
+    assert!(metro_env(&dir, &["addon", "revoke", "cap-addon"], &envs)
+        .status
+        .success());
+    let revoked = metro_env(&dir, &["addon", "run", "cap-addon"], &envs);
+    assert!(!revoked.status.success());
+    assert!(stderr(&revoked).contains("revoked"), "{}", stderr(&revoked));
 }

@@ -7,6 +7,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod addon;
 pub mod addon_api;
 pub mod addon_cache;
+pub mod addon_grant;
 pub mod addon_index;
 pub mod audit;
 pub mod branchline;
@@ -38,6 +39,7 @@ pub use addon::{
 };
 pub use addon_api::{AddonApi, ApiError};
 pub use addon_cache::{AddonCache, CacheMetadata, CachedAddon, CachedAddonView};
+pub use addon_grant::{Capability, GrantEntry, GrantIdentity, GrantState, GrantStore, Grants};
 pub use addon_index::{AddonIndex, GlobalIndex, HostTrust, IndexError};
 pub use branchline::{BranchlineConfig, BranchlineEntry, Branchlines};
 pub use device_config::{device_config_path, DeviceConfig};

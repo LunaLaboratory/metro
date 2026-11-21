@@ -457,7 +457,8 @@ impl Repository {
         };
         let meta = LineMeta::new(id, name, parent, source_name, now_ns());
         self.lines.write(&meta)?;
-        let _ = crate::audit::record(&self.metro_dir, "line.add", source_head);
+        let _ =
+            crate::audit::record_with(&self.metro_dir, "line.add", source_head, self.durability());
         Ok(meta)
     }
 
@@ -476,7 +477,12 @@ impl Repository {
         };
         meta.name = new_name.to_owned();
         self.lines.write(&meta)?;
-        let _ = crate::audit::record(&self.metro_dir, "line.rename", ObjectId::ZERO);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "line.rename",
+            ObjectId::ZERO,
+            self.durability(),
+        );
         Ok(meta)
     }
 
@@ -535,7 +541,12 @@ impl Repository {
             self.durability(),
         )?;
         self.lines.remove_current_next()?;
-        let _ = crate::audit::record(&self.metro_dir, "line.change", target_state.head);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "line.change",
+            target_state.head,
+            self.durability(),
+        );
         Ok(meta)
     }
 
@@ -630,7 +641,12 @@ impl Repository {
             };
             registry.branches.insert(name.to_owned(), entry.clone());
             registry.write(&self.metro_dir)?;
-            let _ = crate::audit::record(&self.metro_dir, "branchline.add", head);
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "branchline.add",
+                head,
+                self.durability(),
+            );
             Ok(entry)
         })
     }
@@ -693,7 +709,12 @@ impl Repository {
         }
         registry.branches.remove(name);
         registry.write(&self.metro_dir)?;
-        let _ = crate::audit::record(&self.metro_dir, "branchline.remove", ObjectId::ZERO);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "branchline.remove",
+            ObjectId::ZERO,
+            self.durability(),
+        );
         Ok(())
     }
 
@@ -771,7 +792,8 @@ impl Repository {
                 None,
                 &[],
             )?;
-            let _ = crate::audit::record(&self.metro_dir, "sideline.add", head);
+            let _ =
+                crate::audit::record_with(&self.metro_dir, "sideline.add", head, self.durability());
             Ok(entry)
         })
     }
@@ -816,7 +838,12 @@ impl Repository {
             atomic_write(&destination, &bytes)?;
             copied += 1;
         }
-        let _ = crate::audit::record(&self.metro_dir, "sideline.pack", ObjectId::ZERO);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "sideline.pack",
+            ObjectId::ZERO,
+            self.durability(),
+        );
         let meta = PackMeta {
             sideline_id: entry.id.clone(),
             line_id: nested.line_id().to_hex(),
@@ -875,7 +902,8 @@ impl Repository {
         )?;
         nested.set_sideline_id(meta.sideline_id)?;
         nested.rebuild_index_from_head()?;
-        let _ = crate::audit::record(&self.metro_dir, "sideline.restore", head);
+        let _ =
+            crate::audit::record_with(&self.metro_dir, "sideline.restore", head, self.durability());
         Ok(entry)
     }
 
@@ -916,7 +944,12 @@ impl Repository {
                 None,
                 &[],
             )?;
-            let _ = crate::audit::record(&self.metro_dir, "sideline.merge", head);
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "sideline.merge",
+                head,
+                self.durability(),
+            );
             let _ = self.pack_sideline(&relative)?;
             self.checkout_mounts(std::slice::from_ref(&mount), false)?;
             Ok(mount)
@@ -938,7 +971,12 @@ impl Repository {
         }
         meta.status = line::STATUS_CLOSED.to_owned();
         self.lines.write(&meta)?;
-        let _ = crate::audit::record(&self.metro_dir, "line.close", ObjectId::ZERO);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "line.close",
+            ObjectId::ZERO,
+            self.durability(),
+        );
         Ok(meta)
     }
 
@@ -973,7 +1011,7 @@ impl Repository {
             Err(error) => return Err(error.into()),
         }
         self.lines.remove_line_dir(id)?;
-        let _ = crate::audit::record(&self.metro_dir, "line.end", head);
+        let _ = crate::audit::record_with(&self.metro_dir, "line.end", head, self.durability());
         Ok(meta)
     }
 
@@ -1047,7 +1085,7 @@ impl Repository {
                 generation: 0,
             }),
         )?;
-        let _ = crate::audit::record(&self.metro_dir, "tag.create", target);
+        let _ = crate::audit::record_with(&self.metro_dir, "tag.create", target, self.durability());
         Ok(target)
     }
 
@@ -1057,7 +1095,12 @@ impl Repository {
         let path = self.tags_dir().join(name);
         match fs::remove_file(&path) {
             Ok(()) => {
-                let _ = crate::audit::record(&self.metro_dir, "tag.delete", ObjectId::ZERO);
+                let _ = crate::audit::record_with(
+                    &self.metro_dir,
+                    "tag.delete",
+                    ObjectId::ZERO,
+                    self.durability(),
+                );
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1773,14 +1816,24 @@ impl Repository {
         let view = crate::view::View::new(name, paths)?;
         let _repo = self.repo_lock()?;
         self.view_store().write(&view)?;
-        let _ = crate::audit::record(&self.metro_dir, "view.save", ObjectId::ZERO);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "view.save",
+            ObjectId::ZERO,
+            self.durability(),
+        );
         Ok(view)
     }
 
     pub fn remove_view(&self, name: &str) -> Result<(), CoreError> {
         let _repo = self.repo_lock()?;
         self.view_store().remove(name)?;
-        let _ = crate::audit::record(&self.metro_dir, "view.remove", ObjectId::ZERO);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "view.remove",
+            ObjectId::ZERO,
+            self.durability(),
+        );
         Ok(())
     }
 
@@ -1806,7 +1859,12 @@ impl Repository {
             let _ = self.active_view()?;
             let written = self.materialize_missing(Some(&target))?;
             store.set_active(name)?;
-            let _ = crate::audit::record(&self.metro_dir, "view.apply", ObjectId::ZERO);
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "view.apply",
+                ObjectId::ZERO,
+                self.durability(),
+            );
             Ok(written)
         })
     }
@@ -1824,7 +1882,12 @@ impl Repository {
             let _ = self.active_view()?;
             let written = self.materialize_missing(None)?;
             self.view_store().clear_active()?;
-            let _ = crate::audit::record(&self.metro_dir, "view.clear", ObjectId::ZERO);
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "view.clear",
+                ObjectId::ZERO,
+                self.durability(),
+            );
             Ok(written)
         })
     }
@@ -2032,7 +2095,12 @@ impl Repository {
             self.write_index_file_tx(tx, &index, &self.index_path())?;
             tx.flush_pending()?;
             self.write_ref_update_tx(tx, &self.refs, reference.generation, theirs)?;
-            let _ = crate::audit::record(&self.metro_dir, "merge.fast-forward", theirs);
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "merge.fast-forward",
+                theirs,
+                self.durability(),
+            );
             return Ok(MergeReport {
                 outcome: MergeOutcome::FastForward,
                 ours,
@@ -2094,7 +2162,12 @@ impl Repository {
                 conflicts: conflicts.clone(),
             })?;
             tx.flush_pending()?;
-            let _ = crate::audit::record(&self.metro_dir, "merge.conflict", theirs);
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "merge.conflict",
+                theirs,
+                self.durability(),
+            );
             return Ok(MergeReport {
                 outcome: MergeOutcome::Conflicts,
                 ours,
@@ -2145,7 +2218,7 @@ impl Repository {
         index.written_at_ns = now_ns();
         self.write_index_file_tx(tx, &index, &self.index_path())?;
         self.write_ref_update_tx(tx, &self.refs, reference.generation, commit_id)?;
-        let _ = crate::audit::record(&self.metro_dir, "merge", commit_id);
+        let _ = crate::audit::record_with(&self.metro_dir, "merge", commit_id, self.durability());
         Ok(MergeReport {
             outcome: MergeOutcome::Clean,
             ours,
@@ -2199,7 +2272,7 @@ impl Repository {
         self.write_index_file_tx(tx, &index, &self.index_path())?;
         tx.flush_pending()?;
         self.clear_merge_state()?;
-        let _ = crate::audit::record(&self.metro_dir, "merge.abort", ours);
+        let _ = crate::audit::record_with(&self.metro_dir, "merge.abort", ours, self.durability());
         Ok(())
     }
 
@@ -2287,7 +2360,7 @@ impl Repository {
             }
             registry.sidelines.remove(&entry.id);
             registry.write(&self.metro_dir)?;
-            let _ = crate::audit::record(&self.metro_dir, "sideline.remove", ObjectId::ZERO);
+            let _ = crate::audit::record_with(&self.metro_dir, "sideline.remove", ObjectId::ZERO, self.durability());
             Ok(())
         })
     }
@@ -2484,7 +2557,7 @@ impl Repository {
         self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterIndexApply)?;
-        let _ = crate::audit::record(&self.metro_dir, "commit", commit_id);
+        let _ = crate::audit::record_with(&self.metro_dir, "commit", commit_id, self.durability());
         if merge_state.is_some() {
             self.clear_merge_state()?;
         }
@@ -3231,7 +3304,7 @@ impl Repository {
         self.checkout_mounts(&mounts, true)?;
         self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target)?;
         self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
-        let _ = crate::audit::record(&self.metro_dir, "reset.hard", target);
+        let _ = crate::audit::record_with(&self.metro_dir, "reset.hard", target, self.durability());
         Ok(())
     }
 
@@ -3263,7 +3336,7 @@ impl Repository {
         self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
         self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target)?;
         self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
-        let _ = crate::audit::record(&self.metro_dir, "reset", target);
+        let _ = crate::audit::record_with(&self.metro_dir, "reset", target, self.durability());
         Ok(())
     }
 
@@ -3324,14 +3397,19 @@ impl Repository {
         let entry = self
             .pin_store()
             .add(name, id, crate::pin::kind_name(object_type))?;
-        let _ = crate::audit::record(&self.metro_dir, "pin.add", id);
+        let _ = crate::audit::record_with(&self.metro_dir, "pin.add", id, self.durability());
         Ok(entry)
     }
 
     pub fn pin_remove(&self, name: &str) -> Result<(), CoreError> {
         let _repo = self.repo_lock()?;
         self.pin_store().remove(name)?;
-        let _ = crate::audit::record(&self.metro_dir, "pin.remove", ObjectId::ZERO);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "pin.remove",
+            ObjectId::ZERO,
+            self.durability(),
+        );
         Ok(())
     }
 
@@ -3495,7 +3573,12 @@ impl Repository {
         }
         self.config.format_version = crate::config::CONFIG_FORMAT_VERSION_V2;
         self.config.save(&self.metro_dir.join("config.toml"))?;
-        let _ = crate::audit::record(&self.metro_dir, "format.migrate", ObjectId::ZERO);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "format.migrate",
+            ObjectId::ZERO,
+            self.durability(),
+        );
         Ok(self.config.format_version)
     }
 
@@ -3696,7 +3779,8 @@ impl Repository {
         }
         report.removed = report.removed_loose;
         if report.removed_loose > 0 || report.removed_packed > 0 {
-            let _ = crate::audit::record(&self.metro_dir, "gc", ObjectId::ZERO);
+            let _ =
+                crate::audit::record_with(&self.metro_dir, "gc", ObjectId::ZERO, self.durability());
         }
         Ok(report)
     }
@@ -3740,7 +3824,8 @@ impl Repository {
             },
         )?;
         self.store.reload_packs()?;
-        let _ = crate::audit::record(&self.metro_dir, "pack", ObjectId::ZERO);
+        let _ =
+            crate::audit::record_with(&self.metro_dir, "pack", ObjectId::ZERO, self.durability());
         Ok(PackReport {
             loose_objects,
             packed_objects: written.objects,
@@ -3849,7 +3934,12 @@ impl Repository {
             metro_storage::fsync_directory(&dir)?;
         }
         self.store.drop_packs();
-        let _ = crate::audit::record(&self.metro_dir, "compact", ObjectId::ZERO);
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "compact",
+            ObjectId::ZERO,
+            self.durability(),
+        );
 
         report.objects_after = written.objects;
         report.removed_duplicates = entries_before.saturating_sub(written.objects);
@@ -4004,7 +4094,12 @@ impl Repository {
             metro_storage::fsync_directory(&dir)?;
         }
         if report.removed > 0 {
-            let _ = crate::audit::record(&self.metro_dir, "prune-packed", ObjectId::ZERO);
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "prune-packed",
+                ObjectId::ZERO,
+                self.durability(),
+            );
         }
         Ok(report)
     }
@@ -4076,10 +4171,11 @@ impl Repository {
                 Err(CoreError::CorruptIndex(_)) => {
                     // A corrupt index is recoverable: rebuild it from HEAD.
                     remove_if_exists(&self.index_path())?;
-                    let _ = crate::audit::record(
+                    let _ = crate::audit::record_with(
                         &self.metro_dir,
                         "recover.rebuild-index",
                         ref_state.head,
+                        self.durability(),
                     );
                     None
                 }
@@ -4096,10 +4192,11 @@ impl Repository {
                 }
                 Err(CoreError::CorruptIndex(_)) => {
                     remove_if_exists(&self.index_next_path())?;
-                    let _ = crate::audit::record(
+                    let _ = crate::audit::record_with(
                         &self.metro_dir,
                         "recover.discard-index-next",
                         ref_state.head,
+                        self.durability(),
                     );
                     None
                 }

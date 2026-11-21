@@ -394,3 +394,24 @@ metro addon cache reflash <name[@version|@latest]> [--json]
 - stdout は Timetable の JSONL 専用。stderr は診断として扱い、失敗時はエラーへ含める。
 - 終了コードが 0 以外、または shutdown timeout（2 秒）で kill した場合は失敗。
 - `-- <args>...` はプロセスの引数ではなく `addon.run.params.args` として渡す。
+
+### 11.1 manifest = 2 / capability（D32 A1）
+
+```text
+metro addon install <file> [--grant <caps> | --no-grant] [--yes]
+metro addon grant <name> --capabilities <list>
+metro addon revoke <name> [--capability <name>]
+```
+
+- `manifest = 2` / `addon.api = 2` は `[addon.capabilities] allow = [...]` を使う。
+  `permissions` との併記は検証エラー。
+- capability: `worktree.write` / `worktree.delete` / `repo.stage` / `repo.commit`。
+  `repo.ref` / `repo.gc` / `net` は予約（未実装）でエラー。
+- grant は package の digest / version / key_id、repo line、OS user、device installation に束縛する。
+  一致しない grant は `stale`、明示 revoke は `revoked`、壊れた grant ファイルは `unknown` として
+  write を拒否する。
+- `addon install` は capability がある場合、対話 TTY なら同意を求める。非対話では
+  `--grant` か `--no-grant` が必須。`--yes` は grant を付与しない。
+- 実行時は `METRO_ADDON_API` / `METRO_ADDON_CAPABILITIES` / `METRO_ADDON_STAGING` を渡す。
+  `api = 2` の read は暗黙に許可。write は grant された capability のみ。
+- `repo.commit` は official native profile（D31）実装まで grant を拒否する。

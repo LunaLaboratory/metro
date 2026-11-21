@@ -24,7 +24,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use metro_domain::ObjectId;
-use metro_storage::WriterLock;
+use metro_storage::{Durability, WriterLock};
 
 pub const AUDIT_FILE: &str = "audit/log.jsonl";
 /// `prev` of the first chained record.
@@ -51,8 +51,23 @@ fn audit_path(metro_dir: &Path) -> std::path::PathBuf {
     metro_dir.join(AUDIT_FILE)
 }
 
-/// Append one record. Callers ignore failures; audit is not a commit point.
+/// Append one record with the default (`critical`) durability.
+///
+/// Callers ignore failures; audit is not a commit point.
 pub fn record(metro_dir: &Path, action: &str, head: ObjectId) -> std::io::Result<()> {
+    record_with(metro_dir, action, head, Durability::Critical)
+}
+
+/// Append one record honoring the repository durability policy.
+///
+/// `critical` syncs the log before returning; `unsafe` skips the fsync but
+/// keeps the lock, tail repair and hash chain unchanged (D30).
+pub fn record_with(
+    metro_dir: &Path,
+    action: &str,
+    head: ObjectId,
+    durability: Durability,
+) -> std::io::Result<()> {
     let directory = metro_dir.join("audit");
     fs::create_dir_all(&directory)?;
     let path = directory.join("log.jsonl");
@@ -80,8 +95,43 @@ pub fn record(metro_dir: &Path, action: &str, head: ObjectId) -> std::io::Result
     );
     let hash = blake3::hash(body.as_bytes()).to_hex();
     let line = format!("{},\"hash\":\"{}\"}}\n", body.trim_end_matches('}'), hash);
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(line.as_bytes())
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(line.as_bytes())?;
+    if !durability.is_unsafe() {
+        sync_file(&path, &file)?;
+    }
+    Ok(())
+}
+
+fn sync_file(path: &Path, file: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    note_sync(path);
+    let _ = path;
+    file.sync_all()
+}
+
+/// Test-only fsync counter keyed by audit path, so parallel tests cannot
+/// interfere with each other's assertions.
+#[cfg(test)]
+fn sync_counts(
+) -> std::sync::MutexGuard<'static, std::collections::HashMap<std::path::PathBuf, u64>> {
+    static COUNTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>,
+    > = std::sync::OnceLock::new();
+    COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+}
+
+#[cfg(test)]
+fn note_sync(path: &Path) {
+    *sync_counts().entry(path.to_path_buf()).or_default() += 1;
+}
+
+#[cfg(test)]
+fn sync_count(path: &Path) -> u64 {
+    sync_counts().get(path).copied().unwrap_or(0)
 }
 
 /// Verify the whole chain. An unterminated final line is reported as
@@ -297,6 +347,24 @@ mod tests {
         assert_eq!(text.lines().count(), 2);
         assert!(text.contains("\"action\":\"commit\""));
         assert!(!has_incomplete_tail(&dir));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unsafe_skips_fsync_and_critical_syncs() {
+        let dir = temp_dir();
+        let head = ObjectId::from_bytes([9; 32]);
+        let log = dir.join(AUDIT_FILE);
+        assert_eq!(sync_count(&log), 0);
+        record_with(&dir, "unsafe", head, Durability::Unsafe).unwrap();
+        assert_eq!(sync_count(&log), 0, "unsafe audit append fsynced");
+        record_with(&dir, "critical", head, Durability::Critical).unwrap();
+        assert_eq!(sync_count(&log), 1, "critical audit append did not fsync");
+        let text = fs::read_to_string(dir.join(AUDIT_FILE)).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        let report = verify(&dir);
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.chained, 2);
         let _ = fs::remove_dir_all(dir);
     }
 
