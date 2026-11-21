@@ -1,0 +1,170 @@
+# Addon / snapshot / GC の Q&A と弱点（2026-11-21）
+
+- 対象: Metro のスナップショット保存、addon の読み取りビュー、`gc`、`repo.diff`
+- 版: 1.0
+- 前提: W4 A1–A3 / W5 が `metro` 本線に merge 済み（merge `3253a457`）
+- 関連:
+  - `docs/SPEC.md` §6（object / tree / chunk）
+  - `docs/FORMAT.md` §3.5–3.7（tree / ChunkList）
+  - `docs/GC.md` §3（root 集合）
+  - `docs/METRO-API.md` §4.5 / §4.8
+  - `docs/METRO-API-V2.md` §4.1
+  - `docs/ADDON-V2.md` §5
+
+---
+
+## 1. Q&A
+
+### Q1. commit ごとにツリー全体を保存するのか、パッチを保存するのか
+
+スナップショット方式。パッチは保存しない。
+
+- 1 commit は 1 つの root tree を指す
+- 各 commit 時に index から tree を構築する
+- tree / blob / chunk は content-addressed（BLAKE3）で、同じ ObjectId は
+  `ObjectStore::write` が既存 object を検証して再利用する
+- したがって「論理的には commit ごとの全ツリー、物理的には object 単位で共有」
+- `diff` は保存パッチを読まず、tree / blob を比較してその場で生成する
+
+### Q2. 共有はどの単位か
+
+- tree: 変更のないサブツリーは同じ ObjectId になり再利用される
+- blob: 同一内容は 1 つだけ保存される
+- 大きいファイル: 1 MiB 以上を FastCDC で chunk 化
+  - min 64 KiB / avg 256 KiB / max 1 MiB
+  - chunk は content-addressed な blob
+  - file は `ChunkList`（type=5）として chunk の ObjectId を並べる
+- pack: loose object のバイト列を連結するだけで、**delta 圧縮はしない**
+  （`docs/PACK.md`）
+
+### Q3. addon は何を見るか。読み取り専用か、ref を書けるか
+
+- addon は Metro の子プロセス。リポジトリのハンドルは渡さず、stdio の Timetable RPC のみ
+- api=1: read-only
+  - `repo.head/log/show/status/diff/tags/lines`
+  - `worktree.read`（worktree の通常ファイルのみ。`.metro` / symlink / traversal は拒否）
+- api=2: grant された capability の範囲で `repo.apply` のみ追加
+  - `worktree.write` / `worktree.delete` / `repo.stage` / `repo.commit`
+  - `repo.commit` は official native profile のみ
+- **ref を直接書く API はない**
+  - `repo.ref` / tag / `gc` / `checkout` / `merge` / net は未提供
+  - ref が動くのは `repo.commit` が pin した line の head を進める場合だけ
+- OS レベルでは同じユーザー権限で動く。API 権限であり sandbox ではない
+
+### Q4. ピン留め commit の tree から読めば安定したビューになるか
+
+- object model 上は yes。commit / tree / blob は immutable なので、
+  commit ID から tree を辿れば worktree の変化に影響されない
+- ただし**現在その読み取り API がない**
+  - `repo.show` は commit メタデータと `tree` の ObjectId を返すだけ
+  - tree entry / blob を revision 指定で読む API は v1/v2 にない
+  - `worktree.read` は常に現在の worktree を読む
+  - `repo.diff` は base 側だけが固定で、index / worktree 側は live
+- 「line pin」は commit 先の line を固定するだけで、読み取りのスナップショット分離ではない
+- 将来 `repo.blob(revision, path)`（必要なら `repo.tree(revision, path)`）を
+  v2 の後方互換追加として足せば、このギャップは閉じられる
+
+### Q5. 900 KiB で全変数が変わるファイルの「デルタギャップ」
+
+- 900 KiB は **1 MiB の chunk 閾値未満**なので 1 個の blob
+- 1 バイトでも変われば ObjectId が変わり、完全な別 blob になる
+  - 旧 900 KiB + 新 900 KiB（zstd level 3 圧縮後のサイズで加算）
+  - 共有 chunk / delta は 0
+  - 旧 blob は参照 commit が GC 対象になるまで残る
+- 1 MiB 以上でも、全バイトが変われば全 chunk のハッシュが変わり共有はほぼ 0
+  - CDC が効くのは「一部変更」「挿入・削除で位置がずれたが内容が同じ領域」
+- pack は delta 圧縮しないため、pack 後も実質フルサイズ
+- `repo.diff` は全行変更だと旧+新で約 1.8 MiB になり、
+  700 KiB 上限を超えて `RESOURCE_EXHAUSTED`。部分 diff は返らない
+
+### Q6. `gc` は実行中 addon の pinned revision を保持するか
+
+- **現状は保持しない**
+- `gc` の root は line ref / index / index.next / tag / tombstone / pin のみ
+  （`docs/GC.md` §3、`reachability::collect_roots`）
+- addon session / pinned revision / active read lease は root に含まれない
+- 通常の前進 commit では pinned commit は line ref の祖先なので残る
+- ただし `reset --hard`、line 切替・強制変更、branchline / sideline 削除などで
+  pinned commit が到達不能になると、**run 中でも削除され得る**
+- addon は run 中に reader lock を保持しない。`gc` の writer lock と競合しない
+  （`repo.apply` のトランザクション中だけ短時間 lock を取る）
+- 現在の A3 の pin は「line の pin」であり、commit ID の pin ではない
+
+### Q7. 700 KiB の diff 上限は固定か、呼び出し側が小さくできるか
+
+- 固定。`addon_api.rs` の `MAX_DIFF_BYTES = 700 * 1024`
+- 呼び出し側が調整できるのは `context`（0–20）と `path`（1 ファイル）だけ
+- `max_bytes` / `truncated` / range / 部分 diff は v1/v2 にない
+- 超過は `RESOURCE_EXHAUSTED` で全体失敗。部分 diff は返らない
+- `worktree.read` は `offset` / `max_bytes` でページングできるが、`repo.diff` はできない
+
+---
+
+## 2. 訂正済みの理解
+
+以前の説明から、次の 3 点を訂正する。
+
+1. 900 KiB ファイルの commit あたりの保存コストは **900 KiB そのものではなく、
+   zstd level 3 で圧縮した後のサイズ**。圧縮率次第で小さくなる。
+2. chunk 閾値を下げると、閾値を跨ぐファイルは blob → ChunkList に保存形式が変わるため
+   **ObjectId も変わる**。「ID は変わらない」は誤り。
+3. 900 KiB の全変数ファイルは chunk 共有も delta もなく、
+   `repo.diff` は 700 KiB を超えて `RESOURCE_EXHAUSTED` になり得る。
+4. pinned commit の tree は immutable なので安定ビューになるが、
+   それを読む API が現状はない。`repo.blob(revision, path)` が必要。
+
+---
+
+## 3. 見つかった弱点
+
+| ID | 弱点 | 重大度 | 現在の挙動 | 推奨 |
+|---|---|---|---|---|
+| M-1 | 実行中 addon の pinned revision が GC root にない | **High** | ref から外れると run 中でも削除され得る | `.metro/addons/active/<session>.toml` に revision/line を書き、root に追加。読めない場合は GC fail-closed |
+| M-2 | addon 実行中の read lease がない | **High** | `gc` は run 中の reader を検知しない | active session を `gc` が検知したら拒否、または shared read lease を取得 |
+| M-3 | commit / tree 起点の読み取り API がない | Medium | `repo.show` の tree ID を辿れない。`worktree.read` は live | `repo.blob(revision, path)` を v2 追加。必要なら tree entry 用 API も |
+| M-4 | `repo.diff` の 700 KiB が固定でページング不可 | Medium | 大きい diff は `RESOURCE_EXHAUSTED`、部分返却なし | `repo.diff_page` 等で `max_bytes` + `truncated` + `next_cursor` を提供。既存 `repo.diff` の意味は変えない |
+| M-5 | 1 MiB 未満は chunk 化されない「閾値の崖」 | Medium | 900 KiB の局所変更でも毎回フル blob | 閾値の再評価。ただし変更は ObjectId と format に影響するため versioned migration が必要 |
+| M-6 | pack が delta 圧縮しない | Medium（設計） | 類似した大きい blob がフルサイズで並ぶ | 設計判断として維持するなら docs に明記。必要なら v0.4 以降で delta pack を検討 |
+| M-7 | chunk 閾値跨ぎで ObjectId が変わる | Low（仕様） | blob ↔ ChunkList で ID が変わる | 閾値変更時は migration / cache 無効化を必須にする |
+| M-8 | addon の読み取りは live worktree で snapshot 分離なし | Medium（設計） | 外部変更が見える。line pin は commit 先だけ | snapshot read API を追加するか、「live + line pin」を仕様として明記 |
+| M-9 | addon に汎用 ref 書き込み API がない | Low（設計） | `repo.commit` 以外は ref を書けない | セキュリティ上は意図どおり。必要になったら capability と監査を設計 |
+| M-10 | addon は OS sandbox ではない | Low（設計） | 同一ユーザー権限で動く。API 境界のみ | 信頼できる addon のみ実行する運用を明記。必要なら container / namespace |
+
+### M-1 / M-2 の補足
+
+`gc` は repo-wide exclusive lock + 全 line lock + packs lock を取るが、
+addon の `worktree.read` / `repo.*` はその lock を保持しない。
+したがって「GC が走らない」保証は現状ない。
+`repo.apply` の間だけは `Vrw` の lock で競合する。
+
+対策の最小形:
+
+1. run 開始時に active session marker を atomic write
+2. `reachability::collect_roots` に `RootKind::AddonSession` を追加
+3. marker が読めない / 不正なら `gc` を拒否（fail-closed）
+4. 可能なら run 中は shared read lease を取り、`gc` 側で active session を検知
+
+### M-3 の補足
+
+`repo.blob(revision, path)` を追加する場合も、M-1 の root 登録が必要。
+revision を root に含めないと、`repo.blob` の実行中に GC がその commit を消し得る。
+
+### M-4 の補足
+
+`repo.diff` は「部分 diff を返さない」ことが凍結仕様なので、
+既存 method に `truncated` を足すのは不可。新しい method か v3 が必要。
+`context` を 0 にしても、全行変更の 900 KiB ファイルは約 1.8 MiB になる。
+
+---
+
+## 4. 次のアクション（優先）
+
+1. **M-1 / M-2**: active addon session を GC root に追加し、GC を fail-closed にする
+2. **M-3**: `repo.blob(revision, path)` の仕様を v2 追加として起草
+3. **M-4**: `repo.diff_page`（`max_bytes` / `truncated` / `next_cursor`）の仕様を起草
+4. **M-5 / M-7**: chunk 閾値変更の影響（ObjectId / format / cache）を評価
+5. **M-8**: addon の読み取りを live とするか snapshot とするかを仕様で明文化
+
+## 5. 変更履歴
+
+- 2026-11-21: 初版。Q&A、訂正、弱点 M-1〜M-10、優先アクションを記録。
