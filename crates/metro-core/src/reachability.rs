@@ -13,7 +13,7 @@
 //! not followed: they point into a sideline's own object store, which central
 //! GC neither owns nor may delete (see `docs/GC.md` §3.3, §4).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use metro_domain::{LineId, Object, ObjectId, ObjectType, TreeEntryKind, MAX_TREE_DEPTH};
@@ -21,6 +21,85 @@ use metro_storage::ObjectStore;
 
 use crate::index::Index;
 use crate::refs::RefStore;
+
+/// One-read verification cache filled by `fsck`.
+///
+/// `types` covers every verified object; `objects` holds decoded
+/// commit/tree/chunk-list content (blobs are not materialised) and
+/// `blob_lens` lets chunked files verify chunk lengths without a second read.
+#[derive(Clone, Debug, Default)]
+pub struct VerifiedObjects {
+    pub types: HashMap<ObjectId, ObjectType>,
+    pub objects: HashMap<ObjectId, Object>,
+    pub blob_lens: HashMap<ObjectId, u32>,
+}
+
+impl VerifiedObjects {
+    pub fn insert(
+        &mut self,
+        id: ObjectId,
+        object_type: ObjectType,
+        object: Option<Object>,
+        payload_len: u32,
+    ) {
+        self.types.insert(id, object_type);
+        if object_type == ObjectType::Blob {
+            self.blob_lens.insert(id, payload_len);
+        }
+        if let Some(object) = object {
+            self.objects.insert(id, object);
+        }
+    }
+}
+
+/// Where reachability reads object types/content from.
+trait ObjectSource {
+    fn object_type(&self, id: ObjectId) -> Result<ObjectType, String>;
+    fn read(&self, id: ObjectId) -> Result<Object, String>;
+    fn blob_len(&self, id: ObjectId) -> Result<u32, String>;
+}
+
+impl ObjectSource for ObjectStore {
+    fn object_type(&self, id: ObjectId) -> Result<ObjectType, String> {
+        ObjectStore::object_type(self, id).map_err(|error| error.to_string())
+    }
+
+    fn read(&self, id: ObjectId) -> Result<Object, String> {
+        ObjectStore::read(self, id).map_err(|error| error.to_string())
+    }
+
+    fn blob_len(&self, id: ObjectId) -> Result<u32, String> {
+        match ObjectStore::read(self, id).map_err(|error| error.to_string())? {
+            Object::Blob(blob) => {
+                u32::try_from(blob.bytes().len()).map_err(|_| "blob is too large".to_owned())
+            }
+            other => Err(format!("expected blob, got {:?}", other.object_type())),
+        }
+    }
+}
+
+impl ObjectSource for VerifiedObjects {
+    fn object_type(&self, id: ObjectId) -> Result<ObjectType, String> {
+        self.types
+            .get(&id)
+            .copied()
+            .ok_or_else(|| "object was not verified".to_owned())
+    }
+
+    fn read(&self, id: ObjectId) -> Result<Object, String> {
+        self.objects
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "object content is not cached".to_owned())
+    }
+
+    fn blob_len(&self, id: ObjectId) -> Result<u32, String> {
+        self.blob_lens
+            .get(&id)
+            .copied()
+            .ok_or_else(|| "blob length is not cached".to_owned())
+    }
+}
 
 /// Why an object is a root. Kept small; used for diagnostics and test asserts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,12 +195,46 @@ pub struct LineSnapshot {
     pub index_next_pending: bool,
 }
 
+/// Type lookup for root validation: direct store reads or the fsck cache.
+enum TypeLookup<'a> {
+    Store(&'a ObjectStore),
+    Cache(&'a VerifiedObjects),
+}
+
+impl TypeLookup<'_> {
+    fn object_type(&self, id: ObjectId) -> Result<ObjectType, String> {
+        match self {
+            Self::Store(store) => ObjectSource::object_type(*store, id),
+            Self::Cache(cache) => cache.object_type(id),
+        }
+    }
+}
+
 /// Read one line's ref, index and `index.next`, and turn them into roots.
 ///
 /// Errors are recorded, not returned: `gc` must refuse to delete anything when
 /// a root cannot be read, while `fsck` reports the same problems.
 pub fn snapshot_line(
     store: &ObjectStore,
+    metro_dir: &Path,
+    line_id: LineId,
+    label: &str,
+) -> LineSnapshot {
+    snapshot_line_with(&TypeLookup::Store(store), metro_dir, line_id, label)
+}
+
+/// `fsck` variant: validate index entry types from the verification cache.
+pub fn snapshot_line_cached(
+    cache: &VerifiedObjects,
+    metro_dir: &Path,
+    line_id: LineId,
+    label: &str,
+) -> LineSnapshot {
+    snapshot_line_with(&TypeLookup::Cache(cache), metro_dir, line_id, label)
+}
+
+fn snapshot_line_with(
+    lookup: &TypeLookup<'_>,
     metro_dir: &Path,
     line_id: LineId,
     label: &str,
@@ -163,7 +276,7 @@ pub fn snapshot_line(
         snapshot.index_generation = Some(index.index_generation);
     }
     add_index_roots(
-        store,
+        lookup,
         &index,
         RootKind::Index,
         &format!("{label} index"),
@@ -179,7 +292,7 @@ pub fn snapshot_line(
             Ok(next) => {
                 snapshot.index_next_pending = true;
                 add_index_roots(
-                    store,
+                    lookup,
                     &next,
                     RootKind::IndexNext,
                     &format!("{label} index.next"),
@@ -205,14 +318,14 @@ pub fn snapshot_line(
 /// An index entry must point at a blob or a chunk list. Anything else is a
 /// corrupt index that must not be trusted as a keep-set.
 fn add_index_roots(
-    store: &ObjectStore,
+    lookup: &TypeLookup<'_>,
     index: &Index,
     kind: RootKind,
     source: &str,
     roots: &mut Roots,
 ) {
     for entry in index.entries() {
-        match store.object_type(entry.blob_id) {
+        match lookup.object_type(entry.blob_id) {
             Ok(ObjectType::Blob) | Ok(ObjectType::ChunkList) => {
                 roots.push(entry.blob_id, kind, format!("{source}: {}", entry.path));
             }
@@ -283,6 +396,15 @@ pub fn analyze(
 /// `BTreeSet`, and errors are appended in traversal order. Duplicate and cyclic
 /// references are handled by `visited`.
 pub fn walk(store: &ObjectStore, roots: &Roots, max_path_bytes: usize) -> Reachability {
+    walk_source(store, roots, max_path_bytes)
+}
+
+/// `fsck` variant: walk using the one-read verification cache.
+pub fn walk_cached(cache: &VerifiedObjects, roots: &Roots, max_path_bytes: usize) -> Reachability {
+    walk_source(cache, roots, max_path_bytes)
+}
+
+fn walk_source<S: ObjectSource>(source: &S, roots: &Roots, max_path_bytes: usize) -> Reachability {
     let mut state = WalkState {
         max_path_bytes,
         visited: HashSet::new(),
@@ -294,7 +416,7 @@ pub fn walk(store: &ObjectStore, roots: &Roots, max_path_bytes: usize) -> Reacha
         },
     };
     for root in &roots.entries {
-        state.walk_root(store, root);
+        state.walk_root(source, root);
     }
     let mut errors = roots.errors.clone();
     errors.extend(state.errors);
@@ -322,9 +444,9 @@ impl WalkState {
         });
     }
 
-    fn walk_root(&mut self, store: &ObjectStore, root: &Root) {
+    fn walk_root<S: ObjectSource>(&mut self, source: &S, root: &Root) {
         self.stats.header_reads += 1;
-        let object_type = match store.object_type(root.id) {
+        let object_type = match source.object_type(root.id) {
             Ok(object_type) => object_type,
             Err(error) => {
                 self.error("object", format!("{}: {error}", root.source));
@@ -343,30 +465,30 @@ impl WalkState {
             return;
         }
         match object_type {
-            ObjectType::Commit => self.walk_commit(store, root.id),
-            ObjectType::Tree => self.walk_tree(store, root.id, "", 0),
+            ObjectType::Commit => self.walk_commit(source, root.id),
+            ObjectType::Tree => self.walk_tree(source, root.id, "", 0),
             ObjectType::Blob => {
                 if self.reachable.insert(root.id) {
                     self.stats.blobs += 1;
                 }
             }
-            ObjectType::ChunkList => self.walk_chunklist_root(store, root.id),
+            ObjectType::ChunkList => self.walk_chunklist_root(source, root.id),
         }
     }
 
     /// Commit history can be long (the VM power-loss run reached ~11k commits),
     /// so parents are walked with an explicit stack, never recursion.
-    fn walk_commit(&mut self, store: &ObjectStore, root: ObjectId) {
+    fn walk_commit<S: ObjectSource>(&mut self, source: &S, root: ObjectId) {
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if !self.visited.insert(id) {
                 continue;
             }
-            match store.read(id) {
+            match source.read(id) {
                 Ok(Object::Commit(commit)) => {
                     self.stats.commits += 1;
                     self.reachable.insert(id);
-                    self.walk_tree(store, commit.tree(), "", 0);
+                    self.walk_tree(source, commit.tree(), "", 0);
                     for parent in commit.parents() {
                         if !self.visited.contains(parent) {
                             pending.push(*parent);
@@ -382,7 +504,7 @@ impl WalkState {
         }
     }
 
-    fn walk_tree(&mut self, store: &ObjectStore, id: ObjectId, prefix: &str, depth: usize) {
+    fn walk_tree<S: ObjectSource>(&mut self, source: &S, id: ObjectId, prefix: &str, depth: usize) {
         if depth > MAX_TREE_DEPTH {
             self.error("tree_depth", format!("tree depth exceeds {MAX_TREE_DEPTH}"));
             return;
@@ -390,7 +512,7 @@ impl WalkState {
         if !self.visited.insert(id) {
             return;
         }
-        match store.read(id) {
+        match source.read(id) {
             Ok(Object::Tree(tree)) => {
                 self.stats.trees += 1;
                 self.reachable.insert(id);
@@ -405,10 +527,10 @@ impl WalkState {
                         continue;
                     }
                     match entry.kind {
-                        TreeEntryKind::Tree => self.walk_tree(store, entry.id, &path, depth + 1),
+                        TreeEntryKind::Tree => self.walk_tree(source, entry.id, &path, depth + 1),
                         TreeEntryKind::Blob => {
                             self.stats.header_reads += 1;
-                            match store.object_type(entry.id) {
+                            match source.object_type(entry.id) {
                                 // The header is enough; every object's content hash
                                 // is verified separately by `fsck`.
                                 Ok(ObjectType::Blob) => {
@@ -423,12 +545,12 @@ impl WalkState {
                                 Err(error) => self.error("object", format!("{path}: {error}")),
                             }
                         }
-                        TreeEntryKind::ChunkList => match store.read(entry.id) {
+                        TreeEntryKind::ChunkList => match source.read(entry.id) {
                             Ok(Object::ChunkList(list)) => {
                                 if self.reachable.insert(entry.id) {
                                     self.stats.chunk_lists += 1;
                                 }
-                                self.walk_chunks(store, &list, &path);
+                                self.walk_chunks(source, &list, &path);
                             }
                             Ok(other) => self.error(
                                 "tree_entry_type",
@@ -456,13 +578,13 @@ impl WalkState {
         }
     }
 
-    fn walk_chunklist_root(&mut self, store: &ObjectStore, id: ObjectId) {
-        match store.read(id) {
+    fn walk_chunklist_root<S: ObjectSource>(&mut self, source: &S, id: ObjectId) {
+        match source.read(id) {
             Ok(Object::ChunkList(list)) => {
                 if self.reachable.insert(id) {
                     self.stats.chunk_lists += 1;
                 }
-                self.walk_chunks(store, &list, "");
+                self.walk_chunks(source, &list, "");
             }
             Ok(other) => self.error(
                 "root_type",
@@ -472,11 +594,16 @@ impl WalkState {
         }
     }
 
-    fn walk_chunks(&mut self, store: &ObjectStore, list: &metro_domain::ChunkList, path: &str) {
+    fn walk_chunks<S: ObjectSource>(
+        &mut self,
+        source: &S,
+        list: &metro_domain::ChunkList,
+        path: &str,
+    ) {
         for chunk in list.chunks() {
-            match store.read(chunk.id) {
-                Ok(Object::Blob(blob)) => {
-                    if blob.bytes().len() as u64 != chunk.len {
+            match source.blob_len(chunk.id) {
+                Ok(len) => {
+                    if u64::from(len) != chunk.len {
                         self.error(
                             "chunk_length",
                             format!("{path}: chunk {} has an unexpected length", chunk.id),
@@ -485,11 +612,9 @@ impl WalkState {
                         self.stats.blobs += 1;
                     }
                 }
-                Ok(other) => self.error(
-                    "chunk_type",
-                    format!("{path}: chunk {} is {:?}", chunk.id, other.object_type()),
-                ),
-                Err(error) => self.error("object", format!("{path}: {error}")),
+                Err(error) => {
+                    self.error("chunk_type", format!("{path}: chunk {}: {error}", chunk.id))
+                }
             }
         }
     }

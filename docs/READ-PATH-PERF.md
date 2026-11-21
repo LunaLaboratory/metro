@@ -1,6 +1,6 @@
 # 読み取り経路の最適化仕様（status / diff / fsck）
 
-- 版: 1.0
+- 版: 1.1
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `BENCHMARK.md`、`STATUS.md`、`docs/bench/2026-11-15-git-baseline-full.md`、`docs/bench/2026-11-15-fsck-stats.md`
@@ -229,6 +229,42 @@ SIZES=100000 bash scripts/checkout-bench.sh
 9. 100k の critical が退行しない。
 10. perf gate 2k が green。
 
+---
+
+## 8. 実装状況（v1.1 / 2026-11-21）
+
+### diff
+
+- `Repository::worktree_diff_state` を追加。index の stat cache が一致する path は
+  `Some(blob_id)`、読む必要がある path は `None`、削除は map に存在しない。
+- CLI は `blob_id` が両側で一致する path を読み飛ばし、必要な side だけ読む。
+- `blob_reads` カウンタを追加（`Repository::blob_bytes`）。
+- 手動確認（2k、200 files の一部変更）:
+  - clean diff: `blob_reads: 0`
+  - 10 files 変更: `blob_reads: 10`
+  - untracked / 削除の出力は従来どおり。
+- 100k の目標値は未測定（walk のコストが残るため < 100 ms は次段階）。
+
+### fsck
+
+- `ObjectStore::verify_and_decode` を追加。1 回の read で型・payload hash・
+  payload 長を検証し、blob 以外は decode 済み object を返す。
+- `reachability::VerifiedObjects` に型・commit/tree/chunklist・blob 長をキャッシュし、
+  `walk_cached` と `snapshot_line_cached` が再 read しない。
+- `fsck` は「全 object を 1 回検証 → その cache で root 検証と reachability」。
+- 手動確認（2,003 objects、loose / packed）:
+
+```json
+{"objects":2003,"header_reads":2003,"full_hashes":2003}
+```
+
+- 2k packed の fsck は約 0.09 s。100k の再測は残り。
+
+### status
+
+- 未着手。walk / head streaming / index decode の最適化は次段階。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
+- 2026-11-21: v1.1 diff / fsck の実装状況を追記。

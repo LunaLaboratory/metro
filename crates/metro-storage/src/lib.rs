@@ -173,6 +173,7 @@ pub mod profile {
         pub const WORKTREE_DIR_FSYNC: usize = 3;
         pub const WORKTREE_STATS: usize = 4;
         pub const WORKTREE_HASHES: usize = 5;
+        pub const BLOB_READS: usize = 6;
 
         const NAMES: [&str; TOTAL] = [
             "file_fsync",
@@ -181,8 +182,9 @@ pub mod profile {
             "worktree_dir_fsync",
             "worktree_stats",
             "worktree_hashes",
+            "blob_reads",
         ];
-        const TOTAL: usize = 6;
+        const TOTAL: usize = 7;
 
         static COUNTERS: [AtomicU64; TOTAL] = [const { AtomicU64::new(0) }; TOTAL];
 
@@ -265,6 +267,15 @@ impl std::error::Error for StorageError {
             _ => None,
         }
     }
+}
+
+/// Result of a single-read verification. `object` is `None` for blobs, whose
+/// payload is not materialised; `payload_len` lets `fsck` check chunk lengths.
+#[derive(Clone, Debug)]
+pub struct VerifiedObject {
+    pub object_type: ObjectType,
+    pub object: Option<Object>,
+    pub payload_len: u32,
 }
 
 #[derive(Debug)]
@@ -645,12 +656,15 @@ impl ObjectStore {
         Ok(id)
     }
 
-    pub fn read(&self, id: ObjectId) -> Result<Object, StorageError> {
+    /// Read the stored bytes (header + compressed payload) once.
+    fn stored_bytes(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
         let path = self.object_path(id);
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return self.read_packed(id);
+                return self
+                    .packed_bytes(id)?
+                    .ok_or(StorageError::ObjectNotFound(id));
             }
             Err(error) => return Err(error.into()),
         };
@@ -664,16 +678,12 @@ impl ObjectStore {
         let io_start = profile::stamp();
         let bytes = fs::read(&path)?;
         profile::since(profile::READ_IO, io_start);
-        self.decode_stored(id, &bytes)
+        Ok(bytes)
     }
 
-    /// Read an object from a pack, reloading the pack set once if the id is not
-    /// found in the cached one (another process may have just published a pack).
-    fn read_packed(&self, id: ObjectId) -> Result<Object, StorageError> {
-        match self.packed_bytes(id)? {
-            Some(bytes) => self.decode_stored(id, &bytes),
-            None => Err(StorageError::ObjectNotFound(id)),
-        }
+    pub fn read(&self, id: ObjectId) -> Result<Object, StorageError> {
+        let bytes = self.stored_bytes(id)?;
+        self.decode_stored(id, &bytes)
     }
 
     /// Decode a stored loose-object file image (header + compressed payload)
@@ -712,26 +722,65 @@ impl ObjectStore {
     /// Verify that `id` exists and its stored bytes hash to `id`, without
     /// materialising the object. `fsck` uses this for every object.
     pub fn verify(&self, id: ObjectId) -> Result<(), StorageError> {
-        let path = self.object_path(id);
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return match self.packed_bytes(id)? {
-                    Some(bytes) => self.verify_stored_only(id, &bytes),
-                    None => Err(StorageError::ObjectNotFound(id)),
-                }
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let max_payload = u64::from(self.max_object_size);
-        let max_file = max_payload + max_payload / 128 + 1024;
-        if metadata.len() > max_file {
+        let bytes = self.stored_bytes(id)?;
+        self.verify_stored_only(id, &bytes)
+    }
+
+    /// Verify an object with one read and return its type, decoded content for
+    /// non-blob objects, and payload length for blobs.
+    ///
+    /// `fsck` uses this to verify every object exactly once and feed the
+    /// decoded commit/tree/chunk-list graph into reachability.
+    pub fn verify_and_decode(&self, id: ObjectId) -> Result<VerifiedObject, StorageError> {
+        let bytes = self.stored_bytes(id)?;
+        let header = decode_header(&bytes, self.max_object_size)?;
+        if bytes.len() < HEADER_LEN {
             return Err(StorageError::CorruptObject(id));
         }
-        let io_start = profile::stamp();
-        let bytes = fs::read(&path)?;
-        profile::since(profile::READ_IO, io_start);
-        self.verify_stored_only(id, &bytes)
+        let collect = header.object_type != ObjectType::Blob;
+        let mut payload = if collect {
+            Vec::with_capacity(header.payload_len as usize)
+        } else {
+            Vec::new()
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&bytes[..HEADER_LEN]);
+        let mut decoder = zstd::stream::read::Decoder::new(&bytes[HEADER_LEN..])
+            .map_err(|_| StorageError::CorruptObject(id))?;
+        let mut buffer = [0u8; 16 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = decoder
+                .read(&mut buffer)
+                .map_err(|_| StorageError::CorruptObject(id))?;
+            if read == 0 {
+                break;
+            }
+            total += read as u64;
+            hasher.update(&buffer[..read]);
+            if collect {
+                payload.extend_from_slice(&buffer[..read]);
+            }
+        }
+        if total != u64::from(header.payload_len) {
+            return Err(StorageError::CorruptObject(id));
+        }
+        if ObjectId::from_bytes(*hasher.finalize().as_bytes()) != id {
+            return Err(StorageError::CorruptObject(id));
+        }
+        let object = if collect {
+            let mut raw = Vec::with_capacity(HEADER_LEN + payload.len());
+            raw.extend_from_slice(&bytes[..HEADER_LEN]);
+            raw.extend_from_slice(&payload);
+            Some(decode_object(&raw, self.max_object_size)?)
+        } else {
+            None
+        };
+        Ok(VerifiedObject {
+            object_type: header.object_type,
+            object,
+            payload_len: header.payload_len,
+        })
     }
 
     /// Raw stored bytes of a packed object, reloading packs once on a miss.

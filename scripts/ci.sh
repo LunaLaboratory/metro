@@ -63,6 +63,10 @@ cargo fmt --all -- --check
 step "clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
+step "write boundary (V4)"
+python3 scripts/check-write-boundary.py --self-test
+sh scripts/check-write-boundary.sh
+
 step "workspace tests"
 cargo test --workspace --locked
 

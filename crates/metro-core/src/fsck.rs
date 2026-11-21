@@ -82,32 +82,41 @@ fn line_warnings(snapshot: &LineSnapshot, label: &str) -> Vec<String> {
     warnings
 }
 
-/// Verify every object's content hash. `fsck` is the only place that pays this
-/// cost; `commit` relies on D15 (existence + type only).
-fn verify_objects(store: &ObjectStore, report: &mut FsckReport) -> Result<(), CoreError> {
-    for id in store.list_object_ids()? {
+/// Verify every object exactly once, in a single read, and keep the decoded
+/// commit/tree/chunk-list graph plus blob lengths for reachability.
+fn verify_objects(
+    store: &ObjectStore,
+    report: &mut FsckReport,
+) -> Result<(Vec<ObjectId>, reachability::VerifiedObjects), CoreError> {
+    let ids = store.list_object_ids()?;
+    let mut cache = reachability::VerifiedObjects::default();
+    for id in &ids {
         report.stats.full_hashes += 1;
-        if let Err(error) = store.verify(id) {
-            report.error("corrupt_object", format!("{id}: {error}"));
+        match store.verify_and_decode(*id) {
+            Ok(verified) => cache.insert(
+                *id,
+                verified.object_type,
+                verified.object,
+                verified.payload_len,
+            ),
+            Err(error) => report.error("corrupt_object", format!("{id}: {error}")),
         }
     }
-    Ok(())
+    report.stats.objects = ids.len();
+    // `walk_cached` reads types from this cache, so every object's header was
+    // read exactly once in the loop above.
+    report.stats.header_reads = ids.len();
+    Ok((ids, cache))
 }
 
 /// Report every object that a keep-set does not reach. Deterministic because
 /// `list_object_ids` is sorted.
-fn mark_unreachable(
-    store: &ObjectStore,
-    reachable: &BTreeSet<ObjectId>,
-    report: &mut FsckReport,
-) -> Result<(), CoreError> {
-    for id in store.list_object_ids()? {
-        report.stats.objects += 1;
-        if !reachable.contains(&id) {
-            report.unreachable.push(id);
+fn mark_unreachable(ids: &[ObjectId], reachable: &BTreeSet<ObjectId>, report: &mut FsckReport) {
+    for id in ids {
+        if !reachable.contains(id) {
+            report.unreachable.push(*id);
         }
     }
-    Ok(())
 }
 
 fn merge_walk_stats(report: &mut FsckReport, analysis: &reachability::Reachability) {
@@ -140,21 +149,24 @@ pub fn run(
     max_path_bytes: usize,
 ) -> Result<FsckReport, CoreError> {
     let label = line_id.to_hex();
-    let snapshot = reachability::snapshot_line(store, metro_dir, line_id, &label);
     let mut report = FsckReport::default();
+    let (ids, cache) = verify_objects(store, &mut report)?;
+    let snapshot = reachability::snapshot_line_cached(&cache, metro_dir, line_id, &label);
     for warning in line_warnings(&snapshot, &label) {
         report.warn(warning);
     }
 
-    let analysis = reachability::walk(store, &snapshot.roots, max_path_bytes);
+    let analysis = reachability::walk_cached(&cache, &snapshot.roots, max_path_bytes);
     add_analysis_errors(&mut report, &analysis.errors);
     merge_walk_stats(&mut report, &analysis);
+    // Every object was verified once; keep the fsck counters exact.
+    report.stats.objects = ids.len();
+    report.stats.header_reads = ids.len();
 
-    verify_objects(store, &mut report)?;
     // An unreadable ref means "we do not know what is reachable"; reporting an
     // unreachable list then would be misleading (and gc would refuse anyway).
     if snapshot.head.is_some() {
-        mark_unreachable(store, &analysis.reachable, &mut report)?;
+        mark_unreachable(&ids, &analysis.reachable, &mut report);
     }
     add_file_warnings(metro_dir, &mut report)?;
     Ok(report)
@@ -200,12 +212,13 @@ pub fn run_all(
     max_path_bytes: usize,
 ) -> Result<FsckReport, CoreError> {
     let mut merged = FsckReport::default();
+    let (ids, cache) = verify_objects(store, &mut merged)?;
     let mut warnings = BTreeSet::new();
     let mut roots = Roots::default();
     let mut refs_readable = true;
 
     for (id, name) in lines {
-        let snapshot = reachability::snapshot_line(store, metro_dir, *id, name);
+        let snapshot = reachability::snapshot_line_cached(&cache, metro_dir, *id, name);
         for warning in line_warnings(&snapshot, name) {
             warnings.insert(warning);
         }
@@ -246,13 +259,14 @@ pub fn run_all(
     roots.entries.extend(meta.entries);
     roots.errors.extend(meta.errors);
 
-    let analysis = reachability::walk(store, &roots, max_path_bytes);
+    let analysis = reachability::walk_cached(&cache, &roots, max_path_bytes);
     add_analysis_errors(&mut merged, &analysis.errors);
     merge_walk_stats(&mut merged, &analysis);
+    merged.stats.objects = ids.len();
+    merged.stats.header_reads = ids.len();
 
-    verify_objects(store, &mut merged)?;
     if refs_readable {
-        mark_unreachable(store, &analysis.reachable, &mut merged)?;
+        mark_unreachable(&ids, &analysis.reachable, &mut merged);
     }
     add_file_warnings(metro_dir, &mut merged)?;
 

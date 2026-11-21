@@ -4339,18 +4339,26 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let left_map = side_map(&repo, &left)?;
     let right_map = side_map(&repo, &right)?;
     let mut printed = 0;
+    let mut read_total = 0u64;
     for path in union_keys(&left_map, &right_map) {
         if !filters.is_empty() && !filters.iter().any(|filter| matches_filter(&path, filter)) {
             continue;
         }
-        let old = left_map.get(&path).map(Vec::as_slice).unwrap_or(b"");
-        let new = right_map.get(&path).map(Vec::as_slice).unwrap_or(b"");
+        let old_entry = left_map.entries.get(&path);
+        let new_entry = right_map.entries.get(&path);
+        if let (Some(Some(old_id)), Some(Some(new_id))) = (old_entry, new_entry) {
+            if old_id == new_id {
+                continue;
+            }
+        }
+        let old = side_bytes(&repo, &path, old_entry, &mut read_total)?;
+        let new = side_bytes(&repo, &path, new_entry, &mut read_total)?;
         if old == new {
             continue;
         }
         let old_label = format!("{left_label}/{path}");
         let new_label = format!("{right_label}/{path}");
-        match unified_diff(&old_label, &new_label, old, new, 3) {
+        match unified_diff(&old_label, &new_label, &old, &new, 3) {
             DiffOutput::Text(text) => {
                 if !text.is_empty() {
                     print!("{text}");
@@ -4373,24 +4381,64 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
     Ok(EXIT_OK)
 }
 
-fn side_map(repo: &Repository, side: &Side) -> Result<BTreeMap<String, Vec<u8>>, CliError> {
+/// One side of a diff. `Some(blob_id)` is content already in the object store;
+/// `None` means "read the worktree file lazily"; a missing key is empty.
+struct DiffSide {
+    entries: BTreeMap<String, Option<ObjectId>>,
+}
+
+const MAX_WORKTREE_DIFF_BYTES: u64 = 64 * 1024 * 1024;
+
+fn side_map(repo: &Repository, side: &Side) -> Result<DiffSide, CliError> {
     let entries: Vec<IndexEntry> = match side {
         Side::Head => repo.head_tree_entries()?,
         Side::Index => repo.read_index()?.entries().to_vec(),
         Side::Revision(revision) => repo.revision_tree_entries(revision)?,
         Side::Worktree => {
-            return repo.worktree_bytes().map_err(Into::into);
+            return Ok(DiffSide {
+                entries: repo.worktree_diff_state()?,
+            });
         }
     };
     let mut map = BTreeMap::new();
     for entry in entries {
-        map.insert(entry.path, repo.blob_bytes(entry.blob_id)?);
+        map.insert(entry.path, Some(entry.blob_id));
     }
-    Ok(map)
+    Ok(DiffSide { entries: map })
 }
 
-fn union_keys(left: &BTreeMap<String, Vec<u8>>, right: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
-    let mut keys: Vec<String> = left.keys().chain(right.keys()).cloned().collect();
+/// Read one side's bytes. Blobs are only read when the ids differ, and
+/// worktree files only when the index stat cache could not prove equality.
+fn side_bytes(
+    repo: &Repository,
+    path: &str,
+    entry: Option<&Option<ObjectId>>,
+    read_total: &mut u64,
+) -> Result<Vec<u8>, CliError> {
+    match entry {
+        None => Ok(Vec::new()),
+        Some(Some(id)) => Ok(repo.blob_bytes(*id)?),
+        Some(None) => {
+            let bytes = repo.worktree_file_bytes(path)?;
+            *read_total += bytes.len() as u64;
+            if *read_total > MAX_WORKTREE_DIFF_BYTES {
+                return Err(CoreError::DiffTooLarge(format!(
+                    "working tree exceeds {MAX_WORKTREE_DIFF_BYTES} bytes"
+                ))
+                .into());
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+fn union_keys(left: &DiffSide, right: &DiffSide) -> Vec<String> {
+    let mut keys: Vec<String> = left
+        .entries
+        .keys()
+        .chain(right.entries.keys())
+        .cloned()
+        .collect();
     keys.sort();
     keys.dedup();
     keys

@@ -1228,6 +1228,7 @@ impl Repository {
     }
 
     pub fn blob_bytes(&self, id: ObjectId) -> Result<Vec<u8>, CoreError> {
+        profile::counters::inc(profile::counters::BLOB_READS);
         match self.store.read(id)? {
             Object::Blob(blob) => Ok(blob.into_bytes()),
             Object::ChunkList(list) => crate::chunk::assemble(&self.store, &list),
@@ -1241,6 +1242,61 @@ impl Repository {
     /// Read the working tree as raw bytes, rejecting symlinks and reparse points.
     pub fn worktree_bytes(&self) -> Result<BTreeMap<String, Vec<u8>>, CoreError> {
         worktree::read_all_files(&self.root)
+    }
+
+    /// Per-path state of the working tree for `diff`.
+    ///
+    /// The value is `Some(blob_id)` when the index stat cache proves the file
+    /// still has the indexed content, and `None` when the caller must read the
+    /// file. Paths absent from the map are tracked files missing from the
+    /// worktree (deletions). Untracked files appear with `None`.
+    pub fn worktree_diff_state(&self) -> Result<BTreeMap<String, Option<ObjectId>>, CoreError> {
+        let index = self.read_index()?;
+        let scan = worktree::scan_worktree(&self.root)?;
+        let mut state = BTreeMap::new();
+        let mut files = scan.files.into_iter().peekable();
+        for entry in index.entries() {
+            while let Some((path, _)) = files.peek() {
+                if path.as_str() >= entry.path.as_str() {
+                    break;
+                }
+                let (path, _) = files.next().expect("peeked");
+                state.insert(path, None);
+            }
+            match files.peek() {
+                Some((path, _)) if path == &entry.path => {
+                    let (_, metadata) = files.next().expect("peeked");
+                    // Same trust rule as `status`: mode must match, and an
+                    // unchanged size/mtime/ctime is enough unless the index
+                    // itself is as new as the file.
+                    let clean = metadata.is_file()
+                        && file_mode(&metadata) == entry.mode
+                        && metadata_matches_entry(entry, &metadata, index.written_at_ns);
+                    if clean {
+                        state.insert(entry.path.clone(), Some(entry.blob_id));
+                    } else {
+                        state.insert(entry.path.clone(), None);
+                    }
+                }
+                // Tracked but missing: a deletion (absent from the map).
+                _ => {}
+            }
+        }
+        for (path, _) in files {
+            state.insert(path, None);
+        }
+        Ok(state)
+    }
+
+    /// Read one worktree file for `diff`, rejecting symlinks/reparse points.
+    pub fn worktree_file_bytes(&self, path: &str) -> Result<Vec<u8>, CoreError> {
+        let relative = worktree::normalize_relative(path)?;
+        let full = worktree::safe_worktree_path(&self.root, &relative)?;
+        let metadata = fs::symlink_metadata(&full)?;
+        if metadata.file_type().is_symlink() || worktree::is_reparse_point(&metadata) {
+            return Err(CoreError::SymlinkUnsupported(relative));
+        }
+        Ok(fs::read(full)?)
     }
 
     fn hash_worktree_file(&self, path: &Path) -> Result<ObjectId, CoreError> {

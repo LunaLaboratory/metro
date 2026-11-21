@@ -1,6 +1,6 @@
 # 並行実装計画（V3–V5 / addon / read path）
 
-- 版: 1.2
+- 版: 1.3
 - 状態: **採用（2026-11-21）**
 - 目的: V3 以降を複数エージェント / worktree で並行実装するための、ワークパッケージ・依存・ファイル所有・受入条件を固定する。
 
@@ -14,6 +14,8 @@
 - 仕様変更は `docs/VRW*.md` の版を上げ、既存文を消さず追記する（`DOC-VERSIONS.md`）。
 - 各レーンは自分の受入テストと full CI の結果を `agentschat.md` と memory に残す。
 - 設計判断が必要になったら実装を止め、`massanger msg` / `agentschat` で相談する。
+- 2026-11-21: 同一 worktree での同時編集が衝突したため、W4/W5 を
+  `D:\Workspace\worktree\metro-w4w5` に分離した。W2/W3 は `metro` を使う。
 
 ---
 
@@ -61,6 +63,12 @@
 
 ## 4. W2: V4 / V5
 
+### 進捗（2026-11-21）
+
+- V4 **完了**: `scripts/check-write-boundary.py` / `.sh`、baseline 94 件、
+  `--self-test`（負例）と CI 統合。詳細は `WRITE-BOUNDARY.md`。
+- V5 は未着手。
+
 ### V4 境界チェック
 
 - `scripts/check-write-boundary.sh` を追加。
@@ -84,6 +92,14 @@
 ---
 
 ## 5. W3: R1 読み取り最適化
+
+### 進捗（2026-11-21）
+
+- diff **完了**: blob_id 比較 + index stat cache。clean で blob read 0、
+  10 files 変更で 10。`blob_reads` カウンタを追加。
+- fsck **完了**: `verify_and_decode` で 1 object 1 read。`header_reads == objects`、
+  `full_hashes == objects`。2k packed で約 0.09 s。
+- status と 100k 再測は未着手。
 
 ### 優先
 
@@ -190,3 +206,4 @@ W5: config/audit → O0 100k → power-loss
 - 2026-11-21: v1.0 初版。
 - 2026-11-21: v1.1 W1 進捗（merge / sideline / gc）を追記。
 - 2026-11-21: v1.2 V3 完了・W1 占有解除・並行開始可能を追記。
+- 2026-11-21: v1.3 W2 V4 / W3 diff・fsck の進捗、W4/W5 の worktree 分離を追記。

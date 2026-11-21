@@ -1,0 +1,47 @@
+# V4 write boundary baseline.
+#
+# Each line is: <path> <pattern> <count>
+# These are known direct writes that V5 (metro-storage read-only)
+# must remove or route through metro-vrw. Do not add entries for new
+# code: shrink this file instead.
+
+crates/metro-core/src/addon_cache.rs atomic_write 1
+crates/metro-core/src/addon_cache.rs fs_create_dir 1
+crates/metro-core/src/addon_cache.rs fs_create_dir_all 2
+crates/metro-core/src/addon_cache.rs fs_remove_dir_all 2
+crates/metro-core/src/addon_cache.rs fs_rename 1
+crates/metro-core/src/audit.rs fs_create_dir_all 1
+crates/metro-core/src/branchline.rs atomic_write 2
+crates/metro-core/src/branchline.rs fs_create_dir_all 1
+crates/metro-core/src/config.rs atomic_write 1
+crates/metro-core/src/device_config.rs atomic_write 1
+crates/metro-core/src/device_config.rs fs_create_dir_all 1
+crates/metro-core/src/index.rs atomic_write_with 1
+crates/metro-core/src/index.rs index_write_with 1
+crates/metro-core/src/line.rs atomic_write 4
+crates/metro-core/src/line.rs fs_create_dir_all 1
+crates/metro-core/src/line.rs fs_remove_dir_all 1
+crates/metro-core/src/line.rs fs_remove_file 1
+crates/metro-core/src/package.rs atomic_write 3
+crates/metro-core/src/package.rs fs_create_dir 1
+crates/metro-core/src/package.rs fs_create_dir_all 3
+crates/metro-core/src/package.rs fs_remove_dir_all 9
+crates/metro-core/src/package.rs fs_remove_file 4
+crates/metro-core/src/package.rs fs_rename 5
+crates/metro-core/src/pin.rs atomic_write 1
+crates/metro-core/src/refs.rs atomic_write_with 1
+crates/metro-core/src/remote.rs atomic_write 1
+crates/metro-core/src/repository.rs atomic_replace_with 1
+crates/metro-core/src/repository.rs atomic_write 4
+crates/metro-core/src/repository.rs fs_copy 1
+crates/metro-core/src/repository.rs fs_create_dir_all 11
+crates/metro-core/src/repository.rs fs_remove_dir 1
+crates/metro-core/src/repository.rs fs_remove_dir_all 2
+crates/metro-core/src/repository.rs fs_remove_file 10
+crates/metro-core/src/repository.rs index_write_with 1
+crates/metro-core/src/sideline.rs atomic_write 1
+crates/metro-core/src/signing.rs atomic_write 2
+crates/metro-core/src/signing.rs fs_create_dir_all 3
+crates/metro-core/src/view.rs atomic_write 2
+crates/metro-core/src/view.rs fs_create_dir_all 2
+crates/metro-core/src/view.rs fs_remove_file 2
