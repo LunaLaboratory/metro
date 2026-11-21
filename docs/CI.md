@@ -139,12 +139,24 @@ sudo env PATH="$PATH" MODE=cold FILES=100000 REPEATS=3 \
 - `scripts/baseline.py --vcs metro` で add / commit / status / diff / checkout / gc / fsck / size を計測。
 - 結果は `OUT/<mode>/<UTC timestamp>/results.jsonl`、比較サマリは同 `summary.md`。
 - `scripts/bench-compare.py` は直近 7 run の中央値と比較し、`--threshold`（既定 20%）を超える
-  劣化を警告する。`--fail` を付けた場合だけ失敗扱い（単発のノイズで nightly を落とさない）。
-- **cold と warm を混ぜない**: `MODE=warm` は非 root、`MODE=cold` は root を強制する。
+  劣化を `--fail` で失敗扱いにする。nightly workflow は `FAIL=1` で実行する。
+  cold と warm を混ぜない: `MODE=warm` は非 root、`MODE=cold` は root を強制する。
   `baseline.py` は cold 対象の op 名を常に `cold` と表示するが、非 root では実際には
   `drop_caches` しない（= warm）。履歴ディレクトリを mode 別に分けているため比較は混ざらない。
 - 100k は 1 run でも数分かかる。nightly は `REPEATS=3` を既定にし、中央値で比較する。
 - `docs/bench/` への記録は、意味のある変化があったときだけ手動で行う（nightly の全履歴は artifact）。
+
+## 4.1 追加 workflow（P1）
+
+- `.github/workflows/windows.yml`: `windows-latest` で `cargo fmt` / `cargo test --workspace` /
+  `--features fault` を実行。Windows のパス・reparse point・addon 起動を継続検証する。
+- `.github/workflows/sdk.yml`: Node 22 / 24 の matrix で、`projects/software/metro/sdk` の
+  `npm install` / `npm test` / `npm pack --dry-run` / version 検査を実行。
+- `scripts/perf-gate.sh` は 2k の閾値を実測比で締め、次を gate する。
+  - clean diff の `blob_reads == 0`、10 files 変更で `<= 10`
+  - `fsck_objects == fsck_headers == fsck_hashes`
+  - checkout の `worktree_files` / `worktree_dir_fsync` / `file_fsync` / `status_hashes`
+- 100k の回帰は nightly（`FAIL=1`、閾値 20%）で検出する。
 
 ## 5. 状態と次の段階
 
@@ -152,8 +164,9 @@ sudo env PATH="$PATH" MODE=cold FILES=100000 REPEATS=3 \
 |---|---|---|
 | CI-1 | self-hosted runner | **不要（remote なしのローカル運用）。将来 remote を置く場合のみ** |
 | CI-2 | PR / push 自動検証 | **ローカルで確立**（`scripts/ci.sh`。PR という概念は remote 追加後） |
-| CI-3 | nightly benchmark | **スクリプト・smoke 済み。自動実行はユーザーが cron / タスク登録** |
+| CI-3 | nightly benchmark | **スクリプト・smoke 済み。自動実行はユーザーが cron / タスク登録**。100k 比較は `FAIL=1` |
 | CI-4 | 署名付きリリース | 未着手（D22 の後） |
+| CI-5 | SDK / Windows CI | **追加済み**（`.github/workflows/sdk.yml` / `windows.yml`） |
 
 - リポジトリの公開範囲・remote は未決定のまま。外部へ push しない方針。
 - 日常運用: 区切りのよい時点で `.\scripts\ci-wsl.ps1` を実行し、rc=0 を確認してから commit / 引き継ぎ。

@@ -1,47 +1,96 @@
 # V4 write boundary baseline.
 #
-# Each line is: <path> <pattern> <count>
-# These are known direct writes that V5 (metro-storage read-only)
-# must remove or route through metro-vrw. Do not add entries for new
-# code: shrink this file instead.
+# Each line is: <path> <pattern> <line signature> <count>
+# The signature is a prefix of sha256(normalized line), so a new call
+# in a different location is a violation even when the total count is
+# unchanged. These are known direct writes that V5 (metro-storage
+# read-only) must remove or route through metro-vrw. Do not add entries
+# for new code: shrink this file instead.
 
-crates/metro-core/src/addon_cache.rs atomic_write 1
-crates/metro-core/src/addon_cache.rs fs_create_dir 1
-crates/metro-core/src/addon_cache.rs fs_create_dir_all 2
-crates/metro-core/src/addon_cache.rs fs_remove_dir_all 2
-crates/metro-core/src/addon_cache.rs fs_rename 1
-crates/metro-core/src/audit.rs fs_create_dir_all 1
-crates/metro-core/src/branchline.rs atomic_write 2
-crates/metro-core/src/branchline.rs fs_create_dir_all 1
-crates/metro-core/src/config.rs atomic_write 1
-crates/metro-core/src/device_config.rs atomic_write 1
-crates/metro-core/src/device_config.rs fs_create_dir_all 1
-crates/metro-core/src/index.rs atomic_write_with 1
-crates/metro-core/src/index.rs index_write_with 1
-crates/metro-core/src/line.rs atomic_write 4
-crates/metro-core/src/line.rs fs_create_dir_all 1
-crates/metro-core/src/line.rs fs_remove_dir_all 1
-crates/metro-core/src/line.rs fs_remove_file 1
-crates/metro-core/src/package.rs atomic_write 3
-crates/metro-core/src/package.rs fs_create_dir 1
-crates/metro-core/src/package.rs fs_create_dir_all 3
-crates/metro-core/src/package.rs fs_remove_dir_all 9
-crates/metro-core/src/package.rs fs_remove_file 4
-crates/metro-core/src/package.rs fs_rename 5
-crates/metro-core/src/pin.rs atomic_write 1
-crates/metro-core/src/refs.rs atomic_write_with 1
-crates/metro-core/src/remote.rs atomic_write 1
-crates/metro-core/src/repository.rs atomic_replace_with 1
-crates/metro-core/src/repository.rs atomic_write 4
-crates/metro-core/src/repository.rs fs_copy 1
-crates/metro-core/src/repository.rs fs_create_dir_all 11
-crates/metro-core/src/repository.rs fs_remove_dir 1
-crates/metro-core/src/repository.rs fs_remove_dir_all 2
-crates/metro-core/src/repository.rs fs_remove_file 10
-crates/metro-core/src/repository.rs index_write_with 1
-crates/metro-core/src/sideline.rs atomic_write 1
-crates/metro-core/src/signing.rs atomic_write 2
-crates/metro-core/src/signing.rs fs_create_dir_all 3
-crates/metro-core/src/view.rs atomic_write 2
-crates/metro-core/src/view.rs fs_create_dir_all 2
-crates/metro-core/src/view.rs fs_remove_file 2
+crates/metro-core/src/addon_apply.rs fs_set_permissions 31811c02a4e60f7d 1
+crates/metro-core/src/addon_cache.rs atomic_write c3d2a1b120f5b7db 1
+crates/metro-core/src/addon_cache.rs fs_create_dir 2350d6f76beb5898 1
+crates/metro-core/src/addon_cache.rs fs_create_dir_all 27819a595440e516 1
+crates/metro-core/src/addon_cache.rs fs_create_dir_all 2a28cbad6276633a 1
+crates/metro-core/src/addon_cache.rs fs_remove_dir_all 2da0464cbac748b5 1
+crates/metro-core/src/addon_cache.rs fs_remove_dir_all f1754707710554ef 1
+crates/metro-core/src/addon_cache.rs fs_rename 7c1b91cc216672bf 1
+crates/metro-core/src/audit.rs fs_create_dir_all beb449170febad5c 1
+crates/metro-core/src/audit.rs open_options 7bf2a681c9ce3d73 1
+crates/metro-core/src/branchline.rs atomic_write 00b2d6f21da2781c 1
+crates/metro-core/src/branchline.rs atomic_write fcede92f6d6d7062 1
+crates/metro-core/src/branchline.rs fs_create_dir_all efc64cfaa08fc7d7 1
+crates/metro-core/src/config.rs atomic_write 152dfab111e997bc 1
+crates/metro-core/src/device_config.rs atomic_write 152dfab111e997bc 1
+crates/metro-core/src/device_config.rs fs_create_dir_all 93d8a02440c0ccdb 1
+crates/metro-core/src/index.rs atomic_write_with 046d73095e08ef54 1
+crates/metro-core/src/index.rs index_write_with 78f51ab0798878b3 1
+crates/metro-core/src/line.rs atomic_write 3a9ba5683ec9256e 1
+crates/metro-core/src/line.rs atomic_write 4e0dd540e2058e9b 2
+crates/metro-core/src/line.rs atomic_write a9694b34bcbdc5a5 1
+crates/metro-core/src/line.rs fs_create_dir_all b042b23e0d506945 1
+crates/metro-core/src/line.rs fs_remove_dir_all 7a5b7bbef2d1a080 1
+crates/metro-core/src/line.rs fs_remove_file eea9a02844815b23 1
+crates/metro-core/src/package.rs atomic_write 6e73d92ddb3e35d4 1
+crates/metro-core/src/package.rs atomic_write 7fe308f124fc9f29 1
+crates/metro-core/src/package.rs atomic_write fb5e0108b635799f 1
+crates/metro-core/src/package.rs fs_create_dir 2350d6f76beb5898 1
+crates/metro-core/src/package.rs fs_create_dir_all 2a28cbad6276633a 1
+crates/metro-core/src/package.rs fs_create_dir_all c6c614ac302c6294 2
+crates/metro-core/src/package.rs fs_remove_dir_all 045230354211484a 1
+crates/metro-core/src/package.rs fs_remove_dir_all 2da0464cbac748b5 1
+crates/metro-core/src/package.rs fs_remove_dir_all 6d5124ba4454e37d 1
+crates/metro-core/src/package.rs fs_remove_dir_all 87368b57e24d37c4 1
+crates/metro-core/src/package.rs fs_remove_dir_all ab2fa5c4f9c016e5 2
+crates/metro-core/src/package.rs fs_remove_dir_all f1754707710554ef 2
+crates/metro-core/src/package.rs fs_remove_dir_all f22f83a2c86bc8d9 1
+crates/metro-core/src/package.rs fs_remove_file 0e37e7ac69e71461 1
+crates/metro-core/src/package.rs fs_remove_file 7ca56ba9ca003bb6 1
+crates/metro-core/src/package.rs fs_remove_file bc1713707982bf93 2
+crates/metro-core/src/package.rs fs_rename 31a404084edec139 2
+crates/metro-core/src/package.rs fs_rename 5240d5b874a75e32 1
+crates/metro-core/src/package.rs fs_rename 632ccb6a7351899c 1
+crates/metro-core/src/package.rs fs_rename ca5eb324e3143dd0 1
+crates/metro-core/src/pin.rs atomic_write 311d68b6b1de4863 1
+crates/metro-core/src/refs.rs atomic_write_with e628aa84f85e8b0d 1
+crates/metro-core/src/remote.rs atomic_write 26012d56747f9515 1
+crates/metro-core/src/repository.rs atomic_replace_with 13198bc0f8d86694 1
+crates/metro-core/src/repository.rs atomic_write 4e0dd540e2058e9b 2
+crates/metro-core/src/repository.rs atomic_write 7ac23e0a98210301 1
+crates/metro-core/src/repository.rs atomic_write 82ad0392f68bb295 1
+crates/metro-core/src/repository.rs fs_copy f621f64eb08660de 1
+crates/metro-core/src/repository.rs fs_create_dir_all 14ad2fd1a6773cab 1
+crates/metro-core/src/repository.rs fs_create_dir_all 3b941e784b5fb33c 1
+crates/metro-core/src/repository.rs fs_create_dir_all 3dd3f8ad2245ce1c 1
+crates/metro-core/src/repository.rs fs_create_dir_all 5799be4f8c4441d6 1
+crates/metro-core/src/repository.rs fs_create_dir_all 5ba1cea9176ca1b5 1
+crates/metro-core/src/repository.rs fs_create_dir_all 635c348264ea23db 1
+crates/metro-core/src/repository.rs fs_create_dir_all a34e1b745c00bbb8 1
+crates/metro-core/src/repository.rs fs_create_dir_all c6c614ac302c6294 1
+crates/metro-core/src/repository.rs fs_create_dir_all e3f9619cad5a01d3 1
+crates/metro-core/src/repository.rs fs_create_dir_all ec62b944edf68d7b 1
+crates/metro-core/src/repository.rs fs_create_dir_all efc64cfaa08fc7d7 1
+crates/metro-core/src/repository.rs fs_remove_dir 25848f035c972003 1
+crates/metro-core/src/repository.rs fs_remove_dir_all c723a801e45f85a2 1
+crates/metro-core/src/repository.rs fs_remove_dir_all f09d03509d5b03ef 1
+crates/metro-core/src/repository.rs fs_remove_file 0e37e7ac69e71461 2
+crates/metro-core/src/repository.rs fs_remove_file 314c755a0b589411 1
+crates/metro-core/src/repository.rs fs_remove_file 88079f4a94510be1 1
+crates/metro-core/src/repository.rs fs_remove_file ad8ab7eab47ffa2b 1
+crates/metro-core/src/repository.rs fs_remove_file b625556d6920a638 2
+crates/metro-core/src/repository.rs fs_remove_file f010a34146af04d0 3
+crates/metro-core/src/repository.rs fs_set_permissions 5b873a7d530f63ec 1
+crates/metro-core/src/repository.rs index_write_with f1c8a2cef2a7a165 1
+crates/metro-core/src/sideline.rs atomic_write 00b2d6f21da2781c 1
+crates/metro-core/src/signing.rs atomic_write a7eadf980af1785a 1
+crates/metro-core/src/signing.rs atomic_write fa7c2da7bdf8c94c 1
+crates/metro-core/src/signing.rs fs_create_dir_all 589923e8f73ecafe 2
+crates/metro-core/src/signing.rs fs_create_dir_all c6c614ac302c6294 1
+crates/metro-core/src/signing.rs fs_set_permissions 8d6b5439a29f6fc8 1
+crates/metro-core/src/signing.rs open_options a7a872d01719aa0a 1
+crates/metro-core/src/view.rs atomic_write 63b0d38700ee8aa8 1
+crates/metro-core/src/view.rs atomic_write 6e6f698fe1facd04 1
+crates/metro-core/src/view.rs fs_create_dir_all 3d775c7f99108be3 1
+crates/metro-core/src/view.rs fs_create_dir_all fceb989a1e7cc595 1
+crates/metro-core/src/view.rs fs_remove_file 414d2fb467996eb4 1
+crates/metro-core/src/view.rs fs_remove_file dba17700826de88b 1

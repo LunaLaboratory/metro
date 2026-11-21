@@ -1,6 +1,6 @@
 # Write boundary（V4）
 
-- 版: 1.0
+- 版: 1.1
 - 状態: **実装済み（2026-11-21）**
 - 関連: `VRW.md`、`PARALLEL-PLAN.md`、`metro-vrw`
 
@@ -67,3 +67,17 @@ python3 scripts/check-write-boundary.py --update
 ## 変更履歴
 
 - 2026-11-21: v1.0 初版。
+
+## 6. v1.1 強化（2026-11-21）
+
+- baseline のキーを `(file, pattern)` から
+  `(file, pattern, sha256(normalized line)[:16])` に変更した。
+  - 同じファイル内で既存の write を別の場所に置き換えても、
+    **signature が変わるため net-zero では通らない**。
+  - 行のインデントや空白だけの移動は正規化される。
+- 検出パターンを追加:
+  - `fs::hard_link` / `fs::set_permissions`
+  - `OpenOptions::new` / `File::options`
+- `--self-test` に「同じ件数で別の場所への置換を検出する」負例を追加。
+- 現在の baseline は **99 件**。V5 で削減する。
+- 既存の 3 列 baseline は読み込めないため、移行時は `--update` で再生成する。

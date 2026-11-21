@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import sys
 import tempfile
@@ -37,6 +38,10 @@ PATTERNS = {
     "fs_create_dir": r"\b(?:std::)?fs::create_dir\s*\(",
     "fs_create_dir_all": r"\b(?:std::)?fs::create_dir_all\s*\(",
     "fs_copy": r"\b(?:std::)?fs::copy\s*\(",
+    "fs_hard_link": r"\b(?:std::)?fs::hard_link\s*\(",
+    "fs_set_permissions": r"\b(?:std::)?fs::set_permissions\s*\(",
+    "open_options": r"\bOpenOptions::new\s*\(",
+    "file_options": r"\bFile::options\s*\(",
     "atomic_write": r"\batomic_write\s*\(",
     "atomic_write_with": r"\batomic_write_with\s*\(",
     "atomic_replace": r"\batomic_replace\s*\(",
@@ -60,8 +65,18 @@ def production_lines(path: Path) -> list[str]:
     return lines
 
 
-def scan(src: Path, root: Path) -> Counter[tuple[str, str]]:
-    counts: Counter[tuple[str, str]] = Counter()
+def line_signature(line: str) -> str:
+    """Stable fingerprint of a normalized production line.
+
+    Whitespace-only movement is ignored; changing the call arguments or moving
+    the call to a different file/pattern produces a new key.
+    """
+    normalized = " ".join(line.strip().split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def scan(src: Path, root: Path) -> Counter[tuple[str, str, str]]:
+    counts: Counter[tuple[str, str, str]] = Counter()
     for path in sorted(src.rglob("*.rs")):
         rel = path.relative_to(root).as_posix()
         if rel in SKIP_PATHS:
@@ -69,42 +84,46 @@ def scan(src: Path, root: Path) -> Counter[tuple[str, str]]:
         for line in production_lines(path):
             for name, pattern in PATTERNS.items():
                 if re.search(pattern, line):
-                    counts[(rel, name)] += 1
+                    counts[(rel, name, line_signature(line))] += 1
     return counts
 
 
-def read_baseline(path: Path) -> Counter[tuple[str, str]]:
-    counts: Counter[tuple[str, str]] = Counter()
+def read_baseline(path: Path) -> Counter[tuple[str, str, str]]:
+    counts: Counter[tuple[str, str, str]] = Counter()
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) < 3:
-            raise SystemExit(f"invalid baseline line: {raw!r}")
-        file, pattern, count = parts[0], parts[1], parts[2]
-        counts[(file, pattern)] = int(count)
+        if len(parts) < 4:
+            raise SystemExit(
+                f"invalid baseline line (expected path pattern signature count): {raw!r}"
+            )
+        file, pattern, signature, count = parts[0], parts[1], parts[2], parts[3]
+        counts[(file, pattern, signature)] = int(count)
     return counts
 
 
-def write_baseline(path: Path, counts: Counter[tuple[str, str]]) -> None:
+def write_baseline(path: Path, counts: Counter[tuple[str, str, str]]) -> None:
     lines = [
         "# V4 write boundary baseline.",
         "#",
-        "# Each line is: <path> <pattern> <count>",
-        "# These are known direct writes that V5 (metro-storage read-only)",
-        "# must remove or route through metro-vrw. Do not add entries for new",
-        "# code: shrink this file instead.",
+        "# Each line is: <path> <pattern> <line signature> <count>",
+        "# The signature is a prefix of sha256(normalized line), so a new call",
+        "# in a different location is a violation even when the total count is",
+        "# unchanged. These are known direct writes that V5 (metro-storage",
+        "# read-only) must remove or route through metro-vrw. Do not add entries",
+        "# for new code: shrink this file instead.",
         "",
     ]
-    for (file, pattern), count in sorted(counts.items()):
-        lines.append(f"{file} {pattern} {count}")
+    for (file, pattern, signature), count in sorted(counts.items()):
+        lines.append(f"{file} {pattern} {signature} {count}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def compare(
-    current: Counter[tuple[str, str]],
-    baseline: Counter[tuple[str, str]],
+    current: Counter[tuple[str, str, str]],
+    baseline: Counter[tuple[str, str, str]],
 ) -> tuple[list[str], list[str]]:
     violations: list[str] = []
     shrunk: list[str] = []
@@ -112,15 +131,15 @@ def compare(
         actual = current.get(key, 0)
         if actual > expected:
             violations.append(
-                f"{key[0]}: {key[1]} grew {expected} -> {actual} "
+                f"{key[0]}: {key[1]} {key[2]} grew {expected} -> {actual} "
                 "(route it through metro-vrw)"
             )
         elif actual < expected:
-            shrunk.append(f"{key[0]}: {key[1]} shrank {expected} -> {actual}")
+            shrunk.append(f"{key[0]}: {key[1]} {key[2]} shrank {expected} -> {actual}")
     for key, actual in sorted(current.items()):
         if key not in baseline:
             violations.append(
-                f"{key[0]}: new direct write {key[1]} ({actual} call(s)) "
+                f"{key[0]}: new direct write {key[1]} ({key[2]}, {actual} call(s)) "
                 "(route it through metro-vrw or document an exception)"
             )
     return violations, shrunk
@@ -139,7 +158,7 @@ def self_test() -> int:
             encoding="utf-8",
         )
         counts = scan(src, root)
-        baseline: Counter[tuple[str, str]] = Counter()
+        baseline: Counter[tuple[str, str, str]] = Counter()
         violations, _ = compare(counts, baseline)
         if not violations:
             print("self-test failed: injected fs::write was not detected", file=sys.stderr)
@@ -155,6 +174,37 @@ def self_test() -> int:
         counts = scan(src, root)
         if counts:
             print("self-test failed: #[cfg(test)] writes were counted", file=sys.stderr)
+            return 1
+        # A replacement at a different location with the same count must still
+        # fail: the signature is part of the baseline key.
+        (src / "bad.rs").write_text(
+            "fn first(path: &std::path::Path) {\n"
+            "    std::fs::write(path, b\"x\").unwrap();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        counts = scan(src, root)
+        if compare(counts, counts)[0]:
+            print("self-test failed: baseline should match itself", file=sys.stderr)
+            return 1
+        (src / "bad.rs").write_text(
+            "fn second(path: &std::path::Path) {\n"
+            "    std::fs::write(path, b\"different\").unwrap();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        counts = scan(src, root)
+        baseline = Counter(
+            {
+                (
+                    "crates/metro-core/src/bad.rs",
+                    "fs_write",
+                    line_signature('    std::fs::write(path, b"x").unwrap();'),
+                ): 1
+            }
+        )
+        if not compare(counts, baseline)[0]:
+            print("self-test failed: net-zero replacement was not detected", file=sys.stderr)
             return 1
     print("self-test: ok")
     return 0
