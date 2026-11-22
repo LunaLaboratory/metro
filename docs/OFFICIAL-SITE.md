@@ -1,0 +1,322 @@
+# metro.nekomakura.space 公式サイト構成（実装引継ぎ）
+
+- 版: 1.0
+- 状態: **起案（2026-11-22）**。クライアント側の契約は実装済み、サイト側の実装・配信基盤は未決
+- 目的: `metro.nekomakura.space` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
+- 関連: `docs/PACKAGE.md` §11.6、`docs/OFFICIAL-TRUST.md`、`docs/ADDON-V2.md`、`crates/metro-core/src/addon_index.rs`
+
+---
+
+## 1. 結論（サマリ）
+
+- `https://metro.nekomakura.space` は **公式 addon index と `.maps` archive の読み取り専用配信元**。
+- クライアント側で **URL・JSON schema・checksum 形式・host 制約** は固定済み。サイト側はこの契約に合わせる。
+- サイト側で未決なのは **配信基盤（Cloudflare Tunnel / Pages / R2 など）、TLS、公開手順、保持・失効運用**。
+- 現在のビルドは HTTP 取得が `DisabledFetcher` で無効。サイトを作っても、fetcher 実装までは `addon cache reflash` は失敗する（設計どおり）。
+- したがって本作業の成果物は「サイトの実体」と「index 生成・公開手順」であり、クライアントの URL 契約は変更しない。
+
+### 1.1 実装担当の成果物
+
+1. 配信基盤の決定（§7 D1）と、`https://metro.nekomakura.space` の TLS 終端。
+2. §3 のディレクトリ構成で `/v1/addon/index`・`/v1/addon/<name>/index`・
+   `*.maps` を配信する。
+3. `.maps` から per-addon index / global index を生成するスクリプト。
+   - BLAKE3（`blake3:` 前置）と `file` 名を機械的に入れる。
+   - 既存版の上書きを拒否する。
+4. 公開手順（§5）の文書化と、可能なら CI 化。
+5. §4・§6.1 の配信チェック（ヘッダ、404、JSON、checksum、redirect なし）。
+6. `verify/specs/v0.4-official-site.py`（任意。fetcher 実装後に有効化）。
+
+### 1.2 受け入れ条件
+
+- `curl https://metro.nekomakura.space/v1/addon/index` が schema 1 の JSON を返す。
+- `curl .../v1/addon/<name>/index` の `checksum` が、配信中の
+  `<name>_<tag>.maps` の BLAKE3（`blake3:` + 小文字 hex）と一致する。
+- 存在しない addon / 版は 404。
+- どの URL も別ホスト・別 port へ redirect しない。
+- 同じ版の `.maps` が 2 種類の bytes で存在しない。
+
+---
+
+## 2. クライアントが固定している契約（変更不可）
+
+実装: `crates/metro-core/src/addon_index.rs`。
+
+### 2.1 base と URL
+
+```text
+OFFICIAL_BASE = https://metro.nekomakura.space
+OFFICIAL_HOST = metro.nekomakura.space
+```
+
+| 用途 | URL | 生成関数 |
+|---|---|---|
+| global index | `https://metro.nekomakura.space/v1/addon/index` | `official_global_index_url()` |
+| per-addon index | `https://metro.nekomakura.space/v1/addon/<name>/index` | `official_addon_index_url(name)` |
+| 版付き archive | `https://metro.nekomakura.space/v1/addon/<name>_<tag>.maps` | `official_archive_url(name, version)` |
+| latest archive | `https://metro.nekomakura.space/v1/addon/<name>_latest.maps` | `official_archive_url(name, "latest")` |
+
+`<tag>` は semver から機械的に決まる（`version_tag`）。
+
+```text
+1.2.3          -> v1-2-3
+1.2.3-rc.1     -> v1-2-3-rc-1
+1.2.3+build.5  -> v1-2-3-build-5
+```
+
+- 版表記は **canonical semver** のみ（`1.2.3` は可、`v1.2.3` / `1.2` は不可）。
+- `latest` は特別扱いで、`_latest.maps` という別名を指す。
+
+### 2.2 global index（`/v1/addon/index`）
+
+```json
+{
+  "schema": 1,
+  "addons": {
+    "demo": { "latest": "1.2.3" }
+  }
+}
+```
+
+- `schema` は **1 固定**。それ以外は `unsupported` として拒否。
+- `addons` の key は addon 名（`metro-package` の `validate_name` と同じ規則）。
+- `latest` は semver（canonical 形を推奨。global index では per-addon のような canonical 検査はしない）。
+- 未知フィールドは拒否（`deny_unknown_fields`）。**余計なメタデータを足さない**。
+
+### 2.3 per-addon index（`/v1/addon/<name>/index`）
+
+```json
+{
+  "schema": 1,
+  "addon": "demo",
+  "latest": "1.2.3",
+  "versions": {
+    "1.2.3": {
+      "file": "demo_v1-2-3.maps",
+      "checksum": "blake3:<64 lowercase hex>",
+      "api": 1,
+      "min_metro": "0.3.0"
+    }
+  }
+}
+```
+
+制約（`AddonIndex::validate`）:
+
+- `schema == 1`
+- `addon` は要求された name と一致（`plan_reflash_in` が照合）
+- `latest` は canonical semver かつ `versions` に存在
+- `versions` の key は canonical semver
+- `file` は **パスなしの裸のファイル名**
+  - `/` `\` `:` を含まない、`.` `..` でない、1〜255 バイト
+- `checksum` は `blake3:` + **小文字 hex 64 文字**
+- `api` は現在 **1 のみ許可**（後述の未決事項）
+- `min_metro` は任意。指定するなら `VersionReq`（例: `>=0.3.0`）
+- 未知フィールドは拒否
+
+### 2.4 checksum
+
+- 対象は **`.maps` ファイル全体のバイト列**（tar / gzip の外側、ファイルそのもの）。
+- 形式は `blake3:<hex>`。大文字 hex は拒否される。
+- index の `checksum` と取得 bytes が一致しなければ、署名検証より前に破棄する。
+
+### 2.5 URL / host の制約
+
+`parse_https_url` / `authorize_url` の規則:
+
+- `https://` のみ。`http://` は拒否。
+- port は **443 のみ**（明示 `:443` は可、それ以外は拒否）。
+- userinfo（`user@host`）は拒否。
+- host は英数字・`.`・`-` のみ。
+- host 判定:
+  - `metro.nekomakura.space` → **Official**（無承認で取得可）
+  - 既知 registry（npm / pypi / crates.io など）→ KnownRegistry
+  - `github.com` / `ghcr.io` は **既知 registry に入れていない**（明示承認が必要）
+  - それ以外 → Unknown（`--yes` 等の承認が必要）
+
+サイト側の含意:
+
+- **別ホストへ redirect しない**。`https://metro.nekomakura.space` 以外へ飛ばすと host 制約に触れる。
+- CDN を前段に置く場合も、**クライアントが見る URL のホスト名は変えない**。
+- 独自ドメインの別名（`metro-cdn.example.com` 等）へ 302 で逃がす構成は不可。
+
+### 2.6 device cache（クライアント側の保存先）
+
+```text
+<cache>/index.json                 # global index
+<cache>/addons/<name>/index.json   # per-addon index
+```
+
+- Windows: `%LOCALAPPDATA%\metro\cache\official`
+- Linux: `$XDG_CACHE_HOME/metro/official`（未設定なら `~/.cache/metro/official`）
+- `addon cache reflash <name[@version|@latest]>` はこの cache を読む。
+- サイトは cache の形式を気にしない（クライアントが index を保存する）。
+
+---
+
+## 3. サイト側のファイル配置（提案）
+
+配信基盤が静的ファイル配信なら、URL をそのままディレクトリに写像する。
+
+```text
+www/
+└── v1/
+    └── addon/
+        ├── index                        # global index (JSON)
+        ├── demo/
+        │   └── index                    # per-addon index (JSON)
+        ├── demo_v1-2-3.maps             # versioned archive
+        ├── demo_v1-2-4.maps
+        └── demo_latest.maps             # optional alias (実体コピー)
+```
+
+- 拡張子なしの `index` を JSON として配信する（`Content-Type: application/json`）。
+- `index` を `index.html` にしない（URL が変わる）。
+- ディレクトリ一覧を公開しない。
+- `demo_latest.maps` は任意。置く場合は **redirect ではなく実体コピー**にする（2.5 の理由）。
+
+---
+
+## 4. 配信要件
+
+### 4.1 必須
+
+- `GET` と `HEAD` を返す。
+- 存在しないパスは **404**（200 のエラーページを返さない）。
+- JSON は **UTF-8 / BOM なし / LF**。
+- `Content-Length` を正しく返す（checksum は全体一致なので、途中で切れた応答は失敗する）。
+- TLS は有効な証明書。`https://metro.nekomakura.space` で 443。
+
+### 4.2 推奨ヘッダ
+
+| パス | Cache-Control（案） | 理由 |
+|---|---|---|
+| `/v1/addon/<versioned>.maps` | `public, max-age=31536000, immutable` | 版付きは不変。上書き禁止 |
+| `/v1/addon/index` | `public, max-age=60` | 更新を早く反映 |
+| `/v1/addon/<name>/index` | `public, max-age=60` | 同上 |
+| `/v1/addon/<name>_latest.maps` | `public, max-age=60` | 実体コピーなので更新あり |
+
+- `ETag` / `Last-Modified` は付けてよい。
+- `Content-Type` は `.maps` を `application/octet-stream`、`index` を `application/json`。
+- 圧縮（gzip / br）は **`.maps` には適用しない**（checksum は配信 bytes に対して計算される）。JSON へは可。
+
+### 4.3 禁止
+
+- 別ホスト・別 port への redirect。
+- 認証（公開読み取りのみ。認証を要求しない）。
+- ディレクトリリスティング。
+- 版付き `.maps` の上書き（同じ `name_vX-Y-Z.maps` に別 bytes を置かない）。
+
+---
+
+## 5. 公開手順（publish pipeline）
+
+前提: `.maps` は `metro addon build` で生成する。`.nmaps` は使わない。
+
+1. **archive をビルド**する。
+2. **BLAKE3 を計算**し、`blake3:<64 lowercase hex>` を作る。
+   - `metro addon build --json` の `archive_digest` は **生の 64 hex**（`blake3:` なし）なので、
+     index へ入れるときは `blake3:` を前置する。
+   - もしくは `b3sum` で計算する。
+3. **版付き archive をアップロード**する（`<name>_<tag>.maps`）。
+   - 既存ファイルがある場合は **上書きせず失敗**させる（immutable の担保）。
+4. **per-addon index を生成**する。
+   - 既存の `versions` に新版を追加し、`latest` を更新する。
+   - `file` は手順 3 のファイル名、`checksum` は手順 2 の値。
+5. **global index を更新**する（`addons.<name>.latest` を新版へ）。
+6. `_latest.maps` を運用する場合は、手順 3 と同じ bytes を実体コピーで置く。
+7. 公開順序は **archive → per-addon index → global index**。
+   - 逆順にすると、index が存在しない archive を指す瞬間ができる。
+8. ロールバックは **index だけ戻す**（global → per-addon の順）。archive は消さない。
+
+### 5.1 冪等性
+
+- 同じ版を再公開するときは、checksum が一致すれば何もしない（no-op）。
+- checksum が違うのに同じ版が存在する場合は **失敗**（版の使い回しを禁止）。
+
+### 5.2 署名との関係
+
+- index の checksum は完全性（転送ミス・改ざん検出）用。
+- 配布元の信頼は `.maps` 内の署名と `OFFICIAL-TRUST.md` の official key / allowlist で担保する。
+- サイトは秘密鍵を持たない。署名はリリース側で行う。
+
+---
+
+## 6. 検証
+
+### 6.1 サイト側
+
+- `curl -I` で 200 / `Content-Length` / `Content-Type` / `Cache-Control` を確認。
+- `b3sum <file>` と index の `checksum` が一致すること。
+- `python3 -m json.tool` で JSON が妥当であること（BOM なし）。
+- 別ホストへの redirect がないこと（`curl -I` で `Location` を確認）。
+
+### 6.2 クライアント側（fetcher 実装後）
+
+- `AddonFetcher` の実装を差し替え、`plan_reflash_in` の結果 URL を取得する。
+- 既存の `verify/specs/v0.3-official.py` はローカル archive の検証なので、サイト取得は別 spec にする。
+- 追加 spec 案: `verify/specs/v0.4-official-site.py`
+  - global index の parse と latest 解決
+  - per-addon index の parse と file / checksum の整合
+  - checksum 不一致の拒否
+  - `http://` / port 443 以外 / userinfo / 別 host の拒否
+  - 404 を「取得失敗」として扱う
+- 現 build では `DisabledFetcher` のため、実 HTTP のテストは行わない。
+
+---
+
+## 7. 決定が必要な事項
+
+実装担当だけでは決めず、ユーザー確認が必要なもの。
+
+| # | 事項 | 選択肢 | 影響 |
+|---|---|---|---|
+| D1 | 配信基盤 | Cloudflare Tunnel / Cloudflare Pages / R2 / 自前 nginx | TLS・Cache-Control・公開手順が変わる |
+| D2 | `index` の `api` フィールドの意味 | 「index 形式の版」として 1 固定 / addon API 版を入れる | 現状 `api != 1` は拒否。api=2 addon を公式配信できるか要決定 |
+| D3 | `_latest.maps` を置くか | 実体コピー / 置かない（index の latest だけ） | 置く場合の更新タイミングと cache |
+| D4 | 版の保持期間 | 全版保持 / N 版 + latest / 削除あり | 古い `min_metro` 利用者への影響 |
+| D5 | 公開の承認フロー | 手動アップロード / CI 自動 / 署名後に自動 | 誤公開・乗っ取りのリスク |
+| D6 | 失効・削除の表現 | index から外す / `yanked` を足す（schema 変更になる） | schema 1 のままでは yanked を表現できない |
+
+特に **D2** は実装上の矛盾になり得る。`AddonIndex::validate` は `entry.api != 1` を
+`Unsupported` で拒否する一方、manifest には `api = 2`（capability）が存在する。
+index の `api` が「archive の addon API」を意味するなら、api=2 の公式 addon を
+配信できない。index 形式の版を意味するならフィールド名を変えるべき。
+どちらかに決めるまで、公式配信は `api = 1` の addon に限定される。
+
+---
+
+## 8. 変更禁止リスト
+
+サイト実装のために以下を変えない。
+
+- `OFFICIAL_BASE` / `OFFICIAL_HOST`
+- URL のパス（`/v1/addon/...`）
+- index の `schema = 1` とフィールド名
+- checksum の形式（`blake3:` + 小文字 64 hex）
+- `version_tag` の規則
+- https / 443 / userinfo 拒否 / host 完全一致
+- `.maps` を唯一の package 形式とする方針（`.nmaps` を作らない）
+
+schema を変える必要が出た場合は、`schema` を上げ、クライアント側の
+`INDEX_SCHEMA` と互換性を別途決議する（本 doc の改版 + `DECISIONS.md` 追記）。
+
+---
+
+## 9. 現在のコード位置
+
+| 対象 | 場所 |
+|---|---|
+| URL / schema / host 判定 | `crates/metro-core/src/addon_index.rs` |
+| reflash の解決 | 同 `plan_reflash_in` |
+| fetcher trait | 同 `AddonFetcher` / `DisabledFetcher` |
+| cache 配置 | 同 `device_official_cache_dir` |
+| パッケージ形式 | `docs/PACKAGE.md`、`crates/metro-package` |
+| official key / allowlist | `docs/OFFICIAL-TRUST.md`、`crates/metro-core/src/official_keys.rs` |
+| 検証 spec | `verify/specs/v0.3-official.py` |
+
+---
+
+## 変更履歴
+
+- 2026-11-22: v1.0 初版。クライアント側の固定契約、サイト配置案、公開手順、未決事項を整理。
