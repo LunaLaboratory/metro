@@ -134,6 +134,7 @@
 | M-13 | ObjectId に repo / line の salt がない | Low（設計） | 同一内容は別 repo / line でも同じ ID | 重複排除の利点。相関性を避ける要件が出たら salt / namespace を別途設計 |
 | M-14 | 低レベル API が raw ObjectId を受ける | Medium | `RefStore::update` / `write_current_head` は任意の ObjectId を書ける。型検査は呼び出し側と fsck のみ | `CommitId` / `TreeId` などの typed ID を導入し、低レベル API の引数を型付きにする |
 | M-15 | commit が index の基準 head を再検証しない | Medium | 行ロック中に push / 外部 writer が ref を進め、その後 commit が ref を読むと、古い index の tree を新しい head の上に commit し得る。CAS は ref の同時更新を防ぐが、index の stale は防がない | commit 前に `index.head == ref_state.head` を検証し、不一致なら `RebaseRequired` / `RefConflict` で拒否する |
+| M-16 | 並列 commit / push 競合の end-to-end テストがない | Low〜Medium | CAS 自体の unit test（`stale_generation_conflicts`）はあるが、2 プロセス同時 commit、push と commit の競合、M-15 の再現を検証するテストはない | threads / 子プロセスで同時 commit と push 競合を再現し、`RefConflict` と index 不整合の扱いを固定する |
 
 ### M-1 / M-2 の補足
 
@@ -380,6 +381,15 @@ index が古い head 基準のまま再適用されると、他者の変更を�
   新しい head の上に commit し得る（CAS は ref の同時更新だけを防ぐ）
 - 対策: commit 前に `index.head == ref_state.head` を検証し、
   不一致なら `RebaseRequired` / `RefConflict` で拒否する
+- 補足: `write_index_tx` は index を書くたびに `index.head` を現在の `ref_state.head` に
+  上書きする。そのため外部 push の後で `add` / `stage` すると、head だけが新しくなり
+  中身は旧 head 由来のまま、という不整合が表面化しにくい
+
+### テスト状況
+
+- `RefStore` の generation CAS には unit test がある（`refs.rs` の `stale_generation_conflicts`）
+- 2 プロセス同時 commit、push と commit の競合、M-15 の再現を確認する
+  end-to-end テストはない（M-16）
 
 ## 10. 変更履歴
 
@@ -388,3 +398,5 @@ index が古い head 基準のまま再適用されると、他者の変更を�
   format migration の確認結果、弱点 M-11〜M-13 を追記。
 - 2026-11-21: 設計レビュー Q3（Ref の型安全性、A 現状 / B 基本 / C 必要時）と
   弱点 M-14 を追記。B の typed ID 導入案を記載。
+- 2026-11-21: 設計レビュー Q4（並列 commit の競合解決、A CAS + line lock、
+  D は手動ワークフロー）、弱点 M-15 / M-16 を追記。
