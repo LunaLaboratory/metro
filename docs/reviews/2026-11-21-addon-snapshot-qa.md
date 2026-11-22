@@ -138,12 +138,13 @@
 | M-17 | 外部 head 移動時に staged 変更が無言で破棄される | **High** | `recover_locked` は index と ref の (head, generation) 不一致を **HEAD からの破壊的 rebuild** で解消する。push 着地後の `add` / `commit` で staged が消え、commit は `NoChanges` を返す。警告もエラーもない | 不一致は `RebaseRequired` として保持し、rebuild は明示操作（`index rebase` / `fsck --rebuild-index`）に限る。破損時のみ自動 rebuild |
 | M-18 | SPEC §8.1 の index 仕様と実装が乖離 | Low | SPEC は `base_generation` / `IndexConflict` / `locks/index-<id>.lock` / `metro index reload` を記述するが、実装は `head` + `index_generation` + `written_at_ns`、CAS なし、コマンドなし | SPEC を実装に合わせて改訂するか、実装を仕様に寄せる（Q5 の設計判断と同時に決める） |
 | M-19 | 読み取り経路が lock を取らず ref / index の過渡的スキューを見る | Low | `status` / `diff` / `log` は ref と index を別々に読むため、commit の途中で「新 ref + 旧 index」を観測し得る。表示が一瞬だけ実際とずれる | 読み取り開始時の ref generation を再確認し、変化していれば再読込する（snapshot read） |
-| M-20 | addon の stage/commit が単一トランザクションでない | **High** | `apply_changes` は worktree apply / stage / commit を別々の lock 取得で行い、`stage_changes` の削除経路は `read_index()` を **lock 外**で読んでから書き込む。他者の commit を巻き込む / 自分の staged が消える余地がある | `remove_paths` を core に追加して 1 tx に統合し、apply 全体を 1 回の行 lock（+ ref CAS 検証）で囲む |
+| M-20 | addon の stage/commit が単一トランザクションでない | **High** | `apply_changes` は worktree apply / stage / commit を別々の lock 取得で行い、`stage_changes` の削除経路は `read_index()` を **lock 外**で読んでから書き込む。**METRO-API-V2 §4.1 の「worktree / index / commit を 1 transaction で適用する」契約にも反する** | `remove_paths` を core に追加し、`commit_with_index_tx`（メモリ上の index を受ける commit）を用意して 1 回の行 lock に統合する（Q8 の C 案） |
 | M-21 | v1 index の base は復元不能 | Medium | v1 の `head` は上書きされるため、entries の由来を一意に決められない。無条件に v2 化すると誤った基準を確定してしまう | 明示 `index migrate` + バックアップ + `RecoveryRequired` / `base_assumed` で保護する（Q5 移行方針） |
 | M-22 | apply rollback が適用後 content を検証しない | Medium | marker は backup のみを記録し、適用後 bytes の digest を持たない。crash 後にユーザーが編集したファイルも rollback で上書きし得る | marker に適用後 digest を記録し、不一致なら rollback を拒否（`--force` で強制） |
-| M-23 | stage 成功 + commit 失敗で phantom staged が残る | Medium | 失敗時の復元は worktree のみ。index には staged が残り、worktree は元に戻るため「staged だが差分がない」状態になる | commit 失敗時に index も stage 前へ戻す、または失敗を `apply_incomplete` として保持し recovery で解消する |
-| M-24 | apply backup が無期限に増える | Low | `.metro/addons/apply/<txid>/` は GC / fsck / prune の対象外。`applied` / `rolled_back` 後も残る | `addon apply --prune` または `gc` の対象にし、既定の保持期間を決める |
-| M-25 | `applying` marker を誰も検出せず、txid の探索手段もない | **High** | `recover` / `open` / `fsck` は `addons/apply` を走査しない。`--list` もないため、crash 後に txid を失うと rollback できない。部分適用のまま commit できてしまう | recovery で `applying` を検出して `apply_incomplete` を報告し、commit を fail-closed。`addon apply --list` を追加（Q7 の B 案） |
+| M-23 | stage 成功 + commit 失敗で phantom staged が残る | Medium | 失敗時の復元は worktree のみ。index には staged が残り、worktree は元に戻るため「staged だが差分がない」状態になる | Q8 の C: stage と commit を 1 tx に統合し、index は `index.next` 経由で ref 更新後にだけ確定する。暫定策は line lock 内での index snapshot / restore + generation 検査（B） |
+| M-24 | apply backup が無期限に増える | Low | `.metro/addons/apply/<txid>/` は GC / fsck / prune の対象外。`applied` / `rolled_back` 後も残る | `addon apply --prune` を追加し、状態で区別する（applying / recovery_required は禁止、applied / rolled_back は保持期限後、failed は復旧完了確認後）。object store の GC とは別管理 |
+| M-25 | `applying` marker を誰も検出せず、txid の探索手段もない | **High** | `recover` / `open` / `fsck` は `addons/apply` を走査しない。`--list` もないため、crash 後に txid を失うと rollback できない。部分適用のまま `add` / `reset` / `checkout` / 別 apply も通ってしまう | recovery で検出し、**同一 line の変更系操作を lock 取得後に一律拒否**（`APPLY_INCOMPLETE`）。例外は rollback / recover / 読み取り。`addon apply --list` を追加 |
+| M-26 | marker が「確定した commit」を記録しない | Medium | crash が「ref 更新前」か「更新後」かを marker から判別できない。Q8 の C を入れると、更新後の crash を rollback と誤判定して**commit 済みの内容を worktree から巻き戻す**恐れがある | marker に `commit_id`（ref 更新前に書く）を記録し、recovery は `ref.head == marker.commit_id` で apply / rollback を決める |
 
 ### M-1 / M-2 の補足
 
@@ -753,7 +754,114 @@ index / ref は対象外で、自動検出も掃除もない。
 - 「原子的」を名乗るなら C が必要だが、現行の要求（部分適用を検出して復旧できればよい）には B で足りる
 - C を採るなら apply の意味論（対象ディレクトリ全体の置換）を先に決める必要がある
 
-## 13. 変更履歴
+## 13. 設計レビュー Q8: apply 失敗時の Index の扱い
+
+### 質問への回答: 一体化の方針は**維持する**（仕様もそうなっている）
+
+METRO-API-V2 §4.1 は「worktree / index / commit を **1 transaction で適用する**」と明記している。
+`stage` / `commit` は独立フィールドだが、1 回の `repo.apply` で両方を受け取り、
+結果にも `staged` と `commit` を同時に返す。capability も `repo.stage` / `repo.commit` を
+組み合わせて要求する。
+
+つまり **方針は既に「一体」**であり、実装（3 回の lock 取得）が契約に追いついていない。
+Q8 は「方針を変えるか」ではなく「契約どおりに実装する方法を選ぶ」問題である。
+
+### M-23 は復旧ツールではなく apply の失敗時整合性の問題（同意）
+
+```text
+Base     = 変更前
+Index    = addon 適用後
+Worktree = 変更前        ← worktree だけ戻した結果
+```
+
+`Index != Worktree` という意図しない staged が残る。したがって Q8 の C を目標にする。
+
+### 推奨: C（1 transaction）を `index.next` プロトコルで実装する
+
+既存の commit は既に 2 相プロトコルを持つ。
+
+```text
+index.next を書く → ref を CAS で更新 → index.next を index に rename
+```
+
+stage を「ディスクの index に書く」のではなく「メモリ上の index を更新する」に変えれば、
+**index は commit が確定するまでディスクに書かれない**。これで M-23 は構造的に消える。
+
+```text
+1 回の Scope::Line の中で:
+  1. marker (state=applying) を書く
+  2. worktree に適用
+  3. メモリ上の index を更新（put / delete / rename。remove_paths を新設）
+  4. メモリ index から tree と commit を構築 → commit_id 確定
+  5. marker に commit_id を書く（ref 更新より前）
+  6. index.next を書く（entries は 3 の結果、head は commit_id）
+  7. ref を CAS で更新
+  8. index.next → index に rename
+  9. marker を applied に更新
+```
+
+失敗時の挙動:
+
+| 失敗位置 | index | worktree | 対応 |
+|---|---|---|---|
+| 1〜6 | 不変（未書き込み） | 適用済みの可能性 | backup から復元、marker failed |
+| 7（CAS 失敗） | 不変 | 適用済み | index.next を捨て、backup から復元、marker failed |
+| 8 | index.next が残る | 適用済み | recovery が index.next を適用（head 一致） |
+
+**基準となる index のバックアップは不要**になる。これが B との決定的な差。
+
+必要な実装:
+
+- `remove_paths(&self, paths) -> Result<usize>`（line lock 内で read-modify-write）
+- `commit_with_index_tx(tx, index: Index, ...)`（現在の `commit_with_tx` の `read_index()` を引数化）
+- marker への `commit_id` 記録（M-26）
+
+### C の限界（worktree は原子的にならない）
+
+C が原子的にするのは **index と ref の確定順序**だけである。複数ファイルの worktree 変更は
+依然として原子的ではなく、marker / backup による復旧が必要。
+
+| 保証 | C で得られるか |
+|---|---|
+| index と ref の食い違いを作らない | 得られる |
+| 失敗時に index へ中途半端な staged を残さない | 得られる |
+| worktree の全ファイル一括ロールバック | **得られない**（marker/backup の担当） |
+
+### crash 判定（M-26）
+
+C を入れると「ref 更新後・index rename 前」の crash が新たに問題になる。
+marker に `commit_id` がないと rollback と誤判定し、**commit 済みの内容を worktree から消す**。
+
+| marker.state | index.next | ref.head == marker.commit_id | 動作 |
+|---|---|---|---|
+| applying | なし | — | worktree を rollback |
+| applying | あり（head 一致） | はい | index.next を適用し、applied に |
+| applying | あり | いいえ | index.next を捨て、worktree を rollback |
+| applied | — | — | 何もしない（prune 候補） |
+
+### B を暫定採用する場合の条件
+
+C を一度に入れないなら B でもよいが、次の条件を満たすこと。
+
+1. index snapshot を **line lock 取得後**に取る
+2. 復元も同じ lock 内で行う
+3. 復元前に `index_generation` を検査し、他者が index を変更していたら競合として停止する
+4. snapshot は `.metro/addons/apply/<txid>/index.before` に置き、prune 対象に含める
+
+### A / D を採らない理由
+
+- **A（index を残す）**: 三層の不整合がそのまま残り、利用者が `reset` する必要がある。M-23 の解決にならない
+- **D（apply を worktree までに限定）**: 責務は明確だが、`repo.apply` の 1 call 契約と
+  `{changed, staged, commit}` の戻り値が壊れる。addon 側の実装負担も増える
+
+### 付随して直すべき点
+
+- 応答の `staged` は **要求値**をそのまま返している（`request.stage`）。
+  stage を要求しなかったが commit が index を使った場合など、実際の意味とずれる
+- `APPLY_INCOMPLETE` を新しいエラーコードとして追加し、終了コードの扱いを決める
+  （利用者操作が必要なので retryable の 4 ではなく、汎用 1 か新設 5）
+
+## 14. 変更履歴
 
 - 2026-11-21: 初版。Q&A、訂正、弱点 M-1〜M-10、優先アクションを記録。
 - 2026-11-21: 設計レビュー Q1（Snapshot/Patch）と Q2（Commit/Line）、ObjectId 仕様、
@@ -776,3 +884,6 @@ index / ref は対象外で、自動検出も掃除もない。
   現状は worktree のみ・手動・txid 必須で、自動検出も掃除もない（B の材料だけ揃った A+）。
   B の完成案（recovery 検出 / commit fail-closed / `--list` / 適用後 digest / prune）を記録。
   M-22〜M-25 を追加。
+- 2026-11-21: 設計レビュー Q8（apply 失敗時の index）を追記。METRO-API-V2 §4.1 の
+  「1 transaction」契約を確認し、C（`index.next` による stage+commit の一体化）を推奨。
+  B の条件、C の限界、crash 判定表を記録。M-20 / M-23 / M-24 / M-25 を更新し、M-26 を追加。
