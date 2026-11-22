@@ -137,6 +137,9 @@
 | M-16 | 並列 commit / push 競合の end-to-end テストがない | Low〜Medium | CAS 自体の unit test（`stale_generation_conflicts`）はあるが、2 プロセス同時 commit、push と commit の競合、M-15 の再現を検証するテストはない | threads / 子プロセスで同時 commit と push 競合を再現し、`RefConflict` と index 不整合の扱いを固定する |
 | M-17 | 外部 head 移動時に staged 変更が無言で破棄される | **High** | `recover_locked` は index と ref の (head, generation) 不一致を **HEAD からの破壊的 rebuild** で解消する。push 着地後の `add` / `commit` で staged が消え、commit は `NoChanges` を返す。警告もエラーもない | 不一致は `RebaseRequired` として保持し、rebuild は明示操作（`index rebase` / `fsck --rebuild-index`）に限る。破損時のみ自動 rebuild |
 | M-18 | SPEC §8.1 の index 仕様と実装が乖離 | Low | SPEC は `base_generation` / `IndexConflict` / `locks/index-<id>.lock` / `metro index reload` を記述するが、実装は `head` + `index_generation` + `written_at_ns`、CAS なし、コマンドなし | SPEC を実装に合わせて改訂するか、実装を仕様に寄せる（Q5 の設計判断と同時に決める） |
+| M-19 | 読み取り経路が lock を取らず ref / index の過渡的スキューを見る | Low | `status` / `diff` / `log` は ref と index を別々に読むため、commit の途中で「新 ref + 旧 index」を観測し得る。表示が一瞬だけ実際とずれる | 読み取り開始時の ref generation を再確認し、変化していれば再読込する（snapshot read） |
+| M-20 | addon の stage/commit が単一トランザクションでない | **High** | `apply_changes` は worktree apply / stage / commit を別々の lock 取得で行い、`stage_changes` の削除経路は `read_index()` を **lock 外**で読んでから書き込む。他者の commit を巻き込む / 自分の staged が消える余地がある | `remove_paths` を core に追加して 1 tx に統合し、apply 全体を 1 回の行 lock（+ ref CAS 検証）で囲む |
+| M-21 | v1 index の base は復元不能 | Medium | v1 の `head` は上書きされるため、entries の由来を一意に決められない。無条件に v2 化すると誤った基準を確定してしまう | 明示 `index migrate` + バックアップ + `RecoveryRequired` / `base_assumed` で保護する（Q5 移行方針） |
 
 ### M-1 / M-2 の補足
 
@@ -493,6 +496,65 @@ staged: [path]            # 任意。base と異なる entry の集合
 - v1 互換を優先するなら、`head` を `base_head` 専用にして書き換えをやめ、
   同期マーカーを別ファイル（例 `index.sync`）に置く案もある
 
+### v1 → v2 移行（重要）
+
+v1 の `head` は「構築元」ではなく「最後に書き込んだ時点の ref」なので、
+**entries の由来は一意に復元できない**。
+
+```text
+Commit A → Index(entries=A+staged, head=A)
+         → 外部 push で Commit B
+         → write_index_tx が head だけ B に上書き
+現在: head=B / entries=A+staged      ← base は A だが、そう読む根拠が残っていない
+```
+
+これを `base_head = B` として無条件に v2 化すると、**誤った基準を正式な事実として固定**する。
+ユーザー指摘のとおり、フィールド名の変更では解決しない。
+
+#### 移行時に使える判定材料
+
+| 材料 | 意味 |
+|---|---|
+| `entries == flatten(tree(index.head))` | staged が無いので base = head で確定 |
+| `index.index_generation == ref.generation` | 最後の index 書き込みが現在の世代 |
+| `index.written_at_ns` vs ref ファイル mtime | index より後に ref が動いていれば基準ズレの疑い |
+| audit の `commit` / `push` / `reset` / `merge` と `written_at_ns` | 同上（時刻で比較） |
+
+`written_at_ns` は index に保存済み、audit は既存の `audit/log.jsonl` を使える。
+ただし「B に進めた後で index を書いた」場合は原理的に検出できない
+（そのとき staged の差分に B の変更が混ざる）。したがって**完全検出は不可能**である。
+
+#### 移行方針（提案）
+
+1. 自動変換しない。明示コマンド `metro index migrate` でのみ v2 化する
+2. 変換前に `index.v1.bak` を同一ディレクトリへコピーする（GC 対象にしない）
+3. `entries` はバイト単位で保持し、再エンコードで内容を変えない
+4. 基準を確定できない場合は **`RecoveryRequired`** を返して commit を止める
+   - staged は破棄しない
+   - `index rebase --from <commit>` または `--discard-staged` をユーザーが選ぶ
+5. 判定が「疑わしいが矛盾はしない」場合は `base_assumed: true` を立て、
+   `status` に「base は推定」と表示し、最初の commit 前に一度だけ確認を求める
+6. v2 を書いた後のダウングレードは「index を削除 → `fsck --rebuild-index`」のみ
+   （staged は失われることを明記）
+
+この手順なら、移行処理そのものが M-17 と同じ事故を起こさない。
+
+### Base / Index / Worktree の三層
+
+```text
+Base Snapshot --(staged)--> Index --(unstaged)--> Worktree
+Base ---------------------(total)---------------> Worktree
+```
+
+- `status`: Base→Index を staged、Index→Worktree を unstaged
+- `diff --staged`: Base→Index
+- `diff`: Index→Worktree（現行どおり）
+- `diff <rev>`: worktree vs rev = rev からの total changes
+- 追加で「Base と HEAD のズレ」を metadata として表示する（三層モデルには含まれない第4の状態）
+
+現行実装はこの三層のうち Base を HEAD で代用している。`base_head` を導入すると
+比較対象が HEAD から base に置き換わり、意味が一貫する。
+
 ### 実装順（M-15 / M-17 の修正）
 
 1. `write_index_tx` から `head` 上書きを削除（最小・非破壊）
@@ -510,7 +572,74 @@ staged: [path]            # 任意。base と異なる entry の集合
   (c) CAS のみのまま index 側で検出する
 - 推奨: (a) + (c)。lock で順序を固定し、CAS を最後の防波堤として残す
 
-## 11. 変更履歴
+## 11. 設計レビュー Q6: Index の排他制御とトランザクション境界
+
+ユーザー評価（2026-11-21）:
+
+- 暫定推奨は A（Line Lock のみ）
+- 複数プロセスから同じ Line を操作する場合の実装保証を確認したい
+
+### 現在の実装（事実）
+
+- lock は **OS の排他ファイルロック**。`try_lock_exclusive` を使い、
+  `.metro/locks/lines/<line-id>.lock` を作成して保持する（`metro-vrw/src/write.rs:215`）
+- 取得は 25 ms 間隔でリトライし、`--lock-timeout`（既定 5 秒）で `LockBusy`
+- 解放は `Drop`（`unlock`）。プロセス終了時も OS が解放する
+- **プロセスをまたいで排他**される（in-process の Mutex ではない）
+- `with_line_tx` = `transaction(Scope::Line(self.line_id), ...)` で lock を取得し、
+  **closure 全体（read → modify → write）を保持**する（`repository.rs:1660`）
+- `stage_file` / `add_paths` / `add_all_tracked` / `commit_with_tx` / `reset` / `checkout`
+  はすべて `with_line_tx` の内側で read-modify-write する
+- index の書き込みは `atomic_write`（temp → rename）。reader は旧か新の完全なファイルしか見ない
+- repo-wide lock は `Scope::Repo`（`.metro/locks/write.lock`）。順序は repo → line に固定
+  （`lock_lines` は line-id 昇順）
+
+したがって質問の図（Agent A と B が同時に read → stage → write）は、
+**CLI 経路では防げている**。B は A の lock 解放まで待ち、待機後に read し直す。
+
+```text
+A: lock(line) ─ read ─ stage ─ write ─ unlock
+B:             └─ lock 待ち ───────────────→ read（A の結果が見える）─ stage ─ write
+```
+
+### ただし例外が 3 つある
+
+1. **addon の削除 stage（M-20）**: `stage_changes` は `read_index()` を lock 外で行い、
+   書き込みだけ lock 内（`addon_apply.rs:1012-1026`）。ここは図の通りの lost update が起き得る
+2. **addon apply が単一トランザクションでない（M-20）**: worktree apply / stage / commit が
+   別々の lock 取得（`addon_apply.rs:906`, `915`, `922`）。間に他者の commit が入り得る
+3. **読み取りは lock を取らない（M-19）**: `status` / `diff` / `log` は ref と index を
+   別々に読む。commit の途中で「新 ref + 旧 index」を観測し得る（表示だけの一時的なズレ）
+
+### 方式の評価
+
+| 方式 | 評価 |
+|---|---|
+| A. Line Lock のみ | **主経路として成立**。cross-process で直列化される |
+| B. Index 専用 Lock | 不要。同一 line に独立した index を複数持つ設計になった時だけ必要 |
+| C. Index CAS | line lock がある限り defensive。ただし「lock 外で read する経路」には必須 |
+| D. ハイブリッド | **推奨**。A を基本に、lock 外 read が残る経路だけ CAS を必須にする |
+
+ユーザーの暫定推奨 A は正しい。ただし「A だけ」では M-20 の addon 経路が塞げないので、
+**A + 限定的な C**（= D）が実態に合う。line lock は外さない。
+
+### 修正案
+
+1. `remove_paths` を core に追加し、addon の削除 stage を 1 tx 内の read-modify-write にする
+2. addon `apply` を 1 回の行 lock で囲む。難しければ「stage と commit の間で ref generation が
+   変わったら失敗」を明示する（CAS 的検証）
+3. index 書き込み時に `index_generation` の CAS を実装（SPEC の `IndexConflict`）。
+   lock 外 read の検出と M-18 の解消を同時に満たす
+4. `status` / `diff` は読み取り開始時の ref generation を再確認し、変化していれば再読込する
+
+### 運用
+
+- `--lock-timeout` の既定 5 秒は、AI エージェントの並列実行には短い可能性がある。
+  10〜30 秒を推奨。`LockBusy` は retryable（exit 4）なので再試行してよい
+- lock は line 単位なので、別 line / branchline / sideline / 別 clone は並列に進められる
+- lock の待ち行列に公平性はない（ポーリング）。長時間保持する処理を避ける
+
+## 12. 変更履歴
 
 - 2026-11-21: 初版。Q&A、訂正、弱点 M-1〜M-10、優先アクションを記録。
 - 2026-11-21: 設計レビュー Q1（Snapshot/Patch）と Q2（Commit/Line）、ObjectId 仕様、
@@ -522,3 +651,8 @@ staged: [path]            # 任意。base と異なる entry の集合
 - 2026-11-21: 設計レビュー Q5（index の基準 snapshot と更新方式、A を不変条件化）を追記。
   M-15 の機序を訂正（窓は `recover_locked` 後・`ref_state` 読み前）し、
   M-17（staged の無言破棄）/ M-18（SPEC と実装の乖離）を追加。O-1（push の lock 境界）を記録。
+- 2026-11-21: Q5 に v1 → v2 移行方針（復元不能性、判定材料、`index migrate`、`RecoveryRequired`）と
+  Base / Index / Worktree の三層を追記。M-21 を追加。
+- 2026-11-21: 設計レビュー Q6（index の排他制御）を追記。OS 排他ファイルロック、
+  `with_line_tx` の read-modify-write 保証、例外 3 件（addon 削除 stage / apply 非原子 / lock-free read）、
+  A + 限定 C（= D）を推奨。M-19 / M-20 を追加。
