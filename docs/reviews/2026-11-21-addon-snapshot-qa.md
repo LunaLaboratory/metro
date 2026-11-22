@@ -137,7 +137,7 @@
 | M-16 | 並列 commit / push 競合の end-to-end テストがない | Low〜Medium | CAS 自体の unit test（`stale_generation_conflicts`）はあるが、2 プロセス同時 commit、push と commit の競合、M-15 の再現を検証するテストはない | threads / 子プロセスで同時 commit と push 競合を再現し、`RefConflict` と index 不整合の扱いを固定する |
 | M-17 | 外部 head 移動時に staged 変更が無言で破棄される | **High** | `recover_locked` は index と ref の (head, generation) 不一致を **HEAD からの破壊的 rebuild** で解消する。push 着地後の `add` / `commit` で staged が消え、commit は `NoChanges` を返す。警告もエラーもない | 不一致は `RebaseRequired` として保持し、rebuild は明示操作（`index rebase` / `fsck --rebuild-index`）に限る。破損時のみ自動 rebuild |
 | M-18 | SPEC §8.1 の index 仕様と実装が乖離 | Low | SPEC は `base_generation` / `IndexConflict` / `locks/index-<id>.lock` / `metro index reload` を記述するが、実装は `head` + `index_generation` + `written_at_ns`、CAS なし、コマンドなし | SPEC を実装に合わせて改訂するか、実装を仕様に寄せる（Q5 の設計判断と同時に決める） |
-| M-19 | 読み取り経路が lock を取らず ref / index の過渡的スキューを見る | Low | `status` / `diff` / `log` は ref と index を別々に読むため、commit の途中で「新 ref + 旧 index」を観測し得る。表示が一瞬だけ実際とずれる | 読み取り開始時の ref generation を再確認し、変化していれば再読込する（snapshot read） |
+| M-19 | 読み取り経路が lock を取らず ref / index の過渡的スキューを見る | Low | `status` / `diff` / `log` は ref と index を別々に読むため、commit の途中で「新 ref + 旧 index」を観測し得る。表示が一瞬だけ実際とずれる | `ref.generation`（開始） == `index.index_generation` == `ref.generation`（終了）の三連一致で再読込する。`index.next` の有無は補助。必要なら読み取りにも line lock |
 | M-20 | addon の stage/commit が単一トランザクションでない | **High** | `apply_changes` は worktree apply / stage / commit を別々の lock 取得で行い、`stage_changes` の削除経路は `read_index()` を **lock 外**で読んでから書き込む。**METRO-API-V2 §4.1 の「worktree / index / commit を 1 transaction で適用する」契約にも反する** | `remove_paths` を core に追加し、`commit_with_index_tx`（メモリ上の index を受ける commit）を用意して 1 回の行 lock に統合する（Q8 の C 案） |
 | M-21 | v1 index の base は復元不能 | Medium | v1 の `head` は上書きされるため、entries の由来を一意に決められない。無条件に v2 化すると誤った基準を確定してしまう | 明示 `index migrate` + バックアップ + `RecoveryRequired` / `base_assumed` で保護する（Q5 移行方針） |
 | M-22 | apply rollback が適用後 content を検証しない | Medium | marker は backup のみを記録し、適用後 bytes の digest を持たない。crash 後にユーザーが編集したファイルも rollback で上書きし得る | marker に適用後 digest を記録し、不一致なら rollback を拒否（`--force` で強制） |
@@ -145,6 +145,7 @@
 | M-24 | apply backup が無期限に増える | Low | `.metro/addons/apply/<txid>/` は GC / fsck / prune の対象外。`applied` / `rolled_back` 後も残る | `addon apply --prune` を追加し、状態で区別する（applying / recovery_required は禁止、applied / rolled_back は保持期限後、failed は復旧完了確認後）。object store の GC とは別管理 |
 | M-25 | `applying` marker を誰も検出せず、txid の探索手段もない | **High** | `recover` / `open` / `fsck` は `addons/apply` を走査しない。`--list` もないため、crash 後に txid を失うと rollback できない。部分適用のまま `add` / `reset` / `checkout` / 別 apply も通ってしまう | recovery で検出し、**同一 line の変更系操作を lock 取得後に一律拒否**（`APPLY_INCOMPLETE`）。例外は rollback / recover / 読み取り。`addon apply --list` を追加 |
 | M-26 | marker が「確定した commit」を記録しない | Medium | crash が「ref 更新前」か「更新後」かを marker から判別できない。Q8 の C を入れると、更新後の crash を rollback と誤判定して**commit 済みの内容を worktree から巻き戻す**恐れがある | marker に `commit_id`（ref 更新前に書く）を記録し、recovery は `ref.head == marker.commit_id` で apply / rollback を決める |
+| M-27 | recovery の rebuild が staged 変更を破壊する | **High** | `index.next` が残っていて ref と一致せず、index も ref と一致しない場合、`recovery::decide` は `DiscardNextAndRebuildIndex` を返し HEAD から index を作り直す。CAS 失敗（`RefConflict`）で `index.next` が残った直後の `add` / `commit` で staged が消える | 不一致では rebuild しない。`index.next` は「ref と一致しなければ破棄」のみ行い、index は保持して `RebaseRequired` を返す |
 
 ### M-1 / M-2 の補足
 
@@ -839,6 +840,10 @@ marker に `commit_id` がないと rollback と誤判定し、**commit 済み�
 | applying | あり | いいえ | index.next を捨て、worktree を rollback |
 | applied | — | — | 何もしない（prune 候補） |
 
+この表は **rename 後・marker 更新前の crash** を扱えていない（index は確定済みなのに
+「next なし」で rollback してしまう）。判定に index の状態を含める必要があり、
+§14（Q9）で訂正する。
+
 ### B を暫定採用する場合の条件
 
 C を一度に入れないなら B でもよいが、次の条件を満たすこと。
@@ -861,7 +866,131 @@ C を一度に入れないなら B でもよいが、次の条件を満たすこ
 - `APPLY_INCOMPLETE` を新しいエラーコードとして追加し、終了コードの扱いを決める
   （利用者操作が必要なので retryable の 4 ではなく、汎用 1 か新設 5）
 
-## 14. 変更履歴
+## 14. 設計レビュー Q9: Commit 確定後の recovery 判定
+
+### 現在の `recovery::decide`（事実）
+
+```rust
+let index_matches = index.is_some_and(|i| matches(i, ref_state));
+
+if let Some(next) = next {
+    if matches(next, ref_state) { return ApplyNext; }
+    if !index_matches { return DiscardNextAndRebuildIndex; }  // ← 破壊的
+    return DiscardNext;
+}
+if index_matches { Nothing } else { RebuildIndex }            // ← 破壊的
+```
+
+- `matches` は `head` と `generation` の一致だけを見る
+- `index.next` が残っていて ref と一致せず、index も ref と一致しない場合は **HEAD から rebuild**
+- つまり「CAS 失敗で `index.next` が残った」直後の `add` / `commit` で staged が消える（M-27）
+
+### 回答: C を基本に A / B を組み合わせる（推奨どおり）
+
+判定を 3 層に分ける。
+
+| 層 | 内容 | コスト |
+|---|---|---|
+| **A. 権威** | `ref.head == marker.commit_id` なら commit は確定 | O(1) |
+| **B. 整合性** | `index.head == commit_id` かつ `index.index_generation == ref.generation` かつ `index_digest == marker.index_digest` | O(1) |
+| **C. 対象検証** | `commit_id` が Commit object として読める（常時、header のみ） | O(1) |
+| **C-deep** | `flatten_tree(commit.tree())` と index entries を比較 | O(n) |
+
+`index_digest` は `Index::encode()` のバイト列に対する BLAKE3 とし、marker に保存する。
+mtime は使わない（rename で変わらない、解像度が粗い、コピーで変わる）。
+C-deep は recovery のたびには重いので `fsck` / `--deep` に限定する。
+
+### 判定表（Q8 の表を訂正）
+
+「旧 Index / 新 Index」は **digest 一致**で判定する。
+
+| marker | index.next | `ref.head` | index | 動作 |
+|---|---|---|---|---|
+| applying | なし | `!= commit_id` | 旧 | worktree を rollback |
+| applying | あり | `== commit_id` | 旧 | next を適用して applied に |
+| applying | あり | `!= commit_id` | 旧 | next を破棄して rollback |
+| applying | なし | `== commit_id` | **新（digest 一致）** | **applied に確定（rollback しない）** |
+| applying | あり | `== commit_id` | 新 | 不整合 → 調査（fail-closed） |
+| applying | なし | `!= commit_id` | 新 | 不整合 → 調査（fail-closed） |
+| 上記以外 | — | — | — | `RecoveryRequired` |
+
+- 4 行目が今回追加された「rename 後・marker 更新前」のケース。ここで rollback すると
+  commit 済みの内容を worktree から消してしまう
+- 下 2 行は通常順序では起こらない。破損・外部操作・不完全な recovery を想定して
+  自動修復せず `RECOVERY_CONFLICT`（新設）で停止し、txid を提示する
+- `index_digest` を持たない v1 marker は `head` / `generation` で近似し、
+  確定できなければ `RecoveryRequired`
+
+記録する監査イベント: `recover.apply.applied` / `recover.apply.rolled_back` /
+`recover.apply.conflict`。
+
+### 永続化順序（指摘 2）
+
+現状の保証を実装で確認した。
+
+| 対象 | 実装 | 保証 |
+|---|---|---|
+| ref / index / index.next / marker | `atomic_write_with` が Critical で **file fsync → rename → dir fsync** | unix では durable |
+| object（tree / commit） | `write_object_deferred` + `flush_pending()`（commit の ref 更新前に実行、`repository.rs:2588`） | ref より先に durable |
+| index.next → index | `atomic_replace_with` が rename → dir fsync | unix では durable |
+| Windows | `fsync_dir` が `Ok(())`（no-op） | **ディレクトリの durable 性は保証されない** |
+| `durability.mode = unsafe` | すべての fsync をスキップ | 保証なし |
+
+したがって要求する順序は次で正しい。
+
+```text
+1. marker(commit_id) を fsync
+2. index.next を fsync
+3. ref を fsync
+4. index.next → index rename + dir fsync
+5. marker(applied) を fsync
+```
+
+ただし表現は「順序を保証する」ではなく、**「この順序で書き、保証外の状態は検出して止める」**
+が正確である。
+
+- unix + Critical: 1〜5 の順序が保たれる
+- Windows: 4 の rename が電源断で失われ得る。その場合「ref だけ新しい」状態になり、
+  index.next が消えていれば index は旧 → digest 不一致 → **fail-closed（調査）**。安全側に倒れる
+- unsafe: どの段階も失われ得る。recovery は常に fail-closed
+
+### M-19 の訂正（指摘 3）
+
+前回の「`index.next` の前後確認」は不十分である（Reader が旧 index を読んだ直後に
+rename が完了すると、最後の確認では next が存在しない）。
+
+正しい条件は **generation の三連一致**。
+
+```text
+ref.generation (読み始め) == index.index_generation == ref.generation (読み終わり)
+```
+
+commit 後は `index.index_generation == ref.generation` になるため、
+rename 前は ref だけが進んで不一致になり、検出できる。
+`index.next` の存在は補助シグナル（あれば retry）として併用する。
+
+保証の定義も明示する。この方式が与えるのは **「ref と index の世代が一致する pair」**
+であり、worktree の安定性ではない。編集中のファイルは読み取りごとに変わり得る。
+
+### M-27: recovery の rebuild を廃止する
+
+現行の `DiscardNextAndRebuildIndex` / `RebuildIndex` は「整合性を回復する」ために
+**staged を破棄する**。これは M-17 と同じ事故を recovery 経由で起こす。
+
+- 不一致のときは rebuild しない
+- `index.next` は「ref と一致しなければ破棄」のみ
+- index は保持し、`base_head != HEAD` として `RebaseRequired` を返す（Q5 の設計）
+- rebuild は明示操作（`fsck --rebuild-index` / `index migrate`）に限る
+
+### Q9 の結論
+
+1. **A を権威**にする（ref が commit 確定の唯一の根拠）
+2. **B を digest で検査**する（index が commit の結果であることを O(1) で確認）
+3. **C は常時 header 検証、deep は任意**
+4. 判定不能・不整合は **fail-closed**（自動修復しない）
+5. recovery の自動 rebuild を廃止する（M-27）
+
+## 15. 変更履歴
 
 - 2026-11-21: 初版。Q&A、訂正、弱点 M-1〜M-10、優先アクションを記録。
 - 2026-11-21: 設計レビュー Q1（Snapshot/Patch）と Q2（Commit/Line）、ObjectId 仕様、
@@ -887,3 +1016,7 @@ C を一度に入れないなら B でもよいが、次の条件を満たすこ
 - 2026-11-21: 設計レビュー Q8（apply 失敗時の index）を追記。METRO-API-V2 §4.1 の
   「1 transaction」契約を確認し、C（`index.next` による stage+commit の一体化）を推奨。
   B の条件、C の限界、crash 判定表を記録。M-20 / M-23 / M-24 / M-25 を更新し、M-26 を追加。
+- 2026-11-21: 設計レビュー Q9（commit 確定後の recovery 判定）を追記。
+  A（ref 権威）+ B（index digest）+ C（commit object / deep tree）の組合せ、
+  rename 後 crash を含む判定表、永続化順序と OS 差、M-19 の三連一致条件を記録。
+  M-27（recovery の自動 rebuild が staged を破壊）を追加し、M-19 を更新。
