@@ -133,6 +133,7 @@
 | M-12 | ref は型を持たない | Low | `line_head` は任意の ObjectId を返し、commit 型は fsck / 呼び出し側が検査 | ref 形式に kind を足すか、読み取り時に commit 型を必須検査する |
 | M-13 | ObjectId に repo / line の salt がない | Low（設計） | 同一内容は別 repo / line でも同じ ID | 重複排除の利点。相関性を避ける要件が出たら salt / namespace を別途設計 |
 | M-14 | 低レベル API が raw ObjectId を受ける | Medium | `RefStore::update` / `write_current_head` は任意の ObjectId を書ける。型検査は呼び出し側と fsck のみ | `CommitId` / `TreeId` などの typed ID を導入し、低レベル API の引数を型付きにする |
+| M-15 | commit が index の基準 head を再検証しない | Medium | 行ロック中に push / 外部 writer が ref を進め、その後 commit が ref を読むと、古い index の tree を新しい head の上に commit し得る。CAS は ref の同時更新を防ぐが、index の stale は防がない | commit 前に `index.head == ref_state.head` を検証し、不一致なら `RebaseRequired` / `RefConflict` で拒否する |
 
 ### M-1 / M-2 の補足
 
@@ -316,7 +317,71 @@ ObjectId = BLAKE3-256(
 - ディスク破損は A の fsck / decode 検証で検出できる
 - C を足すなら ref format v2 として、v1 を commit とみなす移行が必要
 
-## 9. 変更履歴
+## 9. 設計レビュー Q4: 並列 Commit の競合解決
+
+ユーザー評価（2026-11-21）:
+
+- Typed ID 採用推奨、ObjectId 維持、実行時検証維持、Ref v2 は保留で妥当
+- 追加懸念: Typed ID の生成経路、型変換コスト、Mount を含む EntryId の再帰検査
+- 並列 Commit の暫定推奨は D（CAS 基本 + 競合時に Sideline / Merge を選択）
+
+比較案:
+
+- A. CAS方式
+- B. 自動リトライ方式
+- C. 自動分岐方式
+- D. ハイブリッド方式
+
+### 現在の Metro は A（CAS）+ line 単位の writer lock
+
+- `Vrw::transaction(Scope::Line(line_id), ...)` が line 単位の writer lock を取る
+- `commit_with_tx` は lock 内で `ref_state` を読み、tree / commit を作り、
+  `write_ref_update_tx` で **期待 generation 付きの CAS** を行う
+- generation が一致しなければ `CoreError::RefConflict`（retryable、exit 4）
+- 自動リトライはしない。CLI も自動再適用しない
+- 自動分岐もしない。競合時に branchline / sideline を作るのはユーザー操作
+- `merge` は明示操作。3-way / fast-forward は実装済み
+- `push` は受信側で fast-forward のみ許可し、ref 更新は CAS。
+  non-fast-forward は拒否され、自動 merge はしない
+
+### 同じ line で「同時 commit」した場合の実際
+
+- 同じリポジトリの同じ line は index / worktree も 1 つなので、
+  add / commit は line writer lock で直列化される
+- 2 つの独立した staged state は存在しない
+- Agent 1 が commit した後、Agent 2 の commit は新しい head を親にする
+  （Agent 2 が同じ index を使っている場合、Agent 1 の commit 後の index を見る）
+- 独立した変更を並列に積むには、branchline / sideline（別 line / 別 repo）を使う
+- 別 clone から同じ line に push する場合は fast-forward のみ。
+  非 fast-forward は拒否され、fetch / merge / push をユーザーが行う
+
+### D との関係
+
+D の「CAS を基本に、競合時に Sideline / Merge を選択」は、
+**現在は自動化されていない手動ワークフロー**として存在する。
+
+- CAS: 実装済み
+- branchline / sideline 作成: 明示コマンド
+- merge: 明示コマンド
+- 自動リトライ / 自動分岐: 未実装
+
+自動リトライを許すなら、少なくとも commit は危険。
+index が古い head 基準のまま再適用されると、他者の変更を巻き戻す可能性がある。
+安全に自動化できるのは「読み取り + 再計算が可能な操作」に限られる。
+
+### 追加で見つかった弱点 M-15
+
+`commit_with_tx` は `ref_state` と `index` を読むが、
+**`index.head` が現在の `ref_state.head` と一致するかを検証していない**。
+
+- 通常の line lock 下では local add / commit が直列化されるため問題になりにくい
+- しかし push / 外部 writer は line lock を取らないため、
+  commit が ref を読んだ後に head が進むと、古い index の tree を
+  新しい head の上に commit し得る（CAS は ref の同時更新だけを防ぐ）
+- 対策: commit 前に `index.head == ref_state.head` を検証し、
+  不一致なら `RebaseRequired` / `RefConflict` で拒否する
+
+## 10. 変更履歴
 
 - 2026-11-21: 初版。Q&A、訂正、弱点 M-1〜M-10、優先アクションを記録。
 - 2026-11-21: 設計レビュー Q1（Snapshot/Patch）と Q2（Commit/Line）、ObjectId 仕様、
