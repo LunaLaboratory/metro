@@ -1,6 +1,6 @@
 # metro.nekomakura.space 公式サイト構成（実装引継ぎ）
 
-- 版: 1.1
+- 版: 1.2
 - 状態: **起案（2026-11-22）**。クライアント側の契約は実装済み、サイト側の実装・配信基盤は未決
 - 目的: `metro.nekomakura.space` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 関連: `docs/PACKAGE.md` §11.6、`docs/OFFICIAL-TRUST.md`、`docs/ADDON-V2.md`、`crates/metro-core/src/addon_index.rs`、`crates/metro-core/src/package_index.rs`
@@ -365,6 +365,9 @@ www/
 
 ### 10.3 `/v1/package/index`（metro 本体）
 
+> **2026-11-23 追記:** 空 index では `latest` を `null` にする（§11）。
+> 1 版でも存在する場合は文字列で、`versions` に含まれる必要がある。
+
 metro 本体の index / latest はこの 1 枚だけ。addon の index は含めない。
 
 ```json
@@ -428,8 +431,38 @@ metro 本体の index / latest はこの 1 枚だけ。addon の index は含め
 - `/v1/package/v0-3-0.exe` と `/v1/package/v0-3-0` が取得でき、checksum と一致する。
 - index の `file` と実際のファイル名が一致する。
 
+## 11. 空の package index（v1.2 / 2026-11-23）
+
+最初のリリース前でも `/v1/package/index` は 200 で返してよい。その場合は
+`latest` を `null`、`versions` を空にする。
+
+```json
+{"schema":1,"latest":null,"versions":{}}
+```
+
+| `versions` | `latest` | 判定 |
+|---|---|---|
+| 空 | `null`（または省略） | 有効（空 index） |
+| 空 | 文字列 | **invalid** |
+| 非空 | `null` | **invalid** |
+| 非空 | `versions` にある canonical semver | 有効 |
+| 非空 | `versions` にない版 / 非 canonical | **invalid** |
+
+クライアント側（`PackageIndex`）:
+
+- `latest` は `Option<String>`
+- `latest_version() -> Option<&str>`
+- `latest_artifact_url(platform) -> Result<Option<String>, _>` は空 index で `None`
+
+サイト側:
+
+- 公開前は空 index を返す（404 にしない）。
+- 最初の 1 版を公開した時点で `latest` を文字列にし、以後は「非空 + 文字列」を守る。
+- ロールバックで全版を消す場合だけ空 index に戻す。
+
 ## 変更履歴
 
 - 2026-11-22: v1.0 初版。クライアント側の固定契約、サイト配置案、公開手順、未決事項を整理。
 - 2026-11-22: v1.1 §10 に addon URL の name ディレクトリ化、`/v1/package/` の
   metro 本体配布、`/v1/package/index` schema と公開順序を追記。
+- 2026-11-23: v1.2 §11 に空の package index（`latest: null`）の規則を追記。

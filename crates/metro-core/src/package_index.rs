@@ -103,7 +103,8 @@ fn tag_for(version: &str) -> Result<String, PackageIndexError> {
 #[serde(deny_unknown_fields)]
 pub struct PackageIndex {
     pub schema: u32,
-    pub latest: String,
+    /// `null` while nothing has been published yet (empty `versions`).
+    pub latest: Option<String>,
     pub versions: BTreeMap<String, PackageVersion>,
 }
 
@@ -138,9 +139,22 @@ impl PackageIndex {
                 self.schema
             )));
         }
-        tag_for(&self.latest)?;
-        if !self.versions.contains_key(&self.latest) {
-            return Err(invalid(format!("latest {} is not listed", self.latest)));
+        match (&self.latest, self.versions.is_empty()) {
+            (None, true) => {}
+            (None, false) => {
+                return Err(invalid("latest is null but versions is not empty"));
+            }
+            (Some(latest), false) => {
+                tag_for(latest)?;
+                if !self.versions.contains_key(latest) {
+                    return Err(invalid(format!("latest {latest} is not listed")));
+                }
+            }
+            (Some(latest), true) => {
+                return Err(invalid(format!(
+                    "latest {latest} is set but versions is empty"
+                )));
+            }
         }
         for (version, entry) in &self.versions {
             let tag = tag_for(version)?;
@@ -149,9 +163,9 @@ impl PackageIndex {
         Ok(())
     }
 
-    /// Version named by `latest`, already validated to exist.
-    pub fn latest_version(&self) -> &str {
-        &self.latest
+    /// Version named by `latest`, or `None` for an empty index.
+    pub fn latest_version(&self) -> Option<&str> {
+        self.latest.as_deref()
     }
 
     pub fn version(&self, version: &str) -> Option<&PackageVersion> {
@@ -163,10 +177,12 @@ impl PackageIndex {
         &self,
         platform: PackagePlatform,
     ) -> Result<Option<String>, PackageIndexError> {
-        if !self.versions.contains_key(&self.latest) {
-            return Ok(None);
+        match self.latest_version() {
+            Some(version) if self.versions.contains_key(version) => {
+                Ok(Some(official_package_artifact_url(version, platform)?))
+            }
+            _ => Ok(None),
         }
-        Ok(Some(official_package_artifact_url(&self.latest, platform)?))
     }
 }
 
@@ -247,7 +263,7 @@ mod tests {
     fn validates_package_index() {
         let parsed =
             PackageIndex::parse(index("0.3.0", "v0-3-0.exe", "v0-3-0").as_bytes()).unwrap();
-        assert_eq!(parsed.latest_version(), "0.3.0");
+        assert_eq!(parsed.latest_version(), Some("0.3.0"));
         assert_eq!(
             parsed
                 .latest_artifact_url(PackagePlatform::Windows)
@@ -257,6 +273,20 @@ mod tests {
         );
         assert!(parsed.version("0.3.0").is_some());
         assert!(parsed.version("9.9.9").is_none());
+
+        // Empty index (the site uses `null` until the first release).
+        let empty = PackageIndex::parse(br#"{"schema":1,"latest":null,"versions":{}}"#).unwrap();
+        assert_eq!(empty.latest_version(), None);
+        assert_eq!(
+            empty.latest_artifact_url(PackagePlatform::Unix).unwrap(),
+            None
+        );
+        // `latest` must be a string as soon as a version exists.
+        let null_with_versions = index("0.3.0", "v0-3-0.exe", "v0-3-0")
+            .replace("\"latest\":\"0.3.0\"", "\"latest\":null");
+        assert!(PackageIndex::parse(null_with_versions.as_bytes()).is_err());
+        // `latest` must be null only when `versions` is empty.
+        assert!(PackageIndex::parse(br#"{"schema":1,"latest":"0.3.0","versions":{}}"#).is_err());
 
         // schema
         assert!(PackageIndex::parse(br#"{"schema":2,"latest":"0.3.0","versions":{}}"#).is_err());
