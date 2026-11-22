@@ -133,8 +133,10 @@
 | M-12 | ref は型を持たない | Low | `line_head` は任意の ObjectId を返し、commit 型は fsck / 呼び出し側が検査 | ref 形式に kind を足すか、読み取り時に commit 型を必須検査する |
 | M-13 | ObjectId に repo / line の salt がない | Low（設計） | 同一内容は別 repo / line でも同じ ID | 重複排除の利点。相関性を避ける要件が出たら salt / namespace を別途設計 |
 | M-14 | 低レベル API が raw ObjectId を受ける | Medium | `RefStore::update` / `write_current_head` は任意の ObjectId を書ける。型検査は呼び出し側と fsck のみ | `CommitId` / `TreeId` などの typed ID を導入し、低レベル API の引数を型付きにする |
-| M-15 | commit が index の基準 head を再検証しない | Medium | 行ロック中に push / 外部 writer が ref を進め、その後 commit が ref を読むと、古い index の tree を新しい head の上に commit し得る。CAS は ref の同時更新を防ぐが、index の stale は防がない | commit 前に `index.head == ref_state.head` を検証し、不一致なら `RebaseRequired` / `RefConflict` で拒否する |
+| M-15 | commit が index の基準 head を再検証しない | **High** | `recover_locked` の後・`ref_state` 読みの前に外部 push が入ると、index は旧 head 由来のまま、親と CAS expected は新 head になる。結果、他者の変更を含まない tree を新 head の子として記録し得る（暗黙 revert） | commit 前に `index.head == ref_state.head` を検証し、不一致なら `RebaseRequired` で拒否する |
 | M-16 | 並列 commit / push 競合の end-to-end テストがない | Low〜Medium | CAS 自体の unit test（`stale_generation_conflicts`）はあるが、2 プロセス同時 commit、push と commit の競合、M-15 の再現を検証するテストはない | threads / 子プロセスで同時 commit と push 競合を再現し、`RefConflict` と index 不整合の扱いを固定する |
+| M-17 | 外部 head 移動時に staged 変更が無言で破棄される | **High** | `recover_locked` は index と ref の (head, generation) 不一致を **HEAD からの破壊的 rebuild** で解消する。push 着地後の `add` / `commit` で staged が消え、commit は `NoChanges` を返す。警告もエラーもない | 不一致は `RebaseRequired` として保持し、rebuild は明示操作（`index rebase` / `fsck --rebuild-index`）に限る。破損時のみ自動 rebuild |
+| M-18 | SPEC §8.1 の index 仕様と実装が乖離 | Low | SPEC は `base_generation` / `IndexConflict` / `locks/index-<id>.lock` / `metro index reload` を記述するが、実装は `head` + `index_generation` + `written_at_ns`、CAS なし、コマンドなし | SPEC を実装に合わせて改訂するか、実装を仕様に寄せる（Q5 の設計判断と同時に決める） |
 
 ### M-1 / M-2 の補足
 
@@ -370,28 +372,145 @@ D の「CAS を基本に、競合時に Sideline / Merge を選択」は、
 index が古い head 基準のまま再適用されると、他者の変更を巻き戻す可能性がある。
 安全に自動化できるのは「読み取り + 再計算が可能な操作」に限られる。
 
-### 追加で見つかった弱点 M-15
+### 追加で見つかった弱点 M-15（機序を訂正）
 
 `commit_with_tx` は `ref_state` と `index` を読むが、
 **`index.head` が現在の `ref_state.head` と一致するかを検証していない**。
 
-- 通常の line lock 下では local add / commit が直列化されるため問題になりにくい
-- しかし push / 外部 writer は line lock を取らないため、
-  commit が ref を読んだ後に head が進むと、古い index の tree を
-  新しい head の上に commit し得る（CAS は ref の同時更新だけを防ぐ）
+窓は「`recover_locked` の後、`ref_state` 読みの前」である（当初「ref 読みの後」と
+書いたが誤り。ref 読み後に generation が進むケースは CAS が捕まえる）。
+
+1. `recover_locked` は index (H1, G1) と ref (H1, G1) の一致を確認して何もしない
+2. 外部 push が ref を H2 / G2 に進める
+3. `commit_with_tx` が `ref_state = (H2, G2)` を読む。index は H1 由来のまま
+4. tree を H1 由来の entries から作り、parent = H2、CAS expected = G2
+5. on-disk の generation は G2 のままなので **CAS は成功する**
+6. 結果、H2 の変更を含まない tree が H2 の子として記録される（暗黙 revert）
+
 - 対策: commit 前に `index.head == ref_state.head` を検証し、
-  不一致なら `RebaseRequired` / `RefConflict` で拒否する
+  不一致なら `RebaseRequired` で拒否する
 - 補足: `write_index_tx` は index を書くたびに `index.head` を現在の `ref_state.head` に
-  上書きする。そのため外部 push の後で `add` / `stage` すると、head だけが新しくなり
-  中身は旧 head 由来のまま、という不整合が表面化しにくい
+  上書きする（`repository.rs:1649`）。この上書きが「基準のズレ」を隠すため、
+  M-15 の検出を難しくしている
+
+### M-17: staged 変更の無言破棄
+
+`recover_locked` は不一致を HEAD からの **破壊的 rebuild** で解消する（M-17）。
+
+- push が先に着地した後で `add` / `commit` すると、
+  index が HEAD から作り直され、**staged 変更がすべて消える**
+- commit は `NoChanges` を返すため「変更がなかった」ように見える
+- `status` は HEAD tree と index を比較するだけで基準のズレを表示しないため、
+  新 head の変更が「削除を staged した」ように見える
+- 対策: 不一致は保持し、rebuild を明示操作に限定する
 
 ### テスト状況
 
 - `RefStore` の generation CAS には unit test がある（`refs.rs` の `stale_generation_conflicts`）
-- 2 プロセス同時 commit、push と commit の競合、M-15 の再現を確認する
+- 2 プロセス同時 commit、push と commit の競合、M-15 / M-17 の再現を確認する
   end-to-end テストはない（M-16）
 
-## 10. 変更履歴
+## 10. 設計レビュー Q5: Index の基準 Snapshot と更新方式
+
+ユーザー評価（2026-11-21）:
+
+- Line 単位 writer lock / generation CAS / fast-forward 制限 / 自動 retry なし / 明示 sideline は良好
+- Push の lock 不使用は要検討、M-15 は要修正、M-16 は要追加
+- 暫定推奨は A または C。`index.head` を現在の Head に合わせて書き換えるべきではない
+
+### 現在の Metro の Index（事実）
+
+```rust
+pub struct Index {
+    pub line_id: LineId,
+    pub head: ObjectId,          // 「どの HEAD と同期しているか」のマーカー
+    pub index_generation: u64,
+    pub written_at_ns: i64,
+    entries: Vec<IndexEntry>,
+}
+```
+
+- ディスク形式 v1: `METROIDX` / version / line_id / head / index_generation /
+  written_at_ns / entry_count / entries / checksum（`index.rs:249`）
+- `head` は**構築元の証明（provenance）ではない**。次の用途しかない
+  - `recovery::decide` の一致判定
+  - `fsck` の generation 不一致警告
+  - `status` では使わない（HEAD tree と entries を直接比較する）
+- `write_index_tx` は保存のたびに `head = ref_state.head`、
+  `index_generation = ref_state.generation` を**上書き**する（`repository.rs:1649`）
+- `recover_locked` は (head, generation) の不一致を HEAD からの rebuild で解消する
+  （`repository.rs:4204`）。`stage_file` / `add_paths` / `add_all_tracked` /
+  `commit_with_tx` / `reset` / `checkout` の冒頭で呼ばれる
+- `reset --soft` は entries を保持したまま `head` だけ target に付け替える
+  （`reset(revision, false)`）。`reset --mixed` は target tree から rebuild する
+- 明示 rebuild は `rebuild_index_from_head`（`fsck --rebuild-index`）と `metro recover`
+
+### 分類: 実装は C の変種。ただし不変条件は A を暗黙に要求している
+
+- 構築時は snapshot から作る（A 的）
+- その後の staged entries は独立して保持する（B 的）
+- `head` は「同期マーカー」であり、書き手が自由に付け替える
+
+したがって「Index は Snapshot 派生か、独立作業状態か」の答えは
+**「派生ビューを名乗りながら、基準の同一性を保証していない」**である。
+A の不変条件（base == HEAD）を、破壊的 rebuild と relabel で**暗黙に**維持している点が弱点。
+
+### 推奨: A を不変条件として明示する
+
+`IndexEntry` は現行どおりでよいが、基準を不変フィールドとして持つ。
+
+```text
+base_head: CommitId       # 構築元 snapshot。stage では絶対に書き換えない
+base_generation: u64
+entries: [IndexEntry]     # base に対する overlay（staged を含む）
+staged: [path]            # 任意。base と異なる entry の集合
+```
+
+- 不変条件: `base_head == HEAD` のときだけ commit できる
+- `stage` は `entries` と `staged` だけを更新する。`base_head` は触らない
+- `base_head != HEAD` は**正当な状態**として保持する（エラーでも破損でもない）
+  - commit は `RebaseRequired`（新設、非破壊、exit 4 系）で拒否
+  - `status` は `index based on <old>, HEAD is <new>` を明示
+- 再統合は明示操作 `metro index rebase`:
+  - base tree と新 HEAD tree の path 単位 3-way
+  - staged path は staged 内容を維持
+  - 両方変更の path は conflict として列挙し、ユーザーが選ぶ
+- `recover_locked` の rebuild は**破損・欠落時のみ**。基準ズレでは rebuild しない
+
+### B（完全独立）を採らない理由
+
+- commit の tree は index 全体から作られるため、base を失うと
+  「全ファイル置換」の commit になり、暗黙 revert を防ぐ手段がなくなる
+- M-15 / M-17 はまさに「base を追跡していない」ことに起因する
+- A の不変条件を保てば、commit は常に「ある snapshot からの差分」として説明できる
+
+### ディスク形式の扱い
+
+- index は content-addressed でなくローカル派生なので、v2 化のコストは低い。
+  旧 reader は `fsck --rebuild-index` / `metro recover` で再生成できる
+- ただし旧バイナリは v2 を `UnsupportedVersion` で拒否するため、
+  ダウングレード手順（index を削除して rebuild）をリリースノートに明記する
+- v1 互換を優先するなら、`head` を `base_head` 専用にして書き換えをやめ、
+  同期マーカーを別ファイル（例 `index.sync`）に置く案もある
+
+### 実装順（M-15 / M-17 の修正）
+
+1. `write_index_tx` から `head` 上書きを削除（最小・非破壊）
+2. `commit_with_tx` に `index.head == ref_state.head` の検査を追加 → `RebaseRequired`
+3. `recover_locked` の不一致 rebuild をやめ、保持する（破損時のみ rebuild）
+4. `status` に基準ズレの表示を追加
+5. `metro index rebase`（3-way 再統合）を追加
+6. M-16 の並列テストで 1–3 を固定
+
+### 未決事項 O-1: push 側の lock / transaction 境界
+
+- 現状 push 受信は line lock を取らず、ref の CAS のみ（`remote.rs:778`）
+- 受信リポジトリが同時にローカル commit される運用（local remote）では M-15 の窓が残る
+- 案: (a) push も `Scope::Line` を取る、(b) 受信側 repo への commit を禁止、
+  (c) CAS のみのまま index 側で検出する
+- 推奨: (a) + (c)。lock で順序を固定し、CAS を最後の防波堤として残す
+
+## 11. 変更履歴
 
 - 2026-11-21: 初版。Q&A、訂正、弱点 M-1〜M-10、優先アクションを記録。
 - 2026-11-21: 設計レビュー Q1（Snapshot/Patch）と Q2（Commit/Line）、ObjectId 仕様、
@@ -400,3 +519,6 @@ index が古い head 基準のまま再適用されると、他者の変更を�
   弱点 M-14 を追記。B の typed ID 導入案を記載。
 - 2026-11-21: 設計レビュー Q4（並列 commit の競合解決、A CAS + line lock、
   D は手動ワークフロー）、弱点 M-15 / M-16 を追記。
+- 2026-11-21: 設計レビュー Q5（index の基準 snapshot と更新方式、A を不変条件化）を追記。
+  M-15 の機序を訂正（窓は `recover_locked` 後・`ref_state` 読み前）し、
+  M-17（staged の無言破棄）/ M-18（SPEC と実装の乖離）を追加。O-1（push の lock 境界）を記録。
