@@ -101,6 +101,24 @@ pub fn assemble(store: &ObjectStore, list: &ChunkList) -> Result<Vec<u8>, CoreEr
 mod tests {
     use super::*;
 
+    /// Test writer: `metro-storage` is read-only (V5), so tests use the same
+    /// object-write primitive as production.
+    struct TestWriter<'a>(&'a ObjectStore);
+
+    impl ObjectWriter for TestWriter<'_> {
+        fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, CoreError> {
+            Ok(metro_vrw::object::write_object(self.0, object)?)
+        }
+
+        fn write_object(&self, object: &Object) -> Result<ObjectId, CoreError> {
+            Ok(metro_vrw::object::write_object(self.0, object)?)
+        }
+
+        fn flush_pending(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn split_is_deterministic_and_bounded() {
         let data: Vec<u8> = (0..3 * 1024 * 1024)
@@ -134,7 +152,7 @@ mod tests {
         let data: Vec<u8> = (0..2 * 1024 * 1024)
             .map(|index| (index * 17 % 253) as u8)
             .collect();
-        let id = chunk_and_store(&store, &data).unwrap();
+        let id = chunk_and_store(&TestWriter(&store), &data).unwrap();
         assert_eq!(hash_chunked(&data).unwrap(), id);
         let object = store.read(id).unwrap();
         match object {

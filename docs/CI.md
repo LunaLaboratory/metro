@@ -35,18 +35,20 @@ nightly（任意）: WSL cron / Windows タスク
 
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
-3. `cargo test --workspace --locked`
-4. `cargo test -p metro-core --features fault --locked`
-5. release バイナリに fault hook がないこと（`check-no-fault.sh`）
-6. decode fuzz 1,000,000 回
-7. performance gate（2,000 files、構造カウンタ込み）
-8. 10 spec strict（v0.1 / v0.2 / extreme / signing / storage / merge / reset / view / package / addon）
-   - `v0.3-remote` は remote / origin CLI の無効化中は実行しない（`METRO_REMOTE=1` で任意実行）
-9. `v0.3-official`（debug binary + `METRO_OFFICIAL_KEYS` / `METRO_OFFICIAL_ALLOWLIST`）
-10. Headshot-Exam（`verify/headshot.py --root`）
-11. verification selftest（`scripts/verify-selftest.sh`）
-12. `cargo deny check`
-13. `cargo audit`
+3. V4 write boundary（`check-write-boundary.py --self-test` + `check-write-boundary.sh`）
+4. V5 storage read-only（`check-storage-readonly.py --self-test` + 本体）
+5. `cargo test --workspace --locked`
+6. `cargo test -p metro-core --features fault --locked`
+7. release バイナリに fault hook がないこと（`check-no-fault.sh`）
+8. decode fuzz 1,000,000 回
+9. performance gate（2,000 files、構造カウンタ込み）
+10. 10 spec strict（v0.1 / v0.2 / extreme / signing / storage / merge / reset / view / package / addon）
+    - `v0.3-remote` は remote / origin CLI の無効化中は実行しない（`METRO_REMOTE=1` で任意実行）
+11. `v0.3-official`（debug binary + `METRO_OFFICIAL_KEYS` / `METRO_OFFICIAL_ALLOWLIST`）
+12. Headshot-Exam（`verify/headshot.py --root`）
+13. verification selftest（`scripts/verify-selftest.sh`）
+14. `cargo deny check`
+15. `cargo audit`
 
 - `cargo-deny` / `cargo-audit` は**必須**。未導入なら CI は失敗する（skip しない）。
 - python3 も必須（spec 実行のため）。

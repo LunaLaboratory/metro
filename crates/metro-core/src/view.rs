@@ -141,7 +141,7 @@ impl ViewStore {
         fs::create_dir_all(self.views_dir())?;
         let text = toml::to_string_pretty(&checked)
             .map_err(|error| CoreError::Config(error.to_string()))?;
-        metro_storage::atomic_write(&self.view_path(&checked.name), text.as_bytes())?;
+        metro_vrw::atomic_write(&self.view_path(&checked.name), text.as_bytes())?;
         Ok(())
     }
 
@@ -180,7 +180,7 @@ impl ViewStore {
     pub fn set_active(&self, name: &str) -> Result<(), CoreError> {
         validate_name(name)?;
         fs::create_dir_all(&self.metro_dir)?;
-        metro_storage::atomic_write(self.active_path().as_path(), format!("{name}\n").as_bytes())?;
+        metro_vrw::atomic_write(self.active_path().as_path(), format!("{name}\n").as_bytes())?;
         Ok(())
     }
 

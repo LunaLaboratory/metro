@@ -8,27 +8,14 @@ use crate::index::IndexEntry;
 
 const MAX_PATH_BYTES: usize = 32_767;
 
-/// A write sink for tree/commit objects. Implemented by `ObjectStore` (legacy)
-/// and `metro_vrw::Tx` (V2b).
+/// A write sink for tree/commit objects. Implemented by `metro_vrw::Tx`.
+///
+/// `metro-storage::ObjectStore` is read-only since V5: it intentionally has no
+/// `ObjectWriter` implementation.
 pub trait ObjectWriter {
     fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, CoreError>;
     fn write_object(&self, object: &Object) -> Result<ObjectId, CoreError>;
     fn flush_pending(&self) -> Result<(), CoreError>;
-}
-
-impl ObjectWriter for ObjectStore {
-    fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, CoreError> {
-        Ok(self.write_deferred(object)?)
-    }
-
-    fn write_object(&self, object: &Object) -> Result<ObjectId, CoreError> {
-        Ok(self.write(object)?)
-    }
-
-    fn flush_pending(&self) -> Result<(), CoreError> {
-        self.flush_pending_dirs()?;
-        Ok(())
-    }
 }
 
 impl ObjectWriter for metro_vrw::Tx<'_> {
@@ -288,6 +275,7 @@ fn flatten_tree_at(
 mod tests {
     use super::*;
     use metro_domain::{Blob, FileMode, Object};
+    use metro_test_support::StoreWriteExt;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -318,6 +306,24 @@ mod tests {
         ObjectStore::new(dir.0.join(".metro"), 1 << 20)
     }
 
+    /// Test writer: `metro-storage` is read-only (V5), so tree tests write
+    /// through the same primitive production uses.
+    struct TestWriter(ObjectStore);
+
+    impl ObjectWriter for TestWriter {
+        fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, CoreError> {
+            Ok(metro_vrw::object::write_object(&self.0, object)?)
+        }
+
+        fn write_object(&self, object: &Object) -> Result<ObjectId, CoreError> {
+            Ok(metro_vrw::object::write_object(&self.0, object)?)
+        }
+
+        fn flush_pending(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
     fn blob(store: &ObjectStore, contents: &[u8]) -> ObjectId {
         store
             .write(&Object::Blob(Blob::new(contents.to_vec())))
@@ -328,13 +334,14 @@ mod tests {
     fn builds_nested_tree_and_flattens_it() {
         let dir = TestDir::new();
         let store = store(&dir);
+        let writer = TestWriter(ObjectStore::new(dir.0.join(".metro"), 1 << 20));
         let a = blob(&store, b"a");
         let b = blob(&store, b"b");
         let entries = vec![
             IndexEntry::new("a.txt", FileMode::Regular, a, 1, 0, 0, [0; 24], 0).unwrap(),
             IndexEntry::new("dir/b.txt", FileMode::Regular, b, 1, 0, 0, [0; 24], 0).unwrap(),
         ];
-        let root = write_tree_from_index(&store, &entries).unwrap();
+        let root = write_tree_from_index(&writer, &entries).unwrap();
         let tree = match store.read(root).unwrap() {
             Object::Tree(tree) => tree,
             other => panic!("expected tree, got {other:?}"),
@@ -357,12 +364,13 @@ mod tests {
     fn rejects_paths_deeper_than_the_limit() {
         let dir = TestDir::new();
         let store = store(&dir);
+        let writer = TestWriter(ObjectStore::new(dir.0.join(".metro"), 1 << 20));
         let a = blob(&store, b"a");
         let path = vec!["d"; metro_domain::MAX_TREE_DEPTH + 1].join("/");
         let entries =
             vec![IndexEntry::new(path, FileMode::Regular, a, 1, 0, 0, [0; 24], 0).unwrap()];
         assert!(matches!(
-            write_tree_from_index(&store, &entries),
+            write_tree_from_index(&writer, &entries),
             Err(CoreError::InvalidPath(_))
         ));
     }
@@ -371,6 +379,7 @@ mod tests {
     fn writes_and_flattens_mount_entries() {
         let dir = TestDir::new();
         let store = store(&dir);
+        let writer = TestWriter(ObjectStore::new(dir.0.join(".metro"), 1 << 20));
         let a = blob(&store, b"a");
         let entries =
             vec![IndexEntry::new("a.txt", FileMode::Regular, a, 1, 0, 0, [0; 24], 0).unwrap()];
@@ -379,7 +388,7 @@ mod tests {
             path: "sub".to_owned(),
             head,
         }];
-        let root = write_tree_with_mounts(&store, &entries, &mounts).unwrap();
+        let root = write_tree_with_mounts(&writer, &entries, &mounts).unwrap();
         let (files, found_mounts) = flatten_tree_with_mounts(&store, root).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "a.txt");
@@ -392,6 +401,7 @@ mod tests {
     fn mount_and_file_paths_conflict() {
         let dir = TestDir::new();
         let store = store(&dir);
+        let writer = TestWriter(ObjectStore::new(dir.0.join(".metro"), 1 << 20));
         let a = blob(&store, b"a");
         let entries =
             vec![IndexEntry::new("sub/a.txt", FileMode::Regular, a, 1, 0, 0, [0; 24], 0).unwrap()];
@@ -400,7 +410,7 @@ mod tests {
             head: ObjectId::from_bytes([7; 32]),
         }];
         assert!(matches!(
-            write_tree_with_mounts(&store, &entries, &mounts),
+            write_tree_with_mounts(&writer, &entries, &mounts),
             Err(CoreError::InvalidPath(_))
         ));
     }
@@ -409,7 +419,8 @@ mod tests {
     fn empty_index_builds_empty_tree() {
         let dir = TestDir::new();
         let store = store(&dir);
-        let root = write_tree_from_index(&store, &[]).unwrap();
+        let writer = TestWriter(ObjectStore::new(dir.0.join(".metro"), 1 << 20));
+        let root = write_tree_from_index(&writer, &[]).unwrap();
         let tree = match store.read(root).unwrap() {
             Object::Tree(tree) => tree,
             other => panic!("expected tree, got {other:?}"),

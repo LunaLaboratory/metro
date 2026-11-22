@@ -110,18 +110,9 @@ fn flatten(store: &ObjectStore, tree: ObjectId) -> Result<Side, CoreError> {
 
 /// Merge three trees. `base` may be absent for unrelated histories (then every
 /// differing file is an add/add conflict).
-pub fn merge_trees(
-    store: &ObjectStore,
-    base: Option<ObjectId>,
-    ours: ObjectId,
-    theirs: ObjectId,
-    ours_label: &str,
-    theirs_label: &str,
-) -> Result<MergeTrees, CoreError> {
-    merge_trees_with(store, store, base, ours, theirs, ours_label, theirs_label)
-}
-
-/// `merge_trees` with an explicit object writer (V2c: VRW).
+///
+/// The writer must be a VRW transaction: `metro-storage` no longer implements
+/// `ObjectWriter` (V5).
 pub fn merge_trees_with<W: crate::tree::ObjectWriter + ?Sized>(
     store: &ObjectStore,
     writer: &W,

@@ -14,6 +14,38 @@ use metro_storage::StorageError;
 
 pub use metro_storage::fault::FaultPoint;
 
+/// Object writes for tests.
+///
+/// `metro-storage` is read-only (V5): its `ObjectStore::write*` methods were
+/// removed. Tests that need seeded objects call the same code production does
+/// (`metro-vrw::object`), so they exercise the real write path.
+pub trait StoreWriteExt {
+    fn write(&self, object: &metro_domain::Object) -> Result<metro_domain::ObjectId, StorageError>;
+    fn write_deferred(
+        &self,
+        object: &metro_domain::Object,
+    ) -> Result<metro_domain::ObjectId, StorageError>;
+    fn flush_pending_dirs(&self) -> Result<(), StorageError>;
+}
+
+impl StoreWriteExt for metro_storage::ObjectStore {
+    fn write(&self, object: &metro_domain::Object) -> Result<metro_domain::ObjectId, StorageError> {
+        metro_vrw::object::write_object(self, object)
+    }
+
+    /// Tests never depend on batched directory fsync, so this writes eagerly.
+    fn write_deferred(
+        &self,
+        object: &metro_domain::Object,
+    ) -> Result<metro_domain::ObjectId, StorageError> {
+        metro_vrw::object::write_object(self, object)
+    }
+
+    fn flush_pending_dirs(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
 pub struct FaultPlan {
     point: FaultPoint,
     fired: AtomicBool,

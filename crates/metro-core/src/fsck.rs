@@ -280,6 +280,7 @@ mod tests {
     use super::*;
     use crate::repository::Repository;
     use metro_domain::Object;
+    use metro_test_support::StoreWriteExt;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};

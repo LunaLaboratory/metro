@@ -8,3 +8,5 @@ publish = false
 
 [dependencies]
 metro-storage = { workspace = true, features = ["fault"] }
+metro-domain = { workspace = true }
+metro-vrw = { workspace = true }

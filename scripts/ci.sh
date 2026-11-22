@@ -83,6 +83,10 @@ step "write boundary (V4)"
 python3 scripts/check-write-boundary.py --self-test
 sh scripts/check-write-boundary.sh
 
+step "storage read-only (V5)"
+python3 scripts/check-storage-readonly.py --self-test
+python3 scripts/check-storage-readonly.py
+
 step "workspace tests"
 cargo test --workspace --locked
 

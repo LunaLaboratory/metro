@@ -67,7 +67,10 @@
 
 - V4 **完了**: `scripts/check-write-boundary.py` / `.sh`、baseline 94 件、
   `--self-test`（負例）と CI 統合。詳細は `WRITE-BOUNDARY.md`。
-- V5 は未着手。
+- V5 **完了（2026-11-21）**: write API を `metro-vrw` へ移設し、
+  `metro-storage` から `pub fn write*` / `atomic_write*` / `WriterLock` /
+  `pack::write_pack*` / `PackSet::sync` を削除した。`scripts/check-storage-readonly.py`
+  を CI に追加。詳細は `WRITE-BOUNDARY.md` §7。
 
 ### V4 境界チェック
 

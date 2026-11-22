@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use metro_package::manifest::validate_name;
 use metro_package::Package;
-use metro_storage::atomic_write;
+use metro_vrw::atomic_write;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 

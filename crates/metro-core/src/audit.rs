@@ -24,7 +24,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use metro_domain::ObjectId;
-use metro_storage::{Durability, WriterLock};
+use metro_storage::Durability;
+use metro_vrw::WriterLock;
 
 pub const AUDIT_FILE: &str = "audit/log.jsonl";
 /// `prev` of the first chained record.

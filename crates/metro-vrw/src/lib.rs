@@ -11,15 +11,21 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use metro_domain::{LineId, Object, ObjectId};
-use metro_storage::{
-    atomic_write_with, fsync_directory_with, write_worktree_file, Durability, ObjectStore,
-    StorageError, WriterLock,
-};
+use metro_storage::{Durability, ObjectStore, StorageError};
+
+pub mod object;
+pub mod pack;
+pub mod write;
 
 pub use metro_storage::Durability as PolicyDurability;
+pub use write::{
+    atomic_replace, atomic_replace_with, atomic_write, atomic_write_with, fsync_directory,
+    fsync_directory_with, init_layout, write_worktree_file, WriterLock, WORKTREE_TEMP_PREFIX,
+};
 
 /// Identity of a running addon. Attached to every addon write.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,6 +296,8 @@ pub struct Tx<'a> {
     policy: Policy,
     actor: Actor,
     store: ObjectStore,
+    /// Directories whose object entries changed but are not fsynced yet.
+    pending: Mutex<BTreeSet<PathBuf>>,
     _lock: Option<WriterLock>,
 }
 
@@ -338,33 +346,55 @@ impl Tx<'_> {
         self.require_privileged("repo file rename")?;
         let source = self.metro_dir.join(from.as_str());
         let destination = self.metro_dir.join(to.as_str());
-        metro_storage::atomic_replace_with(&source, &destination, self.policy.durability)?;
+        atomic_replace_with(&source, &destination, self.policy.durability)?;
         Ok(())
     }
 
     pub fn write_objects(&self, objects: &[Object]) -> Result<Vec<ObjectId>, VrwError> {
         self.require_privileged("object write")?;
         let mut ids = Vec::with_capacity(objects.len());
-        for object in objects {
-            ids.push(self.store.write_deferred(object)?);
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for object in objects {
+                ids.push(object::write_object_deferred(
+                    &self.store,
+                    object,
+                    &mut pending,
+                )?);
+            }
+            object::flush_pending(&self.store, &mut pending)?;
         }
-        self.store.flush_pending_dirs()?;
         Ok(ids)
     }
 
     pub fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, VrwError> {
         self.require_privileged("object write")?;
-        Ok(self.store.write_deferred(object)?)
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(object::write_object_deferred(
+            &self.store,
+            object,
+            &mut pending,
+        )?)
     }
 
     pub fn write_object(&self, object: &Object) -> Result<ObjectId, VrwError> {
         self.require_privileged("object write")?;
-        Ok(self.store.write(object)?)
+        Ok(object::write_object(&self.store, object)?)
     }
 
     pub fn flush_objects(&self) -> Result<(), VrwError> {
         self.require_privileged("object flush")?;
-        self.store.flush_pending_dirs()?;
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        object::flush_pending(&self.store, &mut pending)?;
         Ok(())
     }
 
@@ -563,6 +593,7 @@ impl Vrw {
                 self.max_object_size,
                 self.policy.durability,
             ),
+            pending: Mutex::new(BTreeSet::new()),
             _lock: lock,
         }
     }

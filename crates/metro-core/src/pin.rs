@@ -59,7 +59,7 @@ impl PinStore {
     fn write_all(&self, pins: &Pins) -> Result<(), CoreError> {
         let text =
             toml::to_string_pretty(pins).map_err(|error| CoreError::Config(error.to_string()))?;
-        metro_storage::atomic_write(&self.path(), text.as_bytes())?;
+        metro_vrw::atomic_write(&self.path(), text.as_bytes())?;
         Ok(())
     }
 

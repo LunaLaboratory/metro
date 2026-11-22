@@ -837,7 +837,23 @@ D30 / D32 は VRW の policy として実装する。
   - full CI 10 spec / 1,965 green。
 - これで `repository.rs` を W1 が占有する必要がなくなり、W2 / W3 / W4 を並行開始できる。
 
-## 変更履歴
+## 26. 実装状況（v2.2 / V5 storage read-only 完了）
+
+`metro-storage` から write API を削除し、`metro-vrw` に移した。
+
+- `metro_vrw::write`: `atomic_write*` / `atomic_replace*` / `write_worktree_file` /
+  `fsync_directory*` / `WriterLock` / `WORKTREE_TEMP_PREFIX` / `init_layout`。
+- `metro_vrw::object`: `write_object` / `write_object_deferred` / `flush_pending`。
+  `Tx` は保留ディレクトリを持ち、`flush_objects` でまとめて fsync する。
+- `metro_vrw::pack`: `write_pack` / `write_pack_from` / `PackSource` /
+  `LooseSource` / `PackSetSource` / `PackWriteOptions` / `sync_packs`。
+- `metro-storage` に残るもの: decode / verify、pack の load と lock、
+  `Durability`（policy 型）、`profile`、`fault`。
+- `PackLock` の lock ファイル作成だけが storage の write 例外。
+- `scripts/check-storage-readonly.py` が storage への write API 再追加を CI で止める。
+- 受入: workspace tests / fault 274 / full CI green。
+
+## 変更履歴（追記）
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-20: v1.1 §15 実装状況（U0）を追記。

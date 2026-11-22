@@ -6,8 +6,16 @@ rust-version.workspace = true
 description = "Write transaction coordinator for metro (D33)"
 publish = false
 
+[features]
+default = []
+fault = ["metro-storage/fault"]
+
 [dependencies]
 metro-domain = { workspace = true }
+metro-format = { workspace = true }
 metro-storage = { workspace = true }
+blake3 = { workspace = true }
+zstd = "0.13"
+fs4 = "0.12"
 
 [dev-dependencies]

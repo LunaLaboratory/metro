@@ -268,3 +268,15 @@ index 生成 → atomic publish → 再検証
 - 実測（100k cold、3 回中央値、`docs/bench/2026-11-11-pack-build.md`）: fsck 1.56 s、commit 0.73 s、allocated 37 MiB、`gc --pack` 3.30 s（16w）、`gc --prune-packed` 1.12 s、`gc --compact` 0.60 s。packed 側は run 間の分散も小さい。
 - `packs/tmp/` の残骸は既存の `fsck` / `--prune-temp` が `.tmp` として検出・削除する。
 - 壊れた pack / index は読み込み時に warning として飛ばし、`fsck` が error にする（1 つの破損で全体が読めなくならない）。
+
+---
+
+## V5 追記: 実装の置き場所（2026-11-21）
+
+- pack の **読み取り**は `crates/metro-storage/src/pack.rs` に残る
+  （`PackFile` / `PackIndex` / `PackSet` / `PackLock` / 検証）。
+- pack の **publish** は `crates/metro-vrw/src/pack.rs` に移った
+  （`write_pack` / `write_pack_from` / `PackSource` / `PackWriteOptions` /
+  `sync_packs`）。
+- wire format・publish 順序（pack → fsync → rename → dir fsync → index → …）・
+  checksum・再検証は変えない。

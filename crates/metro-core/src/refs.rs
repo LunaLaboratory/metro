@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use metro_domain::{LineId, ObjectId};
 use metro_format::object_id;
-use metro_storage::{atomic_write_with, Durability};
+use metro_storage::Durability;
+use metro_vrw::atomic_write_with;
 
 use crate::error::{ref_conflict, CoreError};
 

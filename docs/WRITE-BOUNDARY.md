@@ -1,6 +1,6 @@
 # Write boundary（V4）
 
-- 版: 1.1
+- 版: 1.2
 - 状態: **実装済み（2026-11-21）**
 - 関連: `VRW.md`、`PARALLEL-PLAN.md`、`metro-vrw`
 
@@ -81,3 +81,53 @@ python3 scripts/check-write-boundary.py --update
 - `--self-test` に「同じ件数で別の場所への置換を検出する」負例を追加。
 - 現在の baseline は **99 件**。V5 で削減する。
 - 既存の 3 列 baseline は読み込めないため、移行時は `--update` で再生成する。
+
+## 7. v1.2 V5 storage read-only（2026-11-21）
+
+実装を `metro-storage` から `metro-vrw` へ移した。`metro-storage` は
+decode / verify / pack 読み取り / lock だけを持つ。
+
+### 7.1 移設した API
+
+| 旧 `metro-storage` | 新 `metro-vrw` |
+|---|---|
+| `atomic_write` / `atomic_write_with` | `metro_vrw::write` |
+| `atomic_replace` / `atomic_replace_with` | `metro_vrw::write` |
+| `write_worktree_file` | `metro_vrw::write` |
+| `fsync_directory` / `fsync_directory_with` | `metro_vrw::write` |
+| `WriterLock` / `WORKTREE_TEMP_PREFIX` | `metro_vrw::write` |
+| `ObjectStore::write` / `write_deferred` / `flush_pending_dirs` / `init_layout` | `metro_vrw::object` |
+| `pack::write_pack` / `write_pack_from` / `PackSource` / `PackWriteOptions` | `metro_vrw::pack` |
+| `PackSet::sync` / `PackFile::sync_all` | `metro_vrw::pack::sync_packs` |
+
+`metro-core` の import は `metro_vrw` に切り替えた。`Tx` は
+`Mutex<BTreeSet<PathBuf>>` に保留ディレクトリを持ち、`write_object_deferred`
+で溜めて `flush_objects` でまとめて fsync する（従来と同じ順序・粒度）。
+
+### 7.2 storage の例外
+
+pack の共有 lock は storage に残す方針のため、`PackLock` が
+`fs::create_dir_all` と `OpenOptions::new` を使う 2 行だけを例外とする。
+
+### 7.3 新しい検査
+
+`scripts/check-storage-readonly.py` を追加し、`metro-storage` の production
+code に write API が戻ったら CI を落とす。
+
+- 検出: `fs::write` / `remove_*` / `rename` / `create_dir*` / `copy` /
+  `hard_link` / `set_permissions`、`OpenOptions`、`File::create`、`.sync_all`、
+  `pub fn write` 系、`pub struct WriterLock`、`pub const WORKTREE_TEMP_PREFIX`
+- allowlist: `pack.rs` の lock 用 2 行のみ（line signature 付き）
+- `--self-test`: `fs::write` の検出、`#[cfg(test)]` の除外、
+  `pub fn atomic_write` の再追加検出
+
+### 7.4 baseline
+
+`--update` で 99 件のまま再生成した。件数は変わらないが、core の呼び出しが
+`metro_storage::atomic_write` から `metro_vrw::atomic_write` に変わったため
+line signature が変化した。V4 の検査は「core が直接 write API を呼ぶか」を
+見るもので、V5 後はその API の実体が VRW にある。
+
+## 変更履歴（追記）
+
+- 2026-11-21: v1.2 §7 に V5 の移設表・storage の例外・新しい検査を追記。

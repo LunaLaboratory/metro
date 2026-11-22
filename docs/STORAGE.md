@@ -237,3 +237,20 @@ v0.1 は **Single Writer / Multiple Reader**。
 | case sensitivity | 区別 | 大小文字衝突を検出 |
 
 v0.1 の受け入れ条件には、Windows と Linux の両方で `fsck` が通ることを含める。ARM64 は Linux と同じ経路で検証する。
+
+---
+
+---
+
+## V5 追記: read-only physical layer（2026-11-21）
+
+本節は v1.0 の記述を上書きせず、V5 以降の実装境界を追記する。
+
+- `metro-storage` は **read-only**。decode / verify / pack の load と lock /
+  `Durability` policy 型 / `profile` / `fault` だけを持つ。
+- 本文書が「storage が行う」と書いている write（temp → fsync → rename → dir
+  fsync、object write、pack publish、writer lock）は `metro-vrw` の
+  `write` / `object` / `pack` モジュールが行う。
+- 原子性・順序・durability の意味は変えない。実装の置き場所だけが変わった。
+- `scripts/check-storage-readonly.py` が storage への write API 再追加を CI で
+  止める（pack lock の 2 行だけ allowlist）。

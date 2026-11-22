@@ -17,7 +17,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use metro_domain::{Commit, Object, ObjectId};
-use metro_storage::{atomic_write, ObjectStore};
+use metro_storage::ObjectStore;
+use metro_vrw::atomic_write;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -620,6 +621,7 @@ mod tests {
     use super::*;
     use crate::repository::Repository;
     use metro_domain::CommitSignature;
+    use metro_test_support::StoreWriteExt;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};

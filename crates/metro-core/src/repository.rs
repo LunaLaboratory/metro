@@ -14,7 +14,8 @@ use metro_format::object_id;
 #[cfg(feature = "fault")]
 use metro_storage::fault::{self, FaultPoint};
 use metro_storage::profile;
-use metro_storage::{atomic_replace_with, atomic_write, Durability, ObjectStore, WriterLock};
+use metro_storage::{Durability, ObjectStore};
+use metro_vrw::{atomic_replace_with, atomic_write, WriterLock};
 use metro_vrw::{Actor, Policy as VrwPolicy, RepoPath, Scope, Vrw};
 
 use crate::branchline::{self, BranchlineConfig, BranchlineEntry, Branchlines};
@@ -1973,7 +1974,7 @@ impl Repository {
         }
         for dir in touched {
             if dir.is_dir() {
-                metro_storage::fsync_directory_with(&dir, self.durability())?;
+                metro_vrw::fsync_directory_with(&dir, self.durability())?;
             }
         }
         Ok(written)
@@ -3110,7 +3111,7 @@ impl Repository {
         let sync_start = profile::stamp();
         for dir in touched {
             if dir.is_dir() {
-                metro_storage::fsync_directory_with(&dir, self.durability())?;
+                metro_vrw::fsync_directory_with(&dir, self.durability())?;
                 profile::counters::inc(profile::counters::WORKTREE_DIR_FSYNC);
             }
         }
@@ -3147,7 +3148,7 @@ impl Repository {
         let read_start = profile::stamp();
         let bytes = self.blob_bytes(entry.blob_id)?;
         profile::since(profile::CHECKOUT_READ, read_start);
-        metro_storage::write_worktree_file(full, &bytes, touched)?;
+        metro_vrw::write_worktree_file(full, &bytes, touched)?;
         apply_mode(full, entry.mode)?;
         let metadata = fs::symlink_metadata(full)?;
         IndexEntry::new(
@@ -3753,12 +3754,11 @@ impl Repository {
             let mut new_pack: Option<PathBuf> = None;
             if !expected.is_empty() {
                 let written = {
-                    let source =
-                        metro_storage::pack::PackSetSource::from_ids(&packs, expected.clone());
-                    metro_storage::pack::write_pack_from(
+                    let source = metro_vrw::pack::PackSetSource::from_ids(&packs, expected.clone());
+                    metro_vrw::pack::write_pack_from(
                         &self.store.packs_dir(),
                         &source,
-                        metro_storage::pack::PackWriteOptions {
+                        metro_vrw::pack::PackWriteOptions {
                             workers: self.pack_workers(),
                             // Re-read every entry after publishing: the new pack
                             // must be provably readable before anything is
@@ -3814,7 +3814,7 @@ impl Repository {
                 }
             }
             for dir in dirs_to_sync {
-                metro_storage::fsync_directory(&dir)?;
+                metro_vrw::fsync_directory(&dir)?;
             }
             self.store.drop_packs();
             report.removed_packed = packed_unreachable.len();
@@ -3868,11 +3868,11 @@ impl Repository {
             });
         }
         let store = &self.store;
-        let source = metro_storage::pack::LooseSource::new(store, ids);
-        let written = metro_storage::pack::write_pack_from(
+        let source = metro_vrw::pack::LooseSource::new(store, ids);
+        let written = metro_vrw::pack::write_pack_from(
             &self.store.packs_dir(),
             &source,
-            metro_storage::pack::PackWriteOptions {
+            metro_vrw::pack::PackWriteOptions {
                 workers: self.pack_workers(),
                 ..Default::default()
             },
@@ -3955,11 +3955,11 @@ impl Repository {
         }
 
         let old_files = packs.pack_files();
-        let source = metro_storage::pack::PackSetSource::new(&packs);
-        let written = metro_storage::pack::write_pack_from(
+        let source = metro_vrw::pack::PackSetSource::new(&packs);
+        let written = metro_vrw::pack::write_pack_from(
             &self.store.packs_dir(),
             &source,
-            metro_storage::pack::PackWriteOptions {
+            metro_vrw::pack::PackWriteOptions {
                 workers: self.pack_workers(),
                 ..Default::default()
             },
@@ -3985,7 +3985,7 @@ impl Repository {
             }
         }
         for dir in dirs_to_sync {
-            metro_storage::fsync_directory(&dir)?;
+            metro_vrw::fsync_directory(&dir)?;
         }
         self.store.drop_packs();
         let _ = crate::audit::record_with(
@@ -4043,7 +4043,7 @@ impl Repository {
         let packs = self.store.load_packs_unlocked()?;
         // The loose copies are about to become the only duplicate, so the pack
         // and index must be durable, not just readable.
-        packs.sync()?;
+        metro_vrw::pack::sync_packs(&packs)?;
 
         let loose = self.store.list_loose_object_ids()?;
         let loose_objects = loose.len();
@@ -4145,7 +4145,7 @@ impl Repository {
             }
         }
         for dir in touched {
-            metro_storage::fsync_directory(&dir)?;
+            metro_vrw::fsync_directory(&dir)?;
         }
         if report.removed > 0 {
             let _ = crate::audit::record_with(
@@ -4644,10 +4644,28 @@ mod tests {
     use crate::tree::write_tree_from_index;
     use metro_domain::TreeEntryKind;
     use metro_storage::StorageError;
+    use metro_test_support::StoreWriteExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Test writer: `metro-storage` is read-only (V5).
+    struct TestWriter<'a>(&'a ObjectStore);
+
+    impl ObjectWriter for TestWriter<'_> {
+        fn write_object_deferred(&self, object: &Object) -> Result<ObjectId, CoreError> {
+            Ok(metro_vrw::object::write_object(self.0, object)?)
+        }
+
+        fn write_object(&self, object: &Object) -> Result<ObjectId, CoreError> {
+            Ok(metro_vrw::object::write_object(self.0, object)?)
+        }
+
+        fn flush_pending(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
 
     struct TestDir(PathBuf);
 
@@ -4778,7 +4796,7 @@ mod tests {
         let dir = TestDir::new();
         let repo = init(&dir);
         write(&dir, "a.txt", "one\n");
-        let temp = format!("{}1-1.tmp", metro_storage::WORKTREE_TEMP_PREFIX);
+        let temp = format!("{}1-1.tmp", metro_vrw::WORKTREE_TEMP_PREFIX);
         fs::write(dir.0.join(&temp), b"partial").unwrap();
         fs::write(dir.0.join("user.tmp"), b"keep").unwrap();
 
@@ -5389,7 +5407,7 @@ mod tests {
         first.sort();
         second.sort();
         for ids in [&first, &second] {
-            metro_storage::pack::write_pack(&store.packs_dir(), ids, |id| {
+            metro_vrw::pack::write_pack(&store.packs_dir(), ids, |id| {
                 Ok(fs::read(store.object_path(id))?)
             })
             .unwrap();
@@ -5626,7 +5644,7 @@ mod tests {
 
         let store = repo.store();
         for subset in [&ids[..3], &ids[2..]] {
-            metro_storage::pack::write_pack(&store.packs_dir(), subset, |id| {
+            metro_vrw::pack::write_pack(&store.packs_dir(), subset, |id| {
                 Ok(fs::read(store.object_path(id))?)
             })
             .unwrap();
@@ -5701,7 +5719,7 @@ mod tests {
         let ids = repo.store().list_loose_object_ids().unwrap();
         let store = repo.store();
         for subset in [&ids[..2], &ids[2..]] {
-            metro_storage::pack::write_pack(&store.packs_dir(), subset, |id| {
+            metro_vrw::pack::write_pack(&store.packs_dir(), subset, |id| {
                 Ok(fs::read(store.object_path(id))?)
             })
             .unwrap();
@@ -7001,7 +7019,7 @@ mod tests {
             .unwrap();
         let entries =
             vec![IndexEntry::new("dir/x", FileMode::Regular, blob, 1, 0, 0, [0; 24], 0).unwrap()];
-        let tree = write_tree_from_index(repo.store(), &entries).unwrap();
+        let tree = write_tree_from_index(&TestWriter(repo.store()), &entries).unwrap();
         let identity = Identity::new("Test", "test@example.com", 0, 0);
         let commit = Commit::new(
             vec![first],
@@ -7229,7 +7247,7 @@ mod tests {
             .unwrap();
         let entries =
             vec![IndexEntry::new("b.txt", FileMode::Regular, blob, 1, 0, 0, [0; 24], 0).unwrap()];
-        let tree = write_tree_from_index(repo.store(), &entries).unwrap();
+        let tree = write_tree_from_index(&TestWriter(repo.store()), &entries).unwrap();
         let identity = Identity::new("Test", "test@example.com", 0, 0);
         let commit = Commit::new(
             Vec::new(),

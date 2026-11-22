@@ -15,7 +15,7 @@ use metro_package::{
     decode_footer, signing_message, tar_slice, Limits, Manifest, Package, PackageReader,
     PackageWriter, SignatureBlock, MANIFEST_NAME, SIGNATURE_LEN,
 };
-use metro_storage::{atomic_write, WriterLock};
+use metro_vrw::{atomic_write, WriterLock};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 

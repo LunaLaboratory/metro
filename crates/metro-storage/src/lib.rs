@@ -2,6 +2,11 @@
 
 //! Loose object storage for metro.
 //!
+//! **Read-only (V5).** This crate decodes, verifies, indexes and reads objects
+//! and packs. Every write (object, pack, atomic replace, directory fsync,
+//! writer lock) lives in `metro-vrw`; `scripts/check-storage-readonly.py`
+//! enforces that in CI.
+//!
 //! Stored object layout (see `docs/FORMAT.md` §3):
 //!
 //! ```text
@@ -12,26 +17,21 @@
 //! decompression. Object IDs are computed over the uncompressed header+payload.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use fs4::fs_std::FileExt;
 use metro_domain::{Object, ObjectId, ObjectType};
-use metro_format::{
-    decode_header, decode_object, encode_object, object_id, verify_object_id, FormatError,
-    HEADER_LEN,
-};
+use metro_format::{decode_header, decode_object, verify_object_id, FormatError, HEADER_LEN};
 
 pub mod pack;
 
-const COMPRESSION_LEVEL: i32 = 3;
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Physical durability policy. `Unsafe` is opt-in and benchmark-only (D30).
 /// It skips fsync, not atomic rename or integrity checks.
+///
+/// The policy type stays in the read-only layer because `ObjectStore` carries
+/// it for its readers; the writes that honour it live in `metro-vrw`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Durability {
     #[default]
@@ -44,11 +44,6 @@ impl Durability {
         matches!(self, Self::Unsafe)
     }
 }
-
-/// Worktree temp files use a hidden prefix that the worktree walker ignores
-/// (`is_ignored_name` skips `.metro*`). A crash can therefore leave a temp file
-/// without polluting `status`; `fsck --prune-temp` removes it.
-pub const WORKTREE_TEMP_PREFIX: &str = ".metro-tmp-";
 
 /// Optional phase timing, enabled with `METRO_PROFILE=1`.
 pub mod profile {
@@ -283,7 +278,6 @@ pub struct ObjectStore {
     metro_dir: PathBuf,
     max_object_size: u32,
     durability: Durability,
-    pending_dirs: Mutex<BTreeSet<PathBuf>>,
     packs: Mutex<Option<pack::PackSet>>,
 }
 
@@ -301,7 +295,6 @@ impl ObjectStore {
             metro_dir: metro_dir.into(),
             max_object_size,
             durability,
-            pending_dirs: Mutex::new(BTreeSet::new()),
             packs: Mutex::new(None),
         }
     }
@@ -324,12 +317,6 @@ impl ObjectStore {
 
     pub fn packs_dir(&self) -> PathBuf {
         self.metro_dir.join("packs")
-    }
-
-    pub fn init_layout(&self) -> Result<(), StorageError> {
-        fs::create_dir_all(self.metro_dir.join("objects").join("tmp"))?;
-        fs::create_dir_all(self.metro_dir.join("locks"))?;
-        Ok(())
     }
 
     /// Drop the cached pack set so the next read scans `packs/` again.
@@ -542,120 +529,6 @@ impl ObjectStore {
         Ok(files)
     }
 
-    pub fn write(&self, object: &Object) -> Result<ObjectId, StorageError> {
-        self.write_internal(object, false)
-    }
-
-    /// Like `write`, but defers directory fsync until `flush_pending_dirs`.
-    /// File data is still fsynced per object; only the directory entries are
-    /// batched. Callers must flush before making objects reachable from a ref.
-    pub fn write_deferred(&self, object: &Object) -> Result<ObjectId, StorageError> {
-        self.write_internal(object, true)
-    }
-
-    /// Fsync all directories touched by `write_deferred` calls.
-    pub fn flush_pending_dirs(&self) -> Result<(), StorageError> {
-        let dirs: Vec<PathBuf> = {
-            let mut pending = self
-                .pending_dirs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if pending.is_empty() {
-                return Ok(());
-            }
-            std::mem::take(&mut *pending).into_iter().collect()
-        };
-        if self.durability.is_unsafe() {
-            return Ok(());
-        }
-        for dir in dirs {
-            fsync_dir(&dir)?;
-        }
-        Ok(())
-    }
-
-    fn write_internal(&self, object: &Object, defer_dirs: bool) -> Result<ObjectId, StorageError> {
-        let encode_start = profile::stamp();
-        let raw = encode_object(object)?;
-        profile::since(profile::ENCODE, encode_start);
-        let id = object_id(&raw);
-        let payload = &raw[HEADER_LEN..];
-        if payload.len() > self.max_object_size as usize {
-            return Err(StorageError::PayloadTooLarge {
-                len: payload.len(),
-                max: self.max_object_size as usize,
-            });
-        }
-
-        let final_path = self.object_path(id);
-        if final_path.is_file() {
-            self.verify(id)?;
-            return Ok(id);
-        }
-
-        let objects_dir = self.metro_dir.join("objects");
-        let objects_existed = objects_dir.is_dir();
-        self.init_layout()?;
-        let parent = final_path.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "object path has no parent")
-        })?;
-        let fanout_existed = parent.is_dir();
-        fs::create_dir_all(parent)?;
-
-        let compress_start = profile::stamp();
-        let compressed = zstd::bulk::compress(payload, COMPRESSION_LEVEL)?;
-        profile::since(profile::COMPRESS, compress_start);
-        let temp_start = profile::stamp();
-        let temp = self.write_temp(&raw[..HEADER_LEN], &compressed)?;
-        profile::since(profile::TEMP_WRITE, temp_start);
-
-        #[cfg(feature = "fault")]
-        crate::fault::hit(crate::fault::FaultPoint::ObjectBeforeRename)?;
-
-        let rename_start = profile::stamp();
-        match rename_with_retry(&temp, &final_path) {
-            Ok(()) => {}
-            Err(error) => {
-                let _ = fs::remove_file(&temp);
-                if final_path.is_file() {
-                    self.verify(id)?;
-                    return Ok(id);
-                }
-                return Err(error.into());
-            }
-        }
-        profile::since(profile::RENAME, rename_start);
-        #[cfg(feature = "fault")]
-        crate::fault::hit(crate::fault::FaultPoint::ObjectAfterRename)?;
-        if defer_dirs {
-            let mut pending = self
-                .pending_dirs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            pending.insert(parent.to_path_buf());
-            pending.insert(objects_dir.clone());
-            if let Some(metro_dir) = objects_dir.parent() {
-                pending.insert(metro_dir.to_path_buf());
-            }
-        } else if !self.durability.is_unsafe() {
-            let dir_start = profile::stamp();
-            fsync_dir(parent)?;
-            profile::since(profile::DIR_SYNC, dir_start);
-            // A newly created fanout directory is a new entry in `objects/`.
-            // Without syncing the parent, a power loss can drop the directory
-            // (and the object inside it) while the later, synced ref survives.
-            if !fanout_existed {
-                fsync_dir(&objects_dir)?;
-                if !objects_existed {
-                    if let Some(metro_dir) = objects_dir.parent() {
-                        fsync_dir(metro_dir)?;
-                    }
-                }
-            }
-        }
-        Ok(id)
-    }
-
     /// Read the stored bytes (header + compressed payload) once.
     fn stored_bytes(&self, id: ObjectId) -> Result<Vec<u8>, StorageError> {
         let path = self.object_path(id);
@@ -791,300 +664,15 @@ impl ObjectStore {
         self.reload_packs()?;
         self.with_packs(|packs| packs.read(id))?
     }
-
-    fn write_temp(&self, header: &[u8], compressed: &[u8]) -> Result<PathBuf, StorageError> {
-        let dir = self.metro_dir.join("objects").join("tmp");
-        fs::create_dir_all(&dir)?;
-        for _ in 0..100 {
-            let path = dir.join(format!(
-                "{}-{}.tmp",
-                std::process::id(),
-                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            };
-            file.write_all(header)?;
-            file.write_all(compressed)?;
-            if !self.durability.is_unsafe() {
-                let sync_start = profile::stamp();
-                file.sync_all()?;
-                profile::counters::inc(profile::counters::FILE_FSYNC);
-                profile::since(profile::FILE_SYNC, sync_start);
-            }
-            return Ok(path);
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not allocate a unique temp file",
-        )
-        .into())
-    }
-}
-
-/// Atomically write `bytes` to `path` using a temp file in the same directory.
-///
-/// This is used for config / ref / index. On Unix the parent directory is
-/// fsynced after the rename. On Windows the directory fsync is a no-op.
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    atomic_write_with(path, bytes, Durability::Critical)
-}
-
-/// `atomic_write` with an explicit durability policy.
-///
-/// `Unsafe` keeps temp + rename and skips file / directory fsync (D30).
-pub fn atomic_write_with(
-    path: &Path,
-    bytes: &[u8],
-    durability: Durability,
-) -> Result<(), StorageError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    for _ in 0..100 {
-        let temp = parent.join(format!(
-            "{}-{}.tmp",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let data_start = profile::stamp();
-        file.write_all(bytes)?;
-        profile::since(profile::WRITE_DATA, data_start);
-        if !durability.is_unsafe() {
-            let sync_start = profile::stamp();
-            file.sync_all()?;
-            profile::counters::inc(profile::counters::FILE_FSYNC);
-            profile::since(profile::FILE_SYNC, sync_start);
-        }
-        #[cfg(feature = "fault")]
-        crate::fault::hit(crate::fault::FaultPoint::AtomicWriteBeforeRename)?;
-        match rename_with_retry(&temp, path) {
-            Ok(()) => {
-                #[cfg(feature = "fault")]
-                crate::fault::hit(crate::fault::FaultPoint::AtomicWriteAfterRename)?;
-                if !durability.is_unsafe() {
-                    fsync_dir(parent)?;
-                }
-                return Ok(());
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temp);
-                return Err(error.into());
-            }
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a unique temp file",
-    )
-    .into())
-}
-
-/// Write a worktree file via temp + rename, **without any fsync**.
-///
-/// `checkout` uses this: the worktree is a derived view, so per-file durability
-/// is not required. The caller collects `touched` directories, fsyncs each once
-/// (`fsync_directory`) and only then writes the index. A crash before that
-/// leaves a partially updated worktree with the old index; `status` reports it
-/// and `checkout` repairs it. Repository objects keep their own durability.
-pub fn write_worktree_file(
-    path: &Path,
-    bytes: &[u8],
-    touched: &mut BTreeSet<PathBuf>,
-) -> Result<(), StorageError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    for _ in 0..100 {
-        let temp = parent.join(format!(
-            "{}{}-{}.tmp",
-            WORKTREE_TEMP_PREFIX,
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let data_start = profile::stamp();
-        file.write_all(bytes)?;
-        profile::counters::inc(profile::counters::WORKTREE_FILES);
-        profile::since(profile::WRITE_DATA, data_start);
-        drop(file);
-        #[cfg(feature = "fault")]
-        if let Err(error) = crate::fault::hit(crate::fault::FaultPoint::AtomicWriteBeforeRename) {
-            let _ = fs::remove_file(&temp);
-            return Err(error);
-        }
-        match rename_with_retry(&temp, path) {
-            Ok(()) => {
-                #[cfg(feature = "fault")]
-                crate::fault::hit(crate::fault::FaultPoint::AtomicWriteAfterRename)?;
-                touched.insert(parent.to_path_buf());
-                return Ok(());
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temp);
-                return Err(error.into());
-            }
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a unique temp file",
-    )
-    .into())
-}
-
-/// Atomically replace `destination` with an already-written `source` file.
-pub fn atomic_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
-    atomic_replace_with(source, destination, Durability::Critical)
-}
-
-/// `atomic_replace` with an explicit durability policy (D30).
-pub fn atomic_replace_with(
-    source: &Path,
-    destination: &Path,
-    durability: Durability,
-) -> Result<(), StorageError> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    #[cfg(feature = "fault")]
-    crate::fault::hit(crate::fault::FaultPoint::AtomicReplaceBeforeRename)?;
-    rename_with_retry(source, destination)?;
-    #[cfg(feature = "fault")]
-    crate::fault::hit(crate::fault::FaultPoint::AtomicReplaceAfterRename)?;
-    if !durability.is_unsafe() {
-        fsync_dir(parent)?;
-    }
-    Ok(())
-}
-
-/// Persistent, repo-wide writer lock.
-///
-/// The lock file is never unlinked. The OS releases the lock when the process
-/// exits, so there is no stale-lock timeout and no `unlock` command.
-pub struct WriterLock {
-    file: File,
-}
-
-impl WriterLock {
-    pub fn acquire(metro_dir: &Path) -> Result<Self, StorageError> {
-        Self::acquire_timeout(metro_dir, std::time::Duration::ZERO)
-    }
-
-    /// Try to take the lock, retrying until `timeout` elapses.
-    pub fn acquire_timeout(
-        metro_dir: &Path,
-        timeout: std::time::Duration,
-    ) -> Result<Self, StorageError> {
-        let path = metro_dir.join("locks").join("write.lock");
-        Self::acquire_file(&path, timeout)
-    }
-
-    /// Take an arbitrary lock file (used for per-line locks). The parent
-    /// directory is created if needed and the file is left in place.
-    pub fn acquire_file(path: &Path, timeout: std::time::Duration) -> Result<Self, StorageError> {
-        let start = std::time::Instant::now();
-        loop {
-            match Self::try_acquire_file(path) {
-                Ok(lock) => return Ok(lock),
-                Err(StorageError::LockBusy) => {
-                    if start.elapsed() >= timeout {
-                        return Err(StorageError::LockBusy);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    fn try_acquire_file(path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        match file.try_lock_exclusive() {
-            Ok(()) => Ok(Self { file }),
-            Err(error) if is_lock_busy(&error) => Err(StorageError::LockBusy),
-            Err(error) => Err(error.into()),
-        }
-    }
-}
-
-impl Drop for WriterLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-pub(crate) fn is_lock_busy(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
-}
-
-/// Windows virus scanners and indexers can hold a file briefly and make
-/// `rename` fail with a sharing violation. Retry a few times before giving up.
-pub(crate) fn rename_with_retry(source: &Path, destination: &Path) -> io::Result<()> {
-    let mut last = None;
-    for attempt in 0..5 {
-        match fs::rename(source, destination) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last = Some(error);
-                if attempt < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
 fn is_hex(value: &str) -> bool {
     value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-#[cfg(unix)]
-pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
-    profile::counters::inc(profile::counters::DIR_FSYNC);
-    File::open(path)?.sync_all()
-}
-
-#[cfg(not(unix))]
-pub(crate) fn fsync_dir(_path: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-/// Fsync a directory whose entries changed (for example after deleting loose
-/// objects). No-op where directory fsync is unavailable.
-pub fn fsync_directory(path: &Path) -> Result<(), StorageError> {
-    fsync_dir(path)?;
-    Ok(())
-}
-
-/// `fsync_directory` with an explicit durability policy (D30).
-pub fn fsync_directory_with(path: &Path, durability: Durability) -> Result<(), StorageError> {
-    if durability.is_unsafe() {
-        return Ok(());
-    }
-    fsync_directory(path)
+/// Shared by `PackLock`: a busy lock is not an I/O failure.
+pub(crate) fn is_lock_busy(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
 }
 
 #[cfg(feature = "fault")]
@@ -1165,250 +753,5 @@ pub mod fault {
     /// injection must stay single-threaded.
     pub fn is_active() -> bool {
         INJECTOR.with(|cell| cell.borrow().is_some())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use metro_domain::{
-        Blob, Commit, FileMode, Identity, LineId, Object, Tree, TreeEntry, TreeEntryKind,
-    };
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "metro-storage-test-{}-{}",
-                std::process::id(),
-                TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn store(dir: &TestDir, max: u32) -> ObjectStore {
-        ObjectStore::new(dir.path().join(".metro"), max)
-    }
-
-    fn empty_blob() -> Object {
-        Object::Blob(Blob::new(Vec::new()))
-    }
-
-    fn hello_blob() -> Object {
-        Object::Blob(Blob::new(b"hello\n".to_vec()))
-    }
-
-    fn hello_tree() -> Object {
-        let hello = ObjectId::from_hex(
-            "b3:5ae6d1eaee2a8bd0355e74dcf46cedf08f4d0cb12f1e034f1b77bf35931f4bdc",
-        )
-        .unwrap();
-        let entry =
-            TreeEntry::new("hello.txt", FileMode::Regular, TreeEntryKind::Blob, hello).unwrap();
-        Object::Tree(Tree::new(vec![entry]).unwrap())
-    }
-
-    fn test_commit() -> Object {
-        let tree = ObjectId::from_hex(
-            "b3:e3559d2789346e3fd0809d4c747c331d40139d6b2d9b11edaa0178e1127a7bb2",
-        )
-        .unwrap();
-        let identity = Identity::new("Test", "test@example.com", 0, 0);
-        Object::Commit(
-            Commit::new(
-                Vec::new(),
-                tree,
-                identity.clone(),
-                identity,
-                "test\n",
-                LineId::ZERO,
-            )
-            .unwrap(),
-        )
-    }
-
-    #[test]
-    fn writes_and_reads_all_object_types() {
-        let dir = TestDir::new();
-        let store = store(&dir, 1 << 20);
-        for object in [empty_blob(), hello_blob(), hello_tree(), test_commit()] {
-            let id = store.write(&object).unwrap();
-            assert!(store.exists(id));
-            assert_eq!(store.read(id).unwrap(), object);
-            store.verify(id).unwrap();
-        }
-        let temp_entries = fs::read_dir(dir.path().join(".metro/objects/tmp"))
-            .unwrap()
-            .count();
-        assert_eq!(temp_entries, 0);
-    }
-
-    #[test]
-    fn idempotent_write() {
-        let dir = TestDir::new();
-        let store = store(&dir, 1 << 20);
-        let first = store.write(&hello_blob()).unwrap();
-        let second = store.write(&hello_blob()).unwrap();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn detects_corruption() {
-        let dir = TestDir::new();
-        let store = store(&dir, 1 << 20);
-        let id = store.write(&hello_blob()).unwrap();
-        let path = store.object_path(id);
-        let mut bytes = fs::read(&path).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xff;
-        fs::write(&path, bytes).unwrap();
-        assert!(matches!(
-            store.read(id),
-            Err(StorageError::CorruptObject(_)) | Err(StorageError::Format(_))
-        ));
-    }
-
-    #[test]
-    fn missing_object_is_reported() {
-        let dir = TestDir::new();
-        let store = store(&dir, 1 << 20);
-        assert!(matches!(
-            store.read(ObjectId::ZERO),
-            Err(StorageError::ObjectNotFound(_))
-        ));
-    }
-
-    #[test]
-    fn rejects_payload_over_limit() {
-        let dir = TestDir::new();
-        let store = store(&dir, 1);
-        assert!(matches!(
-            store.write(&hello_blob()),
-            Err(StorageError::PayloadTooLarge { .. })
-        ));
-    }
-
-    #[test]
-    fn lists_objects_and_temp_files() {
-        let dir = TestDir::new();
-        let store = store(&dir, 1 << 20);
-        let hello = store.write(&hello_blob()).unwrap();
-        let empty = store.write(&empty_blob()).unwrap();
-        let mut ids = store.list_object_ids().unwrap();
-        ids.sort();
-        let mut expected = vec![hello, empty];
-        expected.sort();
-        assert_eq!(ids, expected);
-
-        let temp = dir.path().join(".metro/objects/tmp/leftover.tmp");
-        fs::write(&temp, b"x").unwrap();
-        let temps = store.list_temp_files().unwrap();
-        assert_eq!(temps, vec![temp]);
-    }
-
-    #[test]
-    fn reads_packed_objects_when_loose_is_gone() {
-        let dir = TestDir::new();
-        let store = store(&dir, 1 << 20);
-        let id = store.write(&hello_blob()).unwrap();
-        let raw = fs::read(store.object_path(id)).unwrap();
-        let written = pack::write_pack(&store.packs_dir(), &[id], |_| Ok(raw.clone())).unwrap();
-        fs::remove_file(store.object_path(id)).unwrap();
-        store.reload_packs().unwrap();
-        assert!(store.exists(id));
-        assert_eq!(store.object_type(id).unwrap(), ObjectType::Blob);
-        assert_eq!(store.read(id).unwrap(), hello_blob());
-        assert_eq!(store.list_object_ids().unwrap(), vec![id]);
-        assert_eq!(store.pack_summary().unwrap(), (1, 1));
-        assert!(written.pack_path.is_file());
-        assert!(store.verify_packs().unwrap().is_empty());
-    }
-
-    #[test]
-    fn reloads_packs_when_they_appear_after_a_miss() {
-        let dir = TestDir::new();
-        let store = store(&dir, 1 << 20);
-        let id = store.write(&hello_blob()).unwrap();
-        let raw = fs::read(store.object_path(id)).unwrap();
-        fs::remove_file(store.object_path(id)).unwrap();
-        // The first miss caches an empty pack set.
-        assert!(matches!(
-            store.read(id),
-            Err(StorageError::ObjectNotFound(_))
-        ));
-        pack::write_pack(&store.packs_dir(), &[id], |_| Ok(raw.clone())).unwrap();
-        assert_eq!(store.read(id).unwrap(), hello_blob());
-    }
-
-    #[test]
-    fn loose_copy_wins_over_a_pack_copy() {
-        let dir = TestDir::new();
-        let store = store(&dir, 1 << 20);
-        let id = store.write(&hello_blob()).unwrap();
-        let raw = fs::read(store.object_path(id)).unwrap();
-        let written = pack::write_pack(&store.packs_dir(), &[id], |_| Ok(raw.clone())).unwrap();
-        store.reload_packs().unwrap();
-        // Corrupt the pack and drop the loose copy: reads must fail. Before
-        // dropping the loose copy the same read succeeds, which shows the loose
-        // object was preferred.
-        let mut bytes = fs::read(&written.pack_path).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xff;
-        fs::write(&written.pack_path, bytes).unwrap();
-        store.reload_packs().unwrap();
-        assert_eq!(store.read(id).unwrap(), hello_blob());
-
-        fs::remove_file(store.object_path(id)).unwrap();
-        assert!(store.read(id).is_err());
-    }
-
-    #[test]
-    fn atomic_write_replaces_existing_file() {
-        let dir = TestDir::new();
-        let path = dir.path().join("config.toml");
-        atomic_write(&path, b"first").unwrap();
-        atomic_write(&path, b"second").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"second");
-    }
-
-    #[test]
-    fn atomic_replace_moves_file() {
-        let dir = TestDir::new();
-        let source = dir.path().join("source");
-        let destination = dir.path().join("destination");
-        fs::write(&source, b"next").unwrap();
-        atomic_replace(&source, &destination).unwrap();
-        assert!(!source.exists());
-        assert_eq!(fs::read(&destination).unwrap(), b"next");
-    }
-
-    #[test]
-    fn writer_lock_is_exclusive_and_persistent() {
-        let dir = TestDir::new();
-        let metro = dir.path().join(".metro");
-        let first = WriterLock::acquire(&metro).unwrap();
-        assert!(matches!(
-            WriterLock::acquire(&metro),
-            Err(StorageError::LockBusy)
-        ));
-        drop(first);
-        assert!(metro.join("locks/write.lock").is_file());
-        let _second = WriterLock::acquire(&metro).unwrap();
     }
 }

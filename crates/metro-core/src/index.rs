@@ -380,7 +380,7 @@ impl Index {
         path: &Path,
         durability: metro_storage::Durability,
     ) -> Result<(), CoreError> {
-        metro_storage::atomic_write_with(path, &self.encode()?, durability)?;
+        metro_vrw::atomic_write_with(path, &self.encode()?, durability)?;
         Ok(())
     }
 }

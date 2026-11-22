@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use metro_storage::atomic_write;
+use metro_vrw::atomic_write;
 
 use crate::error::CoreError;
 

@@ -625,6 +625,7 @@ mod tests {
     use super::*;
     use crate::repository::Repository;
     use metro_domain::{Blob, Commit, FileMode, Identity, Object, Tree, TreeEntry, TreeEntryKind};
+    use metro_test_support::StoreWriteExt;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use metro_domain::LineId;
-use metro_storage::atomic_write;
+use metro_vrw::atomic_write;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;

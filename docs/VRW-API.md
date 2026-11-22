@@ -1,6 +1,6 @@
 # metro-vrw API 仕様（D33）
 
-- 版: 2.0
+- 版: 2.1
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
@@ -428,6 +428,31 @@ enum Backend {
 - 削除した非 VRW helper: `replace_index` / `cas_ref` / 非 tx の
   `write_index_file` / `rename_index_file` / `write_ref_update`。
 
+## 20. V5 storage read-only 実装メモ（v2.1）
+
+§8 の移行対応を完了した。`metro-storage` から write API を削除し、実体を
+`metro-vrw` に置いた。
+
+| 旧 | 新 |
+|---|---|
+| `ObjectStore::write` / `write_deferred` | `metro_vrw::object::write_object` / `write_object_deferred` |
+| `flush_pending_dirs` | `Tx::flush_objects`（`Mutex<BTreeSet<PathBuf>>` に保留） |
+| `atomic_write` / `atomic_write_with` | `metro_vrw::write::atomic_write*` |
+| `atomic_replace` / `atomic_replace_with` | `metro_vrw::write::atomic_replace*` |
+| `write_worktree_file` | `metro_vrw::write::write_worktree_file` |
+| `fsync_directory` / `fsync_directory_with` | `metro_vrw::write::fsync_directory*` |
+| `WriterLock` | `metro_vrw::WriterLock` |
+| `pack::write_pack` / `write_pack_from` / `PackSource` / `PackWriteOptions` | `metro_vrw::pack` |
+| `PackSet::sync` / `PackFile::sync_all` | `metro_vrw::pack::sync_packs` |
+
+- `Tx` は `write_object_deferred` の保留ディレクトリを保持し、
+  `flush_objects` で 1 回ずつ fsync する（粒度は V5 前と同じ）。
+- `metro-storage` には `Durability`（policy 型）、`profile`、`fault`、pack の
+  load / lock だけが残る。`PackLock` の lock ファイル作成が唯一の write 例外。
+- `scripts/check-storage-readonly.py` が再混入を CI で止める。
+- `metro-core` の `ObjectWriter for ObjectStore` と `merge_trees(store, ..)` を
+  削除。writer は `Tx`（またはテスト用の薄い wrapper）だけ。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -441,3 +466,4 @@ enum Backend {
 - 2026-11-21: v1.8 §17 V3c（reset）実装メモを追記。
 - 2026-11-21: v1.9 §18 V3c（merge / sideline / gc）実装メモを追記。
 - 2026-11-21: v2.0 §19 V3 完了（unlocked API 削除）を追記。
+- 2026-11-21: v2.1 §20 V5 storage read-only 実装メモを追記。

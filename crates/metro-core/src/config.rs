@@ -4,7 +4,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use metro_domain::LineId;
-use metro_storage::{atomic_write, Durability};
+use metro_storage::Durability;
+use metro_vrw::atomic_write;
 
 use crate::error::CoreError;
 

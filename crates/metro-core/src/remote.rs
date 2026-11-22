@@ -52,7 +52,7 @@ impl Remotes {
     pub fn write(&self, metro_dir: &Path) -> Result<(), CoreError> {
         let text =
             toml::to_string_pretty(self).map_err(|error| CoreError::Config(error.to_string()))?;
-        metro_storage::atomic_write(&metro_dir.join(REMOTES_FILE), text.as_bytes())?;
+        metro_vrw::atomic_write(&metro_dir.join(REMOTES_FILE), text.as_bytes())?;
         Ok(())
     }
 

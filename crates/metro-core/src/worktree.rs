@@ -316,7 +316,7 @@ fn collect_worktree_temp_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
                 continue;
             }
             collect_worktree_temp_files(&entry.path(), out)?;
-        } else if name.starts_with(metro_storage::WORKTREE_TEMP_PREFIX) {
+        } else if name.starts_with(metro_vrw::WORKTREE_TEMP_PREFIX) {
             out.push(entry.path());
         }
     }
