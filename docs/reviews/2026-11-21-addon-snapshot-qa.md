@@ -140,6 +140,10 @@
 | M-19 | 読み取り経路が lock を取らず ref / index の過渡的スキューを見る | Low | `status` / `diff` / `log` は ref と index を別々に読むため、commit の途中で「新 ref + 旧 index」を観測し得る。表示が一瞬だけ実際とずれる | 読み取り開始時の ref generation を再確認し、変化していれば再読込する（snapshot read） |
 | M-20 | addon の stage/commit が単一トランザクションでない | **High** | `apply_changes` は worktree apply / stage / commit を別々の lock 取得で行い、`stage_changes` の削除経路は `read_index()` を **lock 外**で読んでから書き込む。他者の commit を巻き込む / 自分の staged が消える余地がある | `remove_paths` を core に追加して 1 tx に統合し、apply 全体を 1 回の行 lock（+ ref CAS 検証）で囲む |
 | M-21 | v1 index の base は復元不能 | Medium | v1 の `head` は上書きされるため、entries の由来を一意に決められない。無条件に v2 化すると誤った基準を確定してしまう | 明示 `index migrate` + バックアップ + `RecoveryRequired` / `base_assumed` で保護する（Q5 移行方針） |
+| M-22 | apply rollback が適用後 content を検証しない | Medium | marker は backup のみを記録し、適用後 bytes の digest を持たない。crash 後にユーザーが編集したファイルも rollback で上書きし得る | marker に適用後 digest を記録し、不一致なら rollback を拒否（`--force` で強制） |
+| M-23 | stage 成功 + commit 失敗で phantom staged が残る | Medium | 失敗時の復元は worktree のみ。index には staged が残り、worktree は元に戻るため「staged だが差分がない」状態になる | commit 失敗時に index も stage 前へ戻す、または失敗を `apply_incomplete` として保持し recovery で解消する |
+| M-24 | apply backup が無期限に増える | Low | `.metro/addons/apply/<txid>/` は GC / fsck / prune の対象外。`applied` / `rolled_back` 後も残る | `addon apply --prune` または `gc` の対象にし、既定の保持期間を決める |
+| M-25 | `applying` marker を誰も検出せず、txid の探索手段もない | **High** | `recover` / `open` / `fsck` は `addons/apply` を走査しない。`--list` もないため、crash 後に txid を失うと rollback できない。部分適用のまま commit できてしまう | recovery で `applying` を検出して `apply_incomplete` を報告し、commit を fail-closed。`addon apply --list` を追加（Q7 の B 案） |
 
 ### M-1 / M-2 の補足
 
@@ -639,7 +643,117 @@ B:             └─ lock 待ち ───────────────�
 - lock は line 単位なので、別 line / branchline / sideline / 別 clone は並列に進められる
 - lock の待ち行列に公平性はない（ポーリング）。長時間保持する処理を避ける
 
-## 12. 変更履歴
+### lock と atomicity は別の保証
+
+一括 lock で得られるのは相互排他と分離性であり、**クラッシュ時の全ロールバックではない**。
+
+| 保証 | Line Lock で実現できるか |
+|---|---|
+| 他プロセスの途中介入防止 | できる |
+| 異常終了時の worktree / index / ref の一括復元 | **できない** |
+
+VRW の `write_repo_file` は 1 ファイルごとの atomic write で、複数ファイルをまとめて
+rollback する仕組みは持たない。`tx.apply_worktree` も同様。したがって
+「単一 lock = 原子的」とは呼ばない。addon apply のクラッシュ整合性は §12 で扱う。
+
+### M-19 の再読込方式への追加条件
+
+commit の順序が `index.next` → ref update → index rename である以上、
+**ref generation の前後比較だけでは不十分**。
+
+```text
+Writer: index.next → ref update ───────→ index rename
+Reader:                 ref read ─ index read ─ ref read
+```
+
+Reader は新しい ref を 2 回読めるため、generation が一致していても古い index を観測し得る。
+
+既存プロトコルには既に in-flight マーカーがある。**`index.next` の存在**がそれである。
+
+- reader は読む前後に `index.next` の有無を確認し、存在すれば短時間待って再読込する
+- `index.next` は crash 後も残り得るので、その場合は `recover` の判断（apply/discard）に委ねる
+- 読み取りに line lock を取る案は、`status` の頻度を考えると最後の手段でよい
+
+この方式なら lock を増やさず、journal も新設せずに M-19 を閉じられる。
+
+### M-20 の修正優先順位（CAS より境界統一）
+
+CAS 追加は「上書きの検出」であり、正常な CLI 経路と同じ保証にはならない。順序は次のとおり。
+
+1. `remove_paths` を core に追加し、削除 stage を Line Lock 内で完結させる
+2. `apply_changes` の worktree 適用・stage・commit を、可能な限り同じ Line Lock の保持範囲に置く
+3. それでも lock 外 read が必要な経路に限り、index generation による競合検出を設ける
+
+`index.head = ref_state.head` の更新は `base_head` モデルと両立しない。
+addon 側は index の基準 snapshot を変更できない設計（`base_head` を書かない API）にする。
+
+## 12. 設計レビュー Q7: addon apply のクラッシュ整合性
+
+ユーザーの暫定推奨は B（適用前に記録し、recovery で検出・復旧）。
+質問は「現在の Metro では addon apply の途中終了をどこまで復旧対象にする想定か」。
+
+### 現在の実装（事実）
+
+```text
+1. dirty / untracked 検査（全対象。1 つでも汚れていれば全体拒否）
+2. staging bytes を読み、全 target を検証
+3. txid を発行
+4. marker (`state = "applying"`) と backup bytes を .metro/addons/apply/<txid>/ に書く
+5. worktree に適用（別トランザクション）
+6. stage（別トランザクション。削除は lock 外 read → M-20）
+7. commit（別トランザクション）
+8. 成功: marker を `applied` に更新。失敗: worktree を backup から復元し marker を `failed`
+```
+
+| 項目 | 現状 |
+|---|---|
+| crash 時の痕跡 | `state = "applying"` の marker が残る |
+| 復旧手段 | `metro addon apply --rollback <txid>`（worktree のみ） |
+| 自動検出 | **なし**。`recover` / `open` / `fsck` は `addons/apply` を見ない |
+| txid の探索 | **なし**。`--list` のようなコマンドがなく、crash 後は txid を失うと rollback できない |
+| rollback の安全性 | 適用後 content を記録していないため、crash 後にユーザーが編集したファイルも上書きし得る |
+| backup の掃除 | **なし**。`applied` / `rolled_back` 後も `.metro/addons/apply/<txid>/` が残り続ける |
+| index / ref の復旧 | 対象外（仕様どおり） |
+| stage 成功 + commit 失敗 | worktree は戻るが index の staged は残る（phantom staged） |
+| テスト | `rollback_recovers_an_applying_marker_after_a_crash` は marker を手で作って rollback を検証 |
+
+**結論: 復旧対象は「worktree のみ、手動、txid を知っている場合に限る」。**
+index / ref は対象外で、自動検出も掃除もない。
+
+### A / B / C / D の評価
+
+| 方式 | 現状との関係 |
+|---|---|
+| A. lock のみ、部分適用を許容 | 実装の一部。marker / backup がある分 A より進んでいる |
+| **B. 事前記録 + recovery 検出** | **記録と復旧ツールは実装済み。検出と駆動が欠けている** |
+| C. 一時領域 + 切替 | 未実装。ファイル単位の atomic write のみ |
+| D. apply と commit を分離 | 未実装。`repo.apply` が `stage` / `commit` を同時に指定できる |
+
+つまり現状は **「B の材料だけ揃った A+」**。B を完成させるのが最小の追加コストで済む。
+
+### B を完成させる具体案
+
+1. `metro recover`（および `open` 時）に `addons/apply/*/marker.toml` の走査を追加し、
+   `state = "applying"` があれば `apply_incomplete` として報告する
+2. `applying` が残っている間は `commit` を拒否する（fail-closed）。
+   解消は `--rollback` / `--accept-partial` の明示操作
+3. `metro addon apply --list`（`--state applying`）を追加し、txid を発見できるようにする
+4. marker に **適用後 content の digest**（`blake3`）を記録する。
+   rollback は現 content が digest と一致する場合だけ上書きし、不一致なら拒否（`--force` で強制）
+5. 復元は「未適用のファイル」も含めて冪等にする（`existed = false` の削除は missing を許容）
+6. `applied` / `rolled_back` の backup は `addon apply --prune` または `gc` の対象にする
+   （既定は 7 日など。object store の GC とは別扱い）
+7. marker の状態遷移を audit に残す（現在は apply / failed / rollback のみ）
+8. timeout（300 秒）で中断した場合も 1〜7 の対象にする
+
+### C（一時領域 + 切替）を今採らない理由
+
+- 複数ファイルの切替は 1 回の rename では済まず、ディレクトリ単位でしか原子的にできない
+- 削除・rename・mode 保持の組み合わせで制約が多い
+- 「原子的」を名乗るなら C が必要だが、現行の要求（部分適用を検出して復旧できればよい）には B で足りる
+- C を採るなら apply の意味論（対象ディレクトリ全体の置換）を先に決める必要がある
+
+## 13. 変更履歴
 
 - 2026-11-21: 初版。Q&A、訂正、弱点 M-1〜M-10、優先アクションを記録。
 - 2026-11-21: 設計レビュー Q1（Snapshot/Patch）と Q2（Commit/Line）、ObjectId 仕様、
@@ -656,3 +770,9 @@ B:             └─ lock 待ち ───────────────�
 - 2026-11-21: 設計レビュー Q6（index の排他制御）を追記。OS 排他ファイルロック、
   `with_line_tx` の read-modify-write 保証、例外 3 件（addon 削除 stage / apply 非原子 / lock-free read）、
   A + 限定 C（= D）を推奨。M-19 / M-20 を追加。
+- 2026-11-21: Q6 に「lock と atomicity は別の保証」、M-19 の `index.next` 再読込条件、
+  M-20 の修正優先順位（境界統一 → CAS）を追記。
+- 2026-11-21: 設計レビュー Q7（addon apply のクラッシュ整合性）を追記。
+  現状は worktree のみ・手動・txid 必須で、自動検出も掃除もない（B の材料だけ揃った A+）。
+  B の完成案（recovery 検出 / commit fail-closed / `--list` / 適用後 digest / prune）を記録。
+  M-22〜M-25 を追加。
