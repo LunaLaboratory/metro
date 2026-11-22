@@ -38,7 +38,7 @@ impl std::fmt::Display for IndexError {
 
 impl std::error::Error for IndexError {}
 
-fn invalid(message: impl Into<String>) -> IndexError {
+pub(crate) fn invalid(message: impl Into<String>) -> IndexError {
     IndexError::Invalid(message.into())
 }
 
@@ -150,7 +150,13 @@ impl AddonIndex {
             {
                 return Err(invalid(format!("invalid file for {version}")));
             }
-            parse_checksum(&entry.checksum)?;
+            let expected = format!("{}_{}.maps", self.addon, version_tag(&parsed));
+            if entry.file != expected {
+                return Err(invalid(format!(
+                    "version {version}: file must be {expected}"
+                )));
+            }
+            parse_checksum(&entry.checksum).map_err(invalid)?;
             if entry.api != 1 {
                 return Err(IndexError::Unsupported(format!(
                     "version {version}: addon api {}",
@@ -170,27 +176,31 @@ impl AddonIndex {
     }
 }
 
-fn parse_version(value: &str) -> Result<Version, String> {
+pub(crate) fn parse_version(value: &str) -> Result<Version, String> {
     Version::parse(value).map_err(|error| error.to_string())
 }
 
-fn parse_checksum(value: &str) -> Result<&str, IndexError> {
+/// Parse `blake3:<64 lowercase hex>` and return the hex part.
+///
+/// Shared by the addon index and the metro package index; the caller maps the
+/// message into its own error type.
+pub(crate) fn parse_checksum(value: &str) -> Result<&str, String> {
     let Some(hex) = value.strip_prefix("blake3:") else {
-        return Err(invalid(format!("checksum must be blake3:<hex>: {value}")));
+        return Err(format!("checksum must be blake3:<hex>: {value}"));
     };
     if hex.len() != 64
         || !hex
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     {
-        return Err(invalid(format!("invalid blake3 checksum: {value}")));
+        return Err(format!("invalid blake3 checksum: {value}"));
     }
     Ok(hex)
 }
 
 /// Verify a downloaded `.maps` archive against an index checksum.
 pub fn verify_checksum(bytes: &[u8], checksum: &str) -> Result<(), IndexError> {
-    let expected = parse_checksum(checksum)?;
+    let expected = parse_checksum(checksum).map_err(invalid)?;
     let actual = blake3::hash(bytes).to_hex().to_string();
     if actual != expected {
         return Err(IndexError::Checksum(format!(
@@ -221,7 +231,7 @@ pub fn official_archive_url(name: &str, version: &str) -> Result<String, IndexEr
     } else {
         version_tag(&parse_version(version).map_err(invalid)?)
     };
-    Ok(format!("{OFFICIAL_BASE}/v1/addon/{name}_{tag}.maps"))
+    Ok(format!("{OFFICIAL_BASE}/v1/addon/{name}/{name}_{tag}.maps"))
 }
 
 pub fn official_global_index_url() -> String {
@@ -447,7 +457,7 @@ pub fn plan_reflash_in(cache_dir: &Path, target: &str) -> Result<ReflashPlan, In
     let entry = addon
         .version(&version)
         .ok_or_else(|| invalid(format!("{name} {version} is missing from the cached index")))?;
-    let url = format!("{OFFICIAL_BASE}/v1/addon/{}", entry.file);
+    let url = official_archive_url(&name, &version)?;
     let _ = authorize_url(&url, false)?;
     Ok(ReflashPlan {
         name,
@@ -495,11 +505,11 @@ mod tests {
         );
         assert_eq!(
             official_archive_url("demo", "1.2.3").unwrap(),
-            "https://metro.nekomakura.space/v1/addon/demo_v1-2-3.maps"
+            "https://metro.nekomakura.space/v1/addon/demo/demo_v1-2-3.maps"
         );
         assert_eq!(
             official_archive_url("demo", "latest").unwrap(),
-            "https://metro.nekomakura.space/v1/addon/demo_latest.maps"
+            "https://metro.nekomakura.space/v1/addon/demo/demo_latest.maps"
         );
         assert_eq!(
             version_tag(&Version::parse("1.2.3-alpha.1").unwrap()),
@@ -533,6 +543,9 @@ mod tests {
         )
         .is_err());
         assert!(AddonIndex::parse(br#"{"schema":1,"addon":"demo","latest":"1.2.3","versions":{"1.2.3":{"file":"../x","checksum":"blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#).is_err());
+        // The file name must follow `<name>_<tag>.maps`: the directory is
+        // derived from the addon name, and the tag from the version.
+        assert!(AddonIndex::parse(br#"{"schema":1,"addon":"demo","latest":"1.2.3","versions":{"1.2.3":{"file":"other_v1-2-3.maps","checksum":"blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#).is_err());
     }
 
     #[test]
@@ -641,7 +654,7 @@ mod tests {
         assert_eq!(plan.version, "1.2.3");
         assert_eq!(
             plan.url,
-            "https://metro.nekomakura.space/v1/addon/demo_v1-2-3.maps"
+            "https://metro.nekomakura.space/v1/addon/demo/demo_v1-2-3.maps"
         );
         let fetched = fetch_reflash(
             &FixtureFetcher {
@@ -658,7 +671,7 @@ mod tests {
 
         let bad = fetch_reflash(
             &FixtureFetcher {
-                url: "https://metro.nekomakura.space/v1/addon/demo_v1-2-3.maps".to_owned(),
+                url: "https://metro.nekomakura.space/v1/addon/demo/demo_v1-2-3.maps".to_owned(),
                 body: b"tampered".to_vec(),
             },
             plan_reflash_in(&cache, "demo@latest").unwrap(),

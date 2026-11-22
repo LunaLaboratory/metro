@@ -480,6 +480,13 @@ read archive (size limit)
 
 ### 11.6 reflash と device index cache
 
+> **2026-11-22 追記:** addon archive の URL は
+> `https://metro.nekomakura.space/v1/addon/<name>/<name>_<tag>.maps` に変更した。
+> 以下の `<file>` は新 URL の**ファイル名部分**を指す。index の場所
+> （`/v1/addon/index`、`/v1/addon/<name>/index`）は変わらない。
+> metro 本体は `/v1/package/<tag>.exe` / `/v1/package/<tag>` で配布し、
+> index は `/v1/package/index` に置く。詳細は `docs/OFFICIAL-SITE.md` §10。
+
 reflash は「device の公式 index cache を読み、archive を取得し、検証して cache に置く」
 処理として実装する。この build では HTTP fetch だけを意図的に無効化している。
 

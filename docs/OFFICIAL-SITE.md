@@ -1,9 +1,9 @@
 # metro.nekomakura.space 公式サイト構成（実装引継ぎ）
 
-- 版: 1.0
+- 版: 1.1
 - 状態: **起案（2026-11-22）**。クライアント側の契約は実装済み、サイト側の実装・配信基盤は未決
 - 目的: `metro.nekomakura.space` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
-- 関連: `docs/PACKAGE.md` §11.6、`docs/OFFICIAL-TRUST.md`、`docs/ADDON-V2.md`、`crates/metro-core/src/addon_index.rs`
+- 関連: `docs/PACKAGE.md` §11.6、`docs/OFFICIAL-TRUST.md`、`docs/ADDON-V2.md`、`crates/metro-core/src/addon_index.rs`、`crates/metro-core/src/package_index.rs`
 
 ---
 
@@ -43,6 +43,10 @@
 実装: `crates/metro-core/src/addon_index.rs`。
 
 ### 2.1 base と URL
+
+> **2026-11-22 改訂:** addon archive の URL は §10.1 に変更した
+> （`/v1/addon/<name>/<name>_<tag>.maps`）。下表の archive 行は v1.0 時点の
+> 記録として残す。metro 本体の配布は §10.2、その index は §10.3。
 
 ```text
 OFFICIAL_BASE = https://metro.nekomakura.space
@@ -155,6 +159,9 @@ OFFICIAL_HOST = metro.nekomakura.space
 ---
 
 ## 3. サイト側のファイル配置（提案）
+
+> **2026-11-22 改訂:** addon は name ごとのディレクトリへ移動し、metro 本体の
+> `/v1/package/` を追加した。最新の配置は §10.2 を使う（本節は v1.0 の記録）。
 
 配信基盤が静的ファイル配信なら、URL をそのままディレクトリに写像する。
 
@@ -317,6 +324,112 @@ schema を変える必要が出た場合は、`schema` を上げ、クライア�
 
 ---
 
+## 10. 2026-11-22 の URL 改訂（v1.1）
+
+addon の archive を name ごとのディレクトリへ移し、metro 本体の配布
+（`/v1/package/`）を追加した。addon の index 契約は v1.0 のまま。
+
+### 10.1 addon の URL（新）
+
+| 用途 | URL |
+|---|---|
+| global index | `https://metro.nekomakura.space/v1/addon/index` |
+| per-addon index | `https://metro.nekomakura.space/v1/addon/<name>/index` |
+| 版付き archive | `https://metro.nekomakura.space/v1/addon/<name>/<name>_<tag>.maps` |
+| latest archive | `https://metro.nekomakura.space/v1/addon/<name>/<name>_latest.maps` |
+
+- 実装: `crates/metro-core/src/addon_index.rs` の `official_archive_url()`。
+- `<tag>` の規則は v1.0 と同じ（`1.2.3` → `v1-2-3`）。
+- per-addon index の `file` は **引き続き裸のファイル名**
+  （`demo_v1-2-3.maps`）。ディレクトリ部分は name から決まるので index には入れない。
+
+### 10.2 サイト配置（新）
+
+```text
+www/
+└── v1/
+    ├── addon/
+    │   ├── index                       # global index
+    │   └── demo/
+    │       ├── index                   # per-addon index
+    │       ├── demo_v1-2-3.maps
+    │       ├── demo_v1-2-4.maps
+    │       └── demo_latest.maps        # optional (実体コピー)
+    └── package/
+        ├── index                       # metro binary index
+        ├── v0-3-0.exe                  # Windows x86_64
+        ├── v0-3-0                      # Unix (Linux x86_64)
+        ├── v0-3-1.exe
+        └── v0-3-1
+```
+
+### 10.3 `/v1/package/index`（metro 本体）
+
+metro 本体の index / latest はこの 1 枚だけ。addon の index は含めない。
+
+```json
+{
+  "schema": 1,
+  "latest": "0.3.0",
+  "versions": {
+    "0.3.0": {
+      "windows": {
+        "file": "v0-3-0.exe",
+        "checksum": "blake3:<64 lowercase hex>"
+      },
+      "unix": {
+        "file": "v0-3-0",
+        "checksum": "blake3:<64 lowercase hex>"
+      }
+    }
+  }
+}
+```
+
+制約（`PackageIndex::validate`）:
+
+- `schema == 1`、未知フィールド拒否
+- `latest` は canonical semver かつ `versions` に存在
+- `versions` の key は canonical semver
+- `<tag>` は `version_tag` から導出（`0.3.0` → `v0-3-0`）
+- `windows.file` は **`<tag>.exe`**、`unix.file` は **`<tag>`** と完全一致
+- `checksum` は `blake3:` + 小文字 hex 64 文字（アーティファクト全体）
+- `latest` 用の別名ファイルは作らない（latest は index で解決する）
+
+実装: `crates/metro-core/src/package_index.rs`
+（`official_package_index_url()` / `official_package_artifact_url()` / `PackageIndex`）。
+
+### 10.4 metro 本体の公開順序
+
+1. `metro` をビルドし、Windows / Unix の 2 アーティファクトを作る。
+2. それぞれの BLAKE3 を計算し、`blake3:` を前置する。
+3. `v<tag>.exe` / `v<tag>` をアップロードする（同じ tag の上書き禁止）。
+4. `/v1/package/index` の `versions` に追加し、`latest` を更新する。
+5. 公開順序は **アーティファクト → index**（index が先だと 404 を指す瞬間ができる）。
+
+ロールバックは index の `latest` を戻すだけ（アーティファクトは消さない）。
+
+### 10.5 配信ヘッダ（metro 本体）
+
+| パス | Cache-Control（案） | Content-Type |
+|---|---|---|
+| `/v1/package/<tag>.exe` | `public, max-age=31536000, immutable` | `application/octet-stream` |
+| `/v1/package/<tag>` | `public, max-age=31536000, immutable` | `application/octet-stream` |
+| `/v1/package/index` | `public, max-age=60` | `application/json` |
+
+- `.exe` / Unix バイナリに gzip / br を適用しない（checksum は配信 bytes 対象）。
+- redirect を返さない（§2.5 と同じ）。
+
+### 10.6 受け入れ条件（追加分）
+
+- `/v1/addon/demo/demo_v1-2-3.maps` が取得でき、index の checksum と一致する。
+- 旧 URL `/v1/addon/demo_v1-2-3.maps` は 404（互換 alias を置かない）。
+- `/v1/package/index` の `latest` が存在する版を指す。
+- `/v1/package/v0-3-0.exe` と `/v1/package/v0-3-0` が取得でき、checksum と一致する。
+- index の `file` と実際のファイル名が一致する。
+
 ## 変更履歴
 
 - 2026-11-22: v1.0 初版。クライアント側の固定契約、サイト配置案、公開手順、未決事項を整理。
+- 2026-11-22: v1.1 §10 に addon URL の name ディレクトリ化、`/v1/package/` の
+  metro 本体配布、`/v1/package/index` schema と公開順序を追記。

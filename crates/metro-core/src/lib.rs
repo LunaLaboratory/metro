@@ -23,6 +23,7 @@ pub mod line;
 pub mod merge;
 pub mod official;
 pub mod package;
+pub mod package_index;
 pub mod pin;
 pub mod reachability;
 pub mod recovery;
