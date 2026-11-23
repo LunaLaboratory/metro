@@ -1,17 +1,25 @@
-//! Official metro binary index and artifact URLs.
+//! Official metro binary index and archive URLs.
 //!
 //! Addon indexes stay under `/v1/addon/`. The metro binary itself is published
-//! from `/v1/package/` and described by a single index document:
+//! as **one universal `.tar.gz` per version** and described by a single index
+//! document:
 //!
 //! ```text
 //! /v1/package/index            # this index
-//! /v1/package/<tag>.exe        # Windows x86_64
-//! /v1/package/<tag>            # Unix (Linux x86_64)
+//! /v1/package/<tag>.tar.gz     # Windows x86_64 + Linux x86_64
 //! ```
 //!
-//! `<tag>` uses the same encoding as addon archive tags (`version_tag`):
-//! `0.3.0` -> `v0-3-0`. `latest` resolution lives in the index, so there is no
-//! `latest` alias file.
+//! Archive layout:
+//!
+//! ```text
+//! windows-x86_64/metro.exe
+//! linux-x86_64/metro
+//! ```
+//!
+//! Extra files (LICENSE, README) may be added; the two entries above are the
+//! contract. `<tag>` uses the same encoding as addon archive tags
+//! (`version_tag`): `0.3.0` -> `v0-3-0`. `latest` resolution lives in the index,
+//! so there is no `latest` alias file.
 //!
 //! Network access is intentionally stubbed in this build; the URL contract and
 //! schema are fixed now so the site and a future updater can share them.
@@ -49,7 +57,7 @@ fn invalid(message: impl Into<String>) -> PackageIndexError {
     PackageIndexError::Invalid(message.into())
 }
 
-/// Download target for a metro release.
+/// Platform-specific binary inside the universal archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackagePlatform {
     Windows,
@@ -63,14 +71,19 @@ impl PackagePlatform {
             Self::Unix => "unix",
         }
     }
+
+    /// Path of the binary inside `<tag>.tar.gz`.
+    pub const fn archive_entry(self) -> &'static str {
+        match self {
+            Self::Windows => "windows-x86_64/metro.exe",
+            Self::Unix => "linux-x86_64/metro",
+        }
+    }
 }
 
-/// File name inside `/v1/package/` for `tag`.
-pub fn package_artifact_file(tag: &str, platform: PackagePlatform) -> String {
-    match platform {
-        PackagePlatform::Windows => format!("{tag}.exe"),
-        PackagePlatform::Unix => tag.to_owned(),
-    }
+/// Archive file name inside `/v1/package/` for `tag`.
+pub fn package_archive_file(tag: &str) -> String {
+    format!("{tag}.tar.gz")
 }
 
 /// `https://metro.nekomakura.space/v1/package/index`
@@ -78,16 +91,10 @@ pub fn official_package_index_url() -> String {
     format!("{PACKAGE_BASE}/index")
 }
 
-/// Artifact URL for a canonical version such as `0.3.0`.
-pub fn official_package_artifact_url(
-    version: &str,
-    platform: PackagePlatform,
-) -> Result<String, PackageIndexError> {
+/// Archive URL for a canonical version such as `0.3.0`.
+pub fn official_package_archive_url(version: &str) -> Result<String, PackageIndexError> {
     let tag = tag_for(version)?;
-    Ok(format!(
-        "{PACKAGE_BASE}/{}",
-        package_artifact_file(&tag, platform)
-    ))
+    Ok(format!("{PACKAGE_BASE}/{}", package_archive_file(&tag)))
 }
 
 fn tag_for(version: &str) -> Result<String, PackageIndexError> {
@@ -111,16 +118,9 @@ pub struct PackageIndex {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageVersion {
-    pub windows: PackageArtifact,
-    pub unix: PackageArtifact,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PackageArtifact {
-    /// Bare file name inside `/v1/package/` (`v0-3-0.exe` or `v0-3-0`).
+    /// Bare archive name inside `/v1/package/` (`v0-3-0.tar.gz`).
     pub file: String,
-    /// `blake3:<64 lowercase hex>` over the complete artifact.
+    /// `blake3:<64 lowercase hex>` over the complete `.tar.gz`.
     pub checksum: String,
 }
 
@@ -172,14 +172,11 @@ impl PackageIndex {
         self.versions.get(version)
     }
 
-    /// Artifact URL for `latest`, or `None` when the index is empty.
-    pub fn latest_artifact_url(
-        &self,
-        platform: PackagePlatform,
-    ) -> Result<Option<String>, PackageIndexError> {
+    /// Archive URL for `latest`, or `None` when the index is empty.
+    pub fn latest_archive_url(&self) -> Result<Option<String>, PackageIndexError> {
         match self.latest_version() {
             Some(version) if self.versions.contains_key(version) => {
-                Ok(Some(official_package_artifact_url(version, platform)?))
+                Ok(Some(official_package_archive_url(version)?))
             }
             _ => Ok(None),
         }
@@ -187,34 +184,13 @@ impl PackageIndex {
 }
 
 impl PackageVersion {
-    pub fn artifact(&self, platform: PackagePlatform) -> &PackageArtifact {
-        match platform {
-            PackagePlatform::Windows => &self.windows,
-            PackagePlatform::Unix => &self.unix,
-        }
-    }
-
     fn validate(&self, version: &str, tag: &str) -> Result<(), PackageIndexError> {
-        let expected_windows = package_artifact_file(tag, PackagePlatform::Windows);
-        let expected_unix = package_artifact_file(tag, PackagePlatform::Unix);
-        if self.windows.file != expected_windows {
+        let expected = package_archive_file(tag);
+        if self.file != expected {
             return Err(invalid(format!(
-                "version {version}: windows file must be {expected_windows}"
+                "version {version}: file must be {expected}"
             )));
         }
-        if self.unix.file != expected_unix {
-            return Err(invalid(format!(
-                "version {version}: unix file must be {expected_unix}"
-            )));
-        }
-        self.windows.check(version)?;
-        self.unix.check(version)?;
-        Ok(())
-    }
-}
-
-impl PackageArtifact {
-    fn check(&self, version: &str) -> Result<(), PackageIndexError> {
         parse_checksum(&self.checksum)
             .map_err(|message| invalid(format!("version {version}: {message}")))?;
         Ok(())
@@ -228,11 +204,10 @@ mod tests {
     const CHECKSUM: &str =
         "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn index(version: &str, file_windows: &str, file_unix: &str) -> String {
+    fn index(version: &str, file: &str) -> String {
         format!(
             r#"{{"schema":1,"latest":"{version}","versions":{{"{version}":{{
-                "windows":{{"file":"{file_windows}","checksum":"{CHECKSUM}"}},
-                "unix":{{"file":"{file_unix}","checksum":"{CHECKSUM}"}}
+                "file":"{file}","checksum":"{CHECKSUM}"
             }}}}}}"#
         )
     }
@@ -244,32 +219,29 @@ mod tests {
             "https://metro.nekomakura.space/v1/package/index"
         );
         assert_eq!(
-            official_package_artifact_url("0.3.0", PackagePlatform::Windows).unwrap(),
-            "https://metro.nekomakura.space/v1/package/v0-3-0.exe"
+            official_package_archive_url("0.3.0").unwrap(),
+            "https://metro.nekomakura.space/v1/package/v0-3-0.tar.gz"
         );
         assert_eq!(
-            official_package_artifact_url("0.3.0", PackagePlatform::Unix).unwrap(),
-            "https://metro.nekomakura.space/v1/package/v0-3-0"
+            official_package_archive_url("1.2.3-rc.1").unwrap(),
+            "https://metro.nekomakura.space/v1/package/v1-2-3-rc-1.tar.gz"
         );
+        assert!(official_package_archive_url("v0.3.0").is_err());
+        assert!(official_package_archive_url("0.3").is_err());
         assert_eq!(
-            official_package_artifact_url("1.2.3-rc.1", PackagePlatform::Unix).unwrap(),
-            "https://metro.nekomakura.space/v1/package/v1-2-3-rc-1"
+            PackagePlatform::Windows.archive_entry(),
+            "windows-x86_64/metro.exe"
         );
-        assert!(official_package_artifact_url("v0.3.0", PackagePlatform::Unix).is_err());
-        assert!(official_package_artifact_url("0.3", PackagePlatform::Unix).is_err());
+        assert_eq!(PackagePlatform::Unix.archive_entry(), "linux-x86_64/metro");
     }
 
     #[test]
     fn validates_package_index() {
-        let parsed =
-            PackageIndex::parse(index("0.3.0", "v0-3-0.exe", "v0-3-0").as_bytes()).unwrap();
+        let parsed = PackageIndex::parse(index("0.3.0", "v0-3-0.tar.gz").as_bytes()).unwrap();
         assert_eq!(parsed.latest_version(), Some("0.3.0"));
         assert_eq!(
-            parsed
-                .latest_artifact_url(PackagePlatform::Windows)
-                .unwrap()
-                .as_deref(),
-            Some("https://metro.nekomakura.space/v1/package/v0-3-0.exe")
+            parsed.latest_archive_url().unwrap().as_deref(),
+            Some("https://metro.nekomakura.space/v1/package/v0-3-0.tar.gz")
         );
         assert!(parsed.version("0.3.0").is_some());
         assert!(parsed.version("9.9.9").is_none());
@@ -277,13 +249,10 @@ mod tests {
         // Empty index (the site uses `null` until the first release).
         let empty = PackageIndex::parse(br#"{"schema":1,"latest":null,"versions":{}}"#).unwrap();
         assert_eq!(empty.latest_version(), None);
-        assert_eq!(
-            empty.latest_artifact_url(PackagePlatform::Unix).unwrap(),
-            None
-        );
+        assert_eq!(empty.latest_archive_url().unwrap(), None);
         // `latest` must be a string as soon as a version exists.
-        let null_with_versions = index("0.3.0", "v0-3-0.exe", "v0-3-0")
-            .replace("\"latest\":\"0.3.0\"", "\"latest\":null");
+        let null_with_versions =
+            index("0.3.0", "v0-3-0.tar.gz").replace("\"latest\":\"0.3.0\"", "\"latest\":null");
         assert!(PackageIndex::parse(null_with_versions.as_bytes()).is_err());
         // `latest` must be null only when `versions` is empty.
         assert!(PackageIndex::parse(br#"{"schema":1,"latest":"0.3.0","versions":{}}"#).is_err());
@@ -292,19 +261,18 @@ mod tests {
         assert!(PackageIndex::parse(br#"{"schema":2,"latest":"0.3.0","versions":{}}"#).is_err());
         // latest missing from versions
         assert!(PackageIndex::parse(
-            br#"{"schema":1,"latest":"0.3.0","versions":{"0.2.0":{"windows":{"file":"v0-2-0.exe","checksum":"blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"unix":{"file":"v0-2-0","checksum":"blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}"#
+            br#"{"schema":1,"latest":"0.3.0","versions":{"0.2.0":{"file":"v0-2-0.tar.gz","checksum":"blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#
         )
         .is_err());
-        // wrong file names
-        assert!(PackageIndex::parse(index("0.3.0", "metro.exe", "v0-3-0").as_bytes()).is_err());
-        assert!(
-            PackageIndex::parse(index("0.3.0", "v0-3-0.exe", "v0-3-0.bin").as_bytes()).is_err()
-        );
+        // wrong file names: the archive is always `<tag>.tar.gz`
+        assert!(PackageIndex::parse(index("0.3.0", "v0-3-0").as_bytes()).is_err());
+        assert!(PackageIndex::parse(index("0.3.0", "v0-3-0.exe").as_bytes()).is_err());
+        assert!(PackageIndex::parse(index("0.3.0", "metro.tar.gz").as_bytes()).is_err());
         // non-canonical version
-        assert!(PackageIndex::parse(index("v0.3.0", "v0-3-0.exe", "v0-3-0").as_bytes()).is_err());
+        assert!(PackageIndex::parse(index("v0.3.0", "v0-3-0.tar.gz").as_bytes()).is_err());
         // bad checksum
         assert!(PackageIndex::parse(
-            br#"{"schema":1,"latest":"0.3.0","versions":{"0.3.0":{"windows":{"file":"v0-3-0.exe","checksum":"sha256:00"},"unix":{"file":"v0-3-0","checksum":"blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}"#
+            br#"{"schema":1,"latest":"0.3.0","versions":{"0.3.0":{"file":"v0-3-0.tar.gz","checksum":"sha256:00"}}}"#
         )
         .is_err());
         // unknown fields

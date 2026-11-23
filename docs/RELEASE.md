@@ -153,3 +153,33 @@ npm publish --access public
     （`network addon fetch is disabled ...`）
 - 結果: **ARM64 release gate green**
 
+## 配布アーカイブ（2026-11-24）
+
+公式配布は **1 版 = 1 つの `.tar.gz`** に統一した。Windows と Linux の
+バイナリを同じアーカイブに同梱する。
+
+```text
+v0-3-0.tar.gz
+├── windows-x86_64/metro.exe
+└── linux-x86_64/metro        # 0755
+```
+
+- URL: `https://metro.nekomakura.space/v1/package/<tag>.tar.gz`
+- index: `https://metro.nekomakura.space/v1/package/index`
+  （`versions.<ver> = { file, checksum }`）
+- checksum は `.tar.gz` 全体の BLAKE3。展開後のバイナリではない。
+- 旧 `/<tag>.exe` / `/<tag>` は提供しない。
+
+作成例:
+
+```sh
+mkdir -p stage/windows-x86_64 stage/linux-x86_64
+cp target/x86_64-pc-windows-gnu/release/metro.exe stage/windows-x86_64/metro.exe
+cp target/release/metro stage/linux-x86_64/metro
+chmod 755 stage/linux-x86_64/metro
+tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+    -czf v0-3-0.tar.gz -C stage windows-x86_64 linux-x86_64
+b3sum v0-3-0.tar.gz
+```
+
+公開順序・ヘッダ・受け入れ条件は `docs/OFFICIAL-SITE.md` §12 を参照。

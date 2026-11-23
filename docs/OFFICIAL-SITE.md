@@ -1,6 +1,6 @@
 # metro.nekomakura.space 公式サイト構成（実装引継ぎ）
 
-- 版: 1.2
+- 版: 1.3
 - 状態: **起案（2026-11-22）**。クライアント側の契約は実装済み、サイト側の実装・配信基盤は未決
 - 目的: `metro.nekomakura.space` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 関連: `docs/PACKAGE.md` §11.6、`docs/OFFICIAL-TRUST.md`、`docs/ADDON-V2.md`、`crates/metro-core/src/addon_index.rs`、`crates/metro-core/src/package_index.rs`
@@ -345,6 +345,9 @@ addon の archive を name ごとのディレクトリへ移し、metro 本体�
 
 ### 10.2 サイト配置（新）
 
+> **2026-11-24 改訂:** `package/` 配下は §12 の単一 `.tar.gz` に変更。
+> 以下の `v0-3-0.exe` / `v0-3-0` は v1.1 時点の記録。
+
 ```text
 www/
 └── v1/
@@ -364,6 +367,9 @@ www/
 ```
 
 ### 10.3 `/v1/package/index`（metro 本体）
+
+> **2026-11-24 改訂:** 配布物は §12 の単一 `.tar.gz`。`windows` / `unix` の
+> 分割は廃止し、`versions.<ver>` は `file` + `checksum` だけになる（§12.3）。
 
 > **2026-11-23 追記:** 空 index では `latest` を `null` にする（§11）。
 > 1 版でも存在する場合は文字列で、`versions` に含まれる必要がある。
@@ -400,7 +406,8 @@ metro 本体の index / latest はこの 1 枚だけ。addon の index は含め
 - `latest` 用の別名ファイルは作らない（latest は index で解決する）
 
 実装: `crates/metro-core/src/package_index.rs`
-（`official_package_index_url()` / `official_package_artifact_url()` / `PackageIndex`）。
+（`official_package_index_url()` / `official_package_archive_url()` / `PackageIndex`。
+v1.3 で `official_package_artifact_url` は `official_package_archive_url` に統合）。
 
 ### 10.4 metro 本体の公開順序
 
@@ -413,6 +420,8 @@ metro 本体の index / latest はこの 1 枚だけ。addon の index は含め
 ロールバックは index の `latest` を戻すだけ（アーティファクトは消さない）。
 
 ### 10.5 配信ヘッダ（metro 本体）
+
+> **2026-11-24 改訂:** 現行は §12.5（`.tar.gz` を `application/gzip`）を使う。
 
 | パス | Cache-Control（案） | Content-Type |
 |---|---|---|
@@ -452,7 +461,8 @@ metro 本体の index / latest はこの 1 枚だけ。addon の index は含め
 
 - `latest` は `Option<String>`
 - `latest_version() -> Option<&str>`
-- `latest_artifact_url(platform) -> Result<Option<String>, _>` は空 index で `None`
+- `latest_archive_url() -> Result<Option<String>, _>` は空 index で `None`
+  （v1.3 で platform 引数を廃止し、単一 `.tar.gz` を返す）
 
 サイト側:
 
@@ -460,9 +470,124 @@ metro 本体の index / latest はこの 1 枚だけ。addon の index は含め
 - 最初の 1 版を公開した時点で `latest` を文字列にし、以後は「非空 + 文字列」を守る。
 - ロールバックで全版を消す場合だけ空 index に戻す。
 
+## 12. 単一 tar.gz への移行（v1.3 / 2026-11-24）
+
+metro 本体は **1 版 = 1 つの `.tar.gz`** で配布する。Windows と Linux の
+バイナリを同じアーカイブに同梱する。
+
+### 12.1 URL
+
+```text
+https://metro.nekomakura.space/v1/package/index
+https://metro.nekomakura.space/v1/package/<tag>.tar.gz
+```
+
+例: `https://metro.nekomakura.space/v1/package/v0-3-0.tar.gz`
+
+- `<tag>` は addon と同じ `version_tag`（`0.3.0` → `v0-3-0`）。
+- `latest` 用の別名ファイルは作らない（index の `latest` で解決）。
+- 旧 `/<tag>.exe` と `/<tag>` は **提供しない**（404）。
+
+### 12.2 アーカイブの中身
+
+```text
+windows-x86_64/metro.exe
+linux-x86_64/metro
+```
+
+- 上記 2 エントリが契約。`LICENSE` / `README.md` などを追加してもよい。
+- `linux-x86_64/metro` は **実行ビット（0755）** を付ける。tar はモードを保持する。
+- トップレベルに版ディレクトリは置かない（展開先は利用者が決める）。
+
+### 12.3 `/v1/package/index` schema（v1.3）
+
+```json
+{
+  "schema": 1,
+  "latest": "0.3.0",
+  "versions": {
+    "0.3.0": {
+      "file": "v0-3-0.tar.gz",
+      "checksum": "blake3:<64 lowercase hex>"
+    }
+  }
+}
+```
+
+- `schema == 1`、未知フィールド拒否。
+- `latest` は空 index では `null`（§11）、非空では canonical semver かつ
+  `versions` に存在。
+- `versions` の key は canonical semver。
+- `file` は **`<tag>.tar.gz` と完全一致**（裸のファイル名）。
+- `checksum` は **`.tar.gz` 全体**（展開後のバイナリではない）の
+  `blake3:` + 小文字 hex 64 文字。
+
+`schema` は 1 のまま。旧 2 アーティファクト形式（`windows` / `unix`）は
+実データを公開していないため、単一アーカイブ形式を schema 1 として確定する。
+
+クライアント API（`crates/metro-core/src/package_index.rs`）:
+
+- `official_package_archive_url(version)` → `<base>/<tag>.tar.gz`
+- `PackagePlatform::archive_entry()` → アーカイブ内のパス
+  （`windows-x86_64/metro.exe` / `linux-x86_64/metro`）
+- `PackageIndex::latest_archive_url()` → 空 index で `None`
+
+### 12.4 公開手順
+
+```sh
+# 1. 2 つのバイナリを配置
+mkdir -p stage/windows-x86_64 stage/linux-x86_64
+cp metro.exe stage/windows-x86_64/metro.exe
+cp metro     stage/linux-x86_64/metro
+chmod 755    stage/linux-x86_64/metro
+
+# 2. 単一アーカイブ化（再現性のためメタデータを固定する例）
+tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner     -czf v0-3-0.tar.gz -C stage windows-x86_64 linux-x86_64
+
+# 3. checksum
+b3sum v0-3-0.tar.gz
+```
+
+1. アーカイブをアップロードする（同名の上書き禁止）。
+2. `/v1/package/index` の `versions` に `file` と `checksum` を追加し、
+   `latest` を更新する。
+3. 公開順序は **アーカイブ → index**。
+4. ロールバックは index の `latest` を戻す（アーカイブは消さない）。
+
+### 12.5 配信ヘッダ
+
+| パス | Cache-Control | Content-Type |
+|---|---|---|
+| `/v1/package/<tag>.tar.gz` | `public, max-age=31536000, immutable` | `application/gzip` |
+| `/v1/package/index` | `public, max-age=60` | `application/json` |
+
+- **`Content-Encoding` を付けない**。`.tar.gz` を gzip 転送すると checksum が
+  配信 bytes と一致しなくなる（CDN の自動圧縮も無効にする）。
+- `Content-Length` を正しく返す。redirect を返さない。
+
+### 12.6 ランディングページ
+
+- Download は **1 つ**にする。`/v1/package/index` の `latest` から
+  `<tag>.tar.gz` を引いてダウンロードさせる。
+- 現在の「Windows `.exe` / Linux `.tar.gz`」の 2 択メニューは廃止する。
+- 案内文の例:
+  - Windows: 展開して `windows-x86_64\metro.exe`
+  - Linux: 展開して `linux-x86_64/metro`（実行ビット付き）
+
+### 12.7 受け入れ条件（追加分）
+
+- `tar -tzf v0-3-0.tar.gz` に `windows-x86_64/metro.exe` と
+  `linux-x86_64/metro` が含まれる。
+- `tar -tvzf` で `linux-x86_64/metro` のモードが `-rwxr-xr-x`。
+- `/v1/package/index` の `file` が実ファイル名と一致し、`checksum` が
+  `.tar.gz` の BLAKE3 と一致する。
+- 旧 `/<tag>.exe` と `/<tag>` は 404。
+
 ## 変更履歴
 
 - 2026-11-22: v1.0 初版。クライアント側の固定契約、サイト配置案、公開手順、未決事項を整理。
 - 2026-11-22: v1.1 §10 に addon URL の name ディレクトリ化、`/v1/package/` の
   metro 本体配布、`/v1/package/index` schema と公開順序を追記。
 - 2026-11-23: v1.2 §11 に空の package index（`latest: null`）の規則を追記。
+- 2026-11-24: v1.3 §12 に単一 `.tar.gz` 配布（windows-x86_64 / linux-x86_64 同梱）と
+  index schema の変更を追記。
