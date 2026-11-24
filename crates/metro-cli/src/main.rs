@@ -1421,6 +1421,12 @@ impl MethodHandler for AddonPermissions<'_> {
             let allowed = if method == "worktree.read" {
                 self.worktree_read
             } else if method.starts_with("repo.") {
+                if matches!(method, "repo.blob" | "repo.diff_page") {
+                    return Err(MethodError::new(
+                        "METHOD_NOT_FOUND",
+                        format!("{method} requires addon api = 2"),
+                    ));
+                }
                 self.repo_read
             } else {
                 false

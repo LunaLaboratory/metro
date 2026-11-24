@@ -26,6 +26,10 @@ use crate::worktree;
 const MAX_RESULT_BYTES: usize = 1024 * 1024;
 /// `repo.diff` body limit before the JSON envelope is added.
 const MAX_DIFF_BYTES: usize = 700 * 1024;
+/// Upper bound on a full diff retained for `repo.diff_page` (M-4).
+const MAX_DIFF_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_DIFF_PAGE_BYTES: u64 = 64 * 1024;
+const MAX_DIFF_PAGE_BYTES: u64 = 512 * 1024;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
 const DEFAULT_READ_BYTES: u64 = 65_536;
@@ -106,8 +110,10 @@ impl<'a> AddonApi<'a> {
             "repo.head"
                 | "repo.log"
                 | "repo.show"
+                | "repo.blob"
                 | "repo.status"
                 | "repo.diff"
+                | "repo.diff_page"
                 | "repo.tags"
                 | "repo.lines"
                 | "worktree.read"
@@ -123,8 +129,10 @@ impl<'a> AddonApi<'a> {
             "repo.head" => self.repo_head(map)?,
             "repo.log" => self.repo_log(map)?,
             "repo.show" => self.repo_show(map)?,
+            "repo.blob" => self.repo_blob(map)?,
             "repo.status" => self.repo_status(map)?,
             "repo.diff" => self.repo_diff(map)?,
+            "repo.diff_page" => self.repo_diff_page(map)?,
             "repo.tags" => self.repo_tags(map)?,
             "repo.lines" => self.repo_lines(map)?,
             "worktree.read" => self.worktree_read(map)?,
@@ -234,6 +242,60 @@ impl<'a> AddonApi<'a> {
         Ok(commit_json(&commit, id))
     }
 
+    // ------------------------------------------------------------ repo.blob
+
+    /// Read a file at a commit (v2, M-3), with the same paging as
+    /// `worktree.read`.
+    fn repo_blob(&mut self, params: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_fields(params, &["revision", "path", "offset", "max_bytes"])?;
+        let revision = required_string(params, "revision")?;
+        let raw_path = required_string(params, "path")?;
+        let id = self.resolve_commit(revision)?;
+        let commit = self.load_commit(id)?;
+        let normalized = worktree::normalize_relative(raw_path).map_err(map_core)?;
+        if normalized.is_empty() {
+            return Err(ApiError::invalid_params(
+                "`path` must name a file inside the tree.",
+            ));
+        }
+        let entries = self.repo.tree_entries(commit.tree()).map_err(map_core)?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.path == normalized)
+            .ok_or_else(|| ApiError::not_found("The requested path was not found."))?;
+        let bytes = self.repo.blob_bytes(entry.blob_id).map_err(map_core)?;
+        let total = bytes.len() as u64;
+        let offset = opt_u64(params, "offset")?.unwrap_or(0);
+        let max_bytes = match opt_u64(params, "max_bytes")? {
+            None => DEFAULT_READ_BYTES,
+            Some(value) if (1..=MAX_READ_BYTES).contains(&value) => value,
+            Some(_) => {
+                return Err(ApiError::invalid_params(format!(
+                    "`max_bytes` must be between 1 and {MAX_READ_BYTES}."
+                )))
+            }
+        };
+        if offset > total {
+            return Err(ApiError::invalid_params(
+                "`offset` must not be greater than the blob size.",
+            ));
+        }
+        let wanted = max_bytes.min(total - offset) as usize;
+        let start = offset as usize;
+        let data = &bytes[start..start + wanted];
+        let truncated = offset + (wanted as u64) < total;
+        Ok(json!({
+            "revision": id.to_string(),
+            "path": normalized,
+            "blob": entry.blob_id.to_string(),
+            "offset": offset,
+            "data": base64_encode(data),
+            "bytes_read": wanted,
+            "total_bytes": total,
+            "truncated": truncated,
+        }))
+    }
+
     // ---------------------------------------------------------- repo.status
 
     fn repo_status(&mut self, params: &Map<String, Value>) -> Result<Value, ApiError> {
@@ -291,31 +353,97 @@ impl<'a> AddonApi<'a> {
 
     fn repo_diff(&mut self, params: &Map<String, Value>) -> Result<Value, ApiError> {
         check_fields(params, &["base", "target", "path", "context"])?;
-        let base = opt_string(params, "base")?.unwrap_or("HEAD");
-        let target = match opt_string(params, "target")? {
-            None => "worktree",
-            Some("index") => "index",
-            Some("worktree") => "worktree",
-            Some(_) => {
-                return Err(ApiError::invalid_params(
-                    "`target` must be \"index\" or \"worktree\".",
-                ))
-            }
-        };
-        let context = context_param(params)?;
-        let path_filter = match opt_string(params, "path")? {
-            Some(raw) => {
-                let normalized = worktree::normalize_relative(raw).map_err(map_core)?;
-                if normalized.is_empty() {
-                    return Err(ApiError::invalid_params(
-                        "`path` must name a file inside the worktree.",
-                    ));
-                }
-                Some(normalized)
-            }
-            None => None,
-        };
+        let (base, target, context, path_filter) = diff_params(params)?;
+        let diff = self.build_diff(
+            &base,
+            target,
+            context,
+            path_filter.as_deref(),
+            MAX_DIFF_BYTES,
+        )?;
+        Ok(json!({ "format": "unified", "diff": diff }))
+    }
 
+    /// Paged unified diff (v2, M-4).
+    ///
+    /// The first call builds and snapshots the diff; later calls slice the
+    /// snapshot by byte offset. `repo.diff` keeps its 700 KiB hard limit.
+    fn repo_diff_page(&mut self, params: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_fields(
+            params,
+            &["base", "target", "path", "context", "max_bytes", "cursor"],
+        )?;
+        let max_bytes = match opt_u64(params, "max_bytes")? {
+            None => DEFAULT_DIFF_PAGE_BYTES as usize,
+            Some(value) if (1..=MAX_DIFF_PAGE_BYTES).contains(&value) => value as usize,
+            Some(_) => {
+                return Err(ApiError::invalid_params(format!(
+                    "`max_bytes` must be between 1 and {MAX_DIFF_PAGE_BYTES}."
+                )))
+            }
+        };
+        let cursor = cursor_param(params)?;
+        let (token, offset) = match cursor {
+            Some(raw) => {
+                let (token, offset) = parse_cursor(raw, "diff")?;
+                let generation = status_generation(self.repo)?;
+                match self.snapshots.get(&token) {
+                    Some(Snapshot::Diff(snapshot)) if snapshot.generation == generation => {}
+                    _ => return Err(ApiError::stale_cursor()),
+                }
+                (token, offset)
+            }
+            None => {
+                let (base, target, context, path_filter) = diff_params(params)?;
+                let text = self.build_diff(
+                    &base,
+                    target,
+                    context,
+                    path_filter.as_deref(),
+                    MAX_DIFF_TOTAL_BYTES,
+                )?;
+                let generation = status_generation(self.repo)?;
+                (
+                    self.insert_snapshot(Snapshot::Diff(DiffSnapshot { generation, text })),
+                    0,
+                )
+            }
+        };
+        let text = match self.snapshots.get(&token) {
+            Some(Snapshot::Diff(snapshot)) => snapshot.text.as_str(),
+            _ => return Err(ApiError::stale_cursor()),
+        };
+        if offset > text.len() {
+            return Err(ApiError::stale_cursor());
+        }
+        let mut end = offset.saturating_add(max_bytes).min(text.len());
+        while end > offset && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let chunk = &text[offset..end];
+        let truncated = end < text.len();
+        let next_cursor = if truncated {
+            Some(make_cursor("diff", &token, end))
+        } else {
+            None
+        };
+        Ok(json!({
+            "format": "unified",
+            "diff": chunk,
+            "bytes": chunk.len(),
+            "truncated": truncated,
+            "next_cursor": next_cursor,
+        }))
+    }
+
+    fn build_diff(
+        &self,
+        base: &str,
+        target: &'static str,
+        context: usize,
+        path_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<String, ApiError> {
         let base_id = self.resolve_commit(base)?;
         let base_commit = self.load_commit(base_id)?;
         let base_entries = self
@@ -353,7 +481,7 @@ impl<'a> AddonApi<'a> {
             _ => {}
         }
 
-        if let Some(filter) = &path_filter {
+        if let Some(filter) = path_filter {
             let present = base_map.contains_key(filter)
                 || index_map
                     .as_ref()
@@ -368,7 +496,7 @@ impl<'a> AddonApi<'a> {
 
         let mut diff = String::new();
         for path in paths {
-            if let Some(filter) = &path_filter {
+            if let Some(filter) = path_filter {
                 if path != filter {
                     continue;
                 }
@@ -420,14 +548,13 @@ impl<'a> AddonApi<'a> {
                     ))
                 }
             }
-            if diff.len() > MAX_DIFF_BYTES {
+            if diff.len() > limit {
                 return Err(ApiError::resource_exhausted(
                     "The diff exceeds the MetroAPI size limit.",
                 ));
             }
         }
-
-        Ok(json!({ "format": "unified", "diff": diff }))
+        Ok(diff)
     }
 
     // ------------------------------------------------------------ repo.tags
@@ -749,6 +876,12 @@ enum Snapshot {
     Tags(Vec<TagItem>),
     Lines(Vec<LineItem>),
     Status(StatusSnapshot),
+    Diff(DiffSnapshot),
+}
+
+struct DiffSnapshot {
+    generation: String,
+    text: String,
 }
 
 struct LogSnapshot {
@@ -927,6 +1060,36 @@ fn zero_to_none(id: ObjectId) -> Option<String> {
     } else {
         Some(id.to_string())
     }
+}
+
+fn diff_params(
+    params: &Map<String, Value>,
+) -> Result<(String, &'static str, usize, Option<String>), ApiError> {
+    let base = opt_string(params, "base")?.unwrap_or("HEAD").to_owned();
+    let target = match opt_string(params, "target")? {
+        None => "worktree",
+        Some("index") => "index",
+        Some("worktree") => "worktree",
+        Some(_) => {
+            return Err(ApiError::invalid_params(
+                "`target` must be \"index\" or \"worktree\".",
+            ))
+        }
+    };
+    let context = context_param(params)?;
+    let path_filter = match opt_string(params, "path")? {
+        Some(raw) => {
+            let normalized = worktree::normalize_relative(raw).map_err(map_core)?;
+            if normalized.is_empty() {
+                return Err(ApiError::invalid_params(
+                    "`path` must name a file inside the worktree.",
+                ));
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    Ok((base, target, context, path_filter))
 }
 
 // ---------------------------------------------------------------- cursors
@@ -1857,6 +2020,127 @@ mod tests {
         assert_eq!(
             error_code(call(&mut api, "repo.log", json!({"limit": 1}))),
             "RESOURCE_EXHAUSTED"
+        );
+    }
+
+    #[test]
+    fn repo_blob_reads_a_commit_path_with_paging() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "hello\n");
+        write(&dir, "big.txt", "0123456789");
+        let commit = commit_all(&repo, "base");
+        let mut api = AddonApi::new(&repo);
+
+        let value = call(
+            &mut api,
+            "repo.blob",
+            json!({"revision": "HEAD", "path": "a.txt"}),
+        )
+        .unwrap();
+        assert_eq!(value["revision"], json!(commit.to_string()));
+        assert_eq!(value["path"], json!("a.txt"));
+        assert_eq!(value["total_bytes"], json!(6));
+        assert_eq!(value["truncated"], json!(false));
+        assert_eq!(base64_decode(value["data"].as_str().unwrap()), b"hello\n");
+
+        let page = call(
+            &mut api,
+            "repo.blob",
+            json!({"revision": "HEAD", "path": "big.txt", "offset": 3, "max_bytes": 4}),
+        )
+        .unwrap();
+        assert_eq!(base64_decode(page["data"].as_str().unwrap()), b"3456");
+        assert_eq!(page["bytes_read"], json!(4));
+        assert_eq!(page["truncated"], json!(true));
+
+        // The path is resolved in the requested tree, not the worktree.
+        write(&dir, "later.txt", "later\n");
+        assert_eq!(
+            error_code(call(
+                &mut api,
+                "repo.blob",
+                json!({"revision": "HEAD", "path": "later.txt"})
+            )),
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            error_code(call(
+                &mut api,
+                "repo.blob",
+                json!({"revision": "HEAD", "path": "../a.txt"})
+            )),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            error_code(call(
+                &mut api,
+                "repo.blob",
+                json!({"revision": "nope", "path": "a.txt"})
+            )),
+            "NOT_FOUND"
+        );
+    }
+
+    #[test]
+    fn repo_diff_page_paginates_and_concatenates() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\ntwo\nthree\n");
+        write(&dir, "b.txt", "b\n");
+        commit_all(&repo, "base");
+        write(&dir, "a.txt", "one\nTWO\nthree\n");
+        write(&dir, "b.txt", "B\n");
+
+        let mut api = AddonApi::new(&repo);
+        let full = call(&mut api, "repo.diff", json!({})).unwrap();
+        let full = full["diff"].as_str().unwrap().to_owned();
+        assert!(!full.is_empty());
+
+        let mut api = AddonApi::new(&repo);
+        let mut text = String::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let params = match &cursor {
+                Some(value) => json!({"max_bytes": 16, "cursor": value}),
+                None => json!({"max_bytes": 16}),
+            };
+            let page = call(&mut api, "repo.diff_page", params).unwrap();
+            text.push_str(page["diff"].as_str().unwrap());
+            pages += 1;
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+            assert!(pages < 100, "diff_page did not terminate");
+        }
+        assert!(pages > 1, "a 16-byte page should split the diff");
+        assert_eq!(text, full);
+
+        assert_eq!(
+            error_code(call(&mut api, "repo.diff_page", json!({"max_bytes": 0}))),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            error_code(call(
+                &mut api,
+                "repo.diff_page",
+                json!({"max_bytes": MAX_DIFF_PAGE_BYTES + 1})
+            )),
+            "INVALID_PARAMS"
+        );
+
+        // A status cursor is not a diff cursor.
+        let status = call(&mut api, "repo.status", json!({"limit": 1})).unwrap();
+        let status_cursor = status["next_cursor"].as_str().unwrap();
+        assert_eq!(
+            error_code(call(
+                &mut api,
+                "repo.diff_page",
+                json!({"cursor": status_cursor})
+            )),
+            "INVALID_PARAMS"
         );
     }
 }

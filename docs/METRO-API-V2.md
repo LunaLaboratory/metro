@@ -1,6 +1,6 @@
 # MetroAPI v2 仕様（write / capability）
 
-- 版: 1.1
+- 版: 1.2
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `METRO-API.md`（v1、凍結）、`TIMETABLE.md`（v0.1）、`ADDON-V2.md`、`VRW-API.md`
@@ -282,7 +282,72 @@ MetroAPI v2 は v1 の error に加えて次を返す。
 |---|---|
 | `APPLY_CONFLICT`（既存） | index の基準が ref とずれている場合も返す。ユーザーは `metro fsck --rebuild-index` が必要 |
 
+## 11. v2 read additions（v1.2 / 2026-11-25）
+
+v1 の read 契約は凍結したまま、`addon.api = 2` に次の read を追加する（M-3 / M-4）。
+v1 の addon が呼ぶと `METHOD_NOT_FOUND` になる。
+
+### 11.1 `repo.blob`
+
+```json
+{"revision":"HEAD","path":"src/a.txt","offset":0,"max_bytes":65536}
+```
+
+| field | 型 | 必須 | 意味 |
+|---|---|---|---|
+| `revision` | string | はい | `HEAD` / full commit id / tag / line |
+| `path` | string | はい | その revision の tree 内の相対 path |
+| `offset` | number | いいえ | 読み始め（既定 0） |
+| `max_bytes` | number | いいえ | 1〜716800（既定 65536） |
+
+result:
+
+```json
+{
+  "revision": "b3:...",
+  "path": "src/a.txt",
+  "blob": "b3:...",
+  "offset": 0,
+  "data": "aGVsbG8K",
+  "bytes_read": 6,
+  "total_bytes": 6,
+  "truncated": false
+}
+```
+
+- `data` は base64。`worktree.read` と同じ paging 規則。
+- path は **revision の tree** で解決する（worktree ではない）。
+- 存在しない path / 未知の revision は `NOT_FOUND`。
+
+### 11.2 `repo.diff_page`
+
+```json
+{"base":"HEAD","target":"worktree","max_bytes":65536,"cursor":null}
+```
+
+- `base` / `target` / `path` / `context` は `repo.diff` と同じ。
+- `max_bytes` は 1〜524288（既定 65536）。
+- `cursor` は opaque。前ページの `next_cursor` を渡す。
+
+result:
+
+```json
+{
+  "format": "unified",
+  "diff": "...",
+  "bytes": 65536,
+  "truncated": true,
+  "next_cursor": "m1.diff.<token>.<offset>"
+}
+```
+
+- 最初の呼び出しで diff 全体を snapshot し、以降は byte offset で切り出す。
+- snapshot の上限は 8 MiB。超える場合は `RESOURCE_EXHAUSTED`。
+- ref / index が変わると `STALE_CURSOR`。
+- `repo.diff` の 700 KiB 上限と意味は変えない。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-25: v1.1 §10 に `repo.apply` の単一トランザクション化（M-20 / M-23）を追記。
+- 2026-11-25: v1.2 §11 に `repo.blob` / `repo.diff_page` を追記。
