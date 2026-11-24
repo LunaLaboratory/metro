@@ -272,6 +272,9 @@ MetroAPI v2 は v1 の error に加えて次を返す。
   1 回だけ書く。
 - 失敗時の `index.next` は recovery が「ref と一致しない next」として破棄する
   （index は保持される）。
+- marker は `base_head` / `commit_id` / `index_digest` を記録する（M-26）。
+  `applying` の marker がある間は同一 line の変更系を `APPLY_CONFLICT` で拒否し、
+  `metro addon apply --list` と `--rollback` で復旧する（M-25）。
 
 追加のエラー:
 

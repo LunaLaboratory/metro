@@ -1701,6 +1701,14 @@ impl Repository {
         Ok(())
     }
 
+    /// Refuse mutations while a crashed addon apply is unresolved (M-25).
+    fn ensure_apply_ready(&self) -> Result<(), CoreError> {
+        match crate::addon_apply::incomplete_apply(&self.metro_dir, self.line_id)? {
+            Some(txid) => Err(CoreError::ApplyIncomplete(txid)),
+            None => Ok(()),
+        }
+    }
+
     /// Run `f` in a line-locked VRW transaction at the current line.
     pub(crate) fn with_line_tx<T>(
         &self,
@@ -1709,7 +1717,10 @@ impl Repository {
         let mut outcome = None;
         self.vrw
             .transaction(Scope::Line(self.line_id), Actor::Core, |tx| {
-                outcome = Some(f(tx));
+                outcome = Some((|| {
+                    self.ensure_apply_ready()?;
+                    f(tx)
+                })());
                 Ok(())
             })?;
         outcome.unwrap_or_else(|| {
@@ -1747,7 +1758,10 @@ impl Repository {
         let mut outcome = None;
         self.vrw
             .transaction_repo_line(self.line_id, Actor::Core, |tx| {
-                outcome = Some(f(tx));
+                outcome = Some((|| {
+                    self.ensure_apply_ready()?;
+                    f(tx)
+                })());
                 Ok(())
             })?;
         outcome.unwrap_or_else(|| {
@@ -2525,14 +2539,17 @@ impl Repository {
         let mut outcome = None;
         self.vrw
             .transaction(Scope::Line(self.line_id), Actor::Core, |tx| {
-                outcome = Some(self.commit_with_tx(
-                    tx,
-                    message,
-                    extra_mounts,
-                    allow_empty,
-                    signer,
-                    remove_mounts,
-                ));
+                outcome = Some((|| {
+                    self.ensure_apply_ready()?;
+                    self.commit_with_tx(
+                        tx,
+                        message,
+                        extra_mounts,
+                        allow_empty,
+                        signer,
+                        remove_mounts,
+                    )
+                })());
                 Ok(())
             })?;
         outcome.unwrap_or_else(|| {
@@ -2584,6 +2601,37 @@ impl Repository {
         signer: Option<&[u8; 32]>,
         remove_mounts: &[String],
     ) -> Result<ObjectId, CoreError> {
+        self.commit_index_with_tx_hook(
+            tx,
+            index,
+            message,
+            extra_mounts,
+            allow_empty,
+            signer,
+            remove_mounts,
+            |_, _, _| Ok(()),
+        )
+    }
+
+    /// `commit_index_with_tx` plus a hook called after `index.next` is written
+    /// and before the ref is replaced.
+    ///
+    /// `repo.apply` records the commit id in its crash marker there (M-26).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_index_with_tx_hook<F>(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        index: Index,
+        message: &str,
+        extra_mounts: &[MountEntry],
+        allow_empty: bool,
+        signer: Option<&[u8; 32]>,
+        remove_mounts: &[String],
+        before_ref: F,
+    ) -> Result<ObjectId, CoreError>
+    where
+        F: FnOnce(&metro_vrw::Tx<'_>, ObjectId, &Index) -> Result<(), CoreError>,
+    {
         if message.trim().is_empty() {
             return Err(CoreError::EmptyCommitMessage);
         }
@@ -2683,6 +2731,8 @@ impl Repository {
         self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterIndexNextWrite)?;
+
+        before_ref(tx, commit_id, &next_index)?;
 
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::BeforeRefReplace)?;

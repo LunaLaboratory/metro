@@ -88,6 +88,7 @@ commands:
   addon grant <name> --capabilities <list>
   addon revoke <name> [--capability <name>]
   addon apply --rollback <txid>
+  addon apply --list [--json]
   addon list [--all] [--json]
   addon show <name>
   addon verify <name|file>
@@ -3214,11 +3215,13 @@ fn cmd_addon_revoke(global: &Global, args: &[String]) -> Result<u8, CliError> {
 
 fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut txid: Option<String> = None;
+    let mut list = false;
     let mut json = global.json;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--json" => json = true,
+            "--list" => list = true,
             "--rollback" => {
                 index += 1;
                 txid = Some(
@@ -3230,6 +3233,51 @@ fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
             value => return Err(usage(format!("unknown addon apply option: {value}"))),
         }
         index += 1;
+    }
+    if list {
+        if txid.is_some() {
+            return Err(usage("addon apply takes either --list or --rollback"));
+        }
+        let repo = global.open()?;
+        let entries = addon_apply::list(&repo)
+            .map_err(|error| CliError::Addon(format!("{}: {}", error.code, error.message)))?;
+        if json {
+            let items: Vec<String> = entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{{\"txid\":{},\"state\":{},\"line\":{},\"addon\":{},\"version\":{},\"created_ns\":{},\"commit\":{}}}",
+                        json_string(&entry.txid),
+                        json_string(&entry.state),
+                        json_string(&entry.line_id),
+                        json_string(&entry.addon_name),
+                        json_string(&entry.addon_version),
+                        entry.created_ns,
+                        entry
+                            .commit_id
+                            .as_deref()
+                            .map(json_string)
+                            .unwrap_or_else(|| "null".to_owned())
+                    )
+                })
+                .collect();
+            println!("{{\"applies\":[{}]}}", items.join(","));
+        } else if entries.is_empty() {
+            println!("no addon apply transactions");
+        } else {
+            for entry in &entries {
+                println!(
+                    "{} {} {}@{} line={} commit={}",
+                    entry.txid,
+                    entry.state,
+                    entry.addon_name,
+                    entry.addon_version,
+                    entry.line_id,
+                    entry.commit_id.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        return Ok(EXIT_OK);
     }
     let txid = txid.ok_or_else(|| usage("addon apply --rollback <txid>"))?;
     let repo = global.open()?;

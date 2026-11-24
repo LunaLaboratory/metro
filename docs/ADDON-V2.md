@@ -1,6 +1,6 @@
 # Addon manifest v2 / capability / grant 仕様（D32）
 
-- 版: 1.0
+- 版: 1.1
 
 - 状態: **A1 / A2 実装済み（2026-11-21）。A3 は実装済み・D31 official native の再承認待ち**
 - 関連: `VRW.md` §7、`VRW-API.md`、`OFFICIAL-TRUST.md`、`METRO-API-V2.md`、`PACKAGE.md`
@@ -201,6 +201,25 @@ metro addon apply --rollback <txid>
 - `repo.apply` の transaction id を指定して、退避した旧内容を戻す。
 - rollback は worktree のみ。index / ref は変更しない。
 - rollback も audit に記録する。
+
+#### 4.4.1 crash 後の判定と `--list`（v1.1 / 2026-11-25）
+
+```sh
+metro addon apply --list [--json]
+```
+
+- marker は `preparing` → `applying` → `applied` と進む。
+  - `preparing` は worktree 変更前。crash しても worktree は無傷。
+  - `applying` は worktree 変更後。crash 時は rollback が必要。
+- `applying` の marker が同一 line に残っている間、`add` / `commit` /
+  `checkout` / `reset` / `merge` は `APPLY_CONFLICT` で拒否する（M-25）。
+  rollback と読み取りは許可する。
+- marker は `base_head` と、ref 更新直前に `commit_id` / `index_digest` を記録する。
+- rollback の判定（M-26）:
+  - `commit_id == ref.head` → commit は確定済み。worktree を戻さず `applied` にする。
+  - `base_head == ref.head` → ref は動いていない。安全に worktree を戻す。
+  - どちらでもない → `ROLLBACK_CONFLICT` で停止（推測で戻さない）。
+- `--list` は txid / state / line / addon / commit_id を新しい順に表示する。
 
 ---
 

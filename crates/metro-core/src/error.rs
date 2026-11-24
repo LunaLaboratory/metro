@@ -25,6 +25,11 @@ pub enum CoreError {
     /// Committing would silently revert the commits that moved the ref, so the
     /// operation stops until the user rebuilds the index explicitly.
     RebaseRequired(String),
+    /// An addon apply left an `applying` marker (crash or kill).
+    ///
+    /// Mutating operations on the same line are refused until the user rolls
+    /// it back explicitly.
+    ApplyIncomplete(String),
     AlreadyInitialized,
     NotInitialized,
     NoChanges,
@@ -112,6 +117,10 @@ impl std::fmt::Display for CoreError {
             Self::RebaseRequired(message) => write!(
                 f,
                 "index is out of date ({message}); run `metro fsck --rebuild-index` to discard staged changes and rebuild it"
+            ),
+            Self::ApplyIncomplete(txid) => write!(
+                f,
+                "an addon apply is incomplete (txid {txid}); run `metro addon apply --list`, then `metro addon apply --rollback {txid}`"
             ),
             Self::AlreadyInitialized => f.write_str("repository already initialized"),
             Self::NotInitialized => f.write_str("repository not initialized"),

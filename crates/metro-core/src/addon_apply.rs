@@ -59,6 +59,7 @@ const APPLY_DIR: &str = "addons/apply";
 const MARKER_FILE: &str = "marker.toml";
 const MARKER_VERSION: u32 = 1;
 
+const STATE_PREPARING: &str = "preparing";
 const STATE_APPLYING: &str = "applying";
 const STATE_APPLIED: &str = "applied";
 const STATE_FAILED: &str = "failed";
@@ -77,12 +78,6 @@ pub struct ApplyContext<'a> {
     pub addon_name: &'a str,
     pub addon_version: &'a str,
     pub addon_digest: &'a str,
-}
-
-/// Result of a successful `repo.apply`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ApplyResult {
-    pub value: Value,
 }
 
 /// Apply a v2 `repo.apply` request.
@@ -110,35 +105,66 @@ pub fn apply(ctx: &ApplyContext<'_>, params: &Value) -> Result<Value, ApiError> 
     let changed = changed_paths(&request.changes);
     let line = line_name(ctx.repo, ctx.line_id);
     let vrw = open_vrw(ctx.repo)?;
+    let base_head = line_repo.head().map_err(map_core)?;
 
-    // Marker + backup bytes first. `applying` is written before the first
-    // worktree write so a crash is always recoverable.
-    write_marker_and_backups(&vrw, ctx, &txid, &changed, &backups, STATE_APPLYING)?;
+    // Marker + backup bytes first. `preparing` is written before the apply
+    // transaction; the transaction switches it to `applying` before the first
+    // worktree write, so a crash is always recoverable.
+    write_marker_and_backups(
+        &vrw,
+        ctx,
+        &txid,
+        &changed,
+        &backups,
+        STATE_PREPARING,
+        base_head,
+    )?;
 
-    let outcome = apply_changes(ctx, &line_repo, &request, &changes, &backups, deadline);
+    let outcome = apply_changes(
+        ctx, &line_repo, &request, &changes, &backups, &txid, &changed, base_head, deadline,
+    );
 
     match outcome {
         Ok(commit) => {
-            let result = ApplyResult {
-                value: json!({
-                    "changed": changed,
-                    "staged": request.stage,
-                    "commit": commit,
-                    "line": line,
-                    "txid": txid,
-                }),
-            };
+            let commit_id = commit
+                .as_deref()
+                .and_then(|value| ObjectId::from_hex(value).ok());
             // The operation already happened; a marker update failure must not
-            // turn a successful apply into an error. A stale `applying` marker
-            // still supports rollback.
-            let _ = write_marker(&vrw, ctx, &txid, &changed, &backups, STATE_APPLIED);
+            // turn a successful apply into an error.
+            let _ = write_marker(
+                &vrw,
+                ctx,
+                &txid,
+                &changed,
+                &backups,
+                STATE_APPLIED,
+                base_head,
+                commit_id,
+                None,
+            );
             audit_apply(ctx.repo, "addon.apply", ctx, &txid);
-            Ok(result.value)
+            Ok(json!({
+                "changed": changed,
+                "staged": request.stage,
+                "commit": commit,
+                "line": line,
+                "txid": txid,
+            }))
         }
         Err(error) => {
             // Restore worktree bytes (best effort; the original error wins).
             let _ = restore_backups(&vrw, ctx.line_id, &backups);
-            let _ = write_marker(&vrw, ctx, &txid, &changed, &backups, STATE_FAILED);
+            let _ = write_marker(
+                &vrw,
+                ctx,
+                &txid,
+                &changed,
+                &backups,
+                STATE_FAILED,
+                base_head,
+                None,
+                None,
+            );
             audit_apply(ctx.repo, "addon.apply.failed", ctx, &txid);
             Err(error)
         }
@@ -159,30 +185,59 @@ pub fn rollback(repo: &Repository, txid: &str) -> Result<u64, ApiError> {
         return Ok(0);
     }
     let line = LineId::from_hex(&marker.line_id).map_err(|_| rollback_missing())?;
+    let ref_head = repo.head().map_err(map_core)?;
+    let base_head = marker
+        .base_head
+        .as_deref()
+        .and_then(|value| ObjectId::from_hex(value).ok());
+    let commit_id = marker
+        .commit_id
+        .as_deref()
+        .and_then(|value| ObjectId::from_hex(value).ok());
+
+    // M-26: if the commit landed before the crash, rolling the worktree back
+    // would delete committed content. Only restore when the ref still points
+    // at the base the apply started from.
+    let committed =
+        marker.state == STATE_APPLYING && !ref_head.is_zero() && commit_id == Some(ref_head);
+    if marker.state == STATE_APPLYING && !committed && base_head != Some(ref_head) {
+        return Err(api_error(
+            "ROLLBACK_CONFLICT",
+            "The ref moved after this apply; refusing to restore the worktree.",
+        ));
+    }
 
     let mut changes = Vec::new();
-    for record in marker.backups.iter().rev() {
-        // Re-resolve before restoring: a parent directory replaced by a
-        // symlink/reparse point after the apply must not be followed.
-        resolve_target(repo.root(), &record.path).map_err(|_| rollback_missing())?;
-        let path = RelPath::parse(&record.path).map_err(|_| rollback_missing())?;
-        if record.existed {
-            let file = record.file.as_deref().ok_or_else(rollback_missing)?;
-            let relative = RepoPath::parse(file).map_err(|_| rollback_missing())?;
-            let prefix = format!("{APPLY_DIR}/{txid}/backup/");
-            if !relative.as_str().starts_with(&prefix) {
-                return Err(rollback_missing());
+    if !committed {
+        for record in marker.backups.iter().rev() {
+            // Re-resolve before restoring: a parent directory replaced by a
+            // symlink/reparse point after the apply must not be followed.
+            resolve_target(repo.root(), &record.path).map_err(|_| rollback_missing())?;
+            let path = RelPath::parse(&record.path).map_err(|_| rollback_missing())?;
+            if record.existed {
+                let file = record.file.as_deref().ok_or_else(rollback_missing)?;
+                let relative = RepoPath::parse(file).map_err(|_| rollback_missing())?;
+                let prefix = format!("{APPLY_DIR}/{txid}/backup/");
+                if !relative.as_str().starts_with(&prefix) {
+                    return Err(rollback_missing());
+                }
+                let bytes = fs::read(repo.metro_dir().join(relative.as_str()))
+                    .map_err(|_| rollback_missing())?;
+                changes.push(WorktreeChange::Put { path, bytes });
+            } else {
+                changes.push(WorktreeChange::Delete { path });
             }
-            let bytes = fs::read(repo.metro_dir().join(relative.as_str()))
-                .map_err(|_| rollback_missing())?;
-            changes.push(WorktreeChange::Put { path, bytes });
-        } else {
-            changes.push(WorktreeChange::Delete { path });
         }
     }
     let restored = changes.len() as u64;
 
-    let first = rolled_back_marker(&marker);
+    let first = if committed {
+        let mut next = marker.clone();
+        next.state = STATE_APPLIED.to_owned();
+        next
+    } else {
+        rolled_back_marker(&marker)
+    };
     let marker_data = marker_bytes(&first)?;
     let marker_path = RepoPath::parse(&marker_repo_path(txid)).map_err(map_vrw)?;
     let vrw = open_vrw(repo)?;
@@ -763,6 +818,15 @@ struct Marker {
     changed: Vec<String>,
     #[serde(default)]
     backups: Vec<BackupRecord>,
+    /// Head the apply started from (M-26).
+    #[serde(default)]
+    base_head: Option<String>,
+    /// Commit created by this apply, written before the ref update (M-26).
+    #[serde(default)]
+    commit_id: Option<String>,
+    /// BLAKE3 of the encoded `index.next` (diagnostics, M-26).
+    #[serde(default)]
+    index_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -774,12 +838,16 @@ struct BackupRecord {
     existed: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_marker(
     ctx: &ApplyContext<'_>,
     txid: &str,
     changed: &[String],
     backups: &[Backup],
     state: &str,
+    base_head: ObjectId,
+    commit_id: Option<ObjectId>,
+    index_digest: Option<&str>,
 ) -> Marker {
     let records = backups
         .iter()
@@ -804,6 +872,9 @@ fn build_marker(
         addon_digest: ctx.addon_digest.to_owned(),
         changed: changed.to_vec(),
         backups: records,
+        base_head: Some(base_head.to_hex()),
+        commit_id: commit_id.map(|id| id.to_hex()),
+        index_digest: index_digest.map(str::to_owned),
     }
 }
 
@@ -814,6 +885,7 @@ fn write_marker_and_backups(
     changed: &[String],
     backups: &[Backup],
     state: &str,
+    base_head: ObjectId,
 ) -> Result<(), ApiError> {
     let mut backup_paths = Vec::new();
     for (index, backup) in backups.iter().enumerate() {
@@ -823,7 +895,7 @@ fn write_marker_and_backups(
             backup_paths.push((path, bytes.as_slice()));
         }
     }
-    let marker = build_marker(ctx, txid, changed, backups, state);
+    let marker = build_marker(ctx, txid, changed, backups, state, base_head, None, None);
     let marker_data = marker_bytes(&marker)?;
     let marker_path = RepoPath::parse(&marker_repo_path(txid)).map_err(map_vrw)?;
     vrw.transaction(Scope::Line(ctx.line_id), Actor::Cli, |tx| {
@@ -836,6 +908,7 @@ fn write_marker_and_backups(
     .map_err(map_vrw)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_marker(
     vrw: &Vrw,
     ctx: &ApplyContext<'_>,
@@ -843,8 +916,20 @@ fn write_marker(
     changed: &[String],
     backups: &[Backup],
     state: &str,
+    base_head: ObjectId,
+    commit_id: Option<ObjectId>,
+    index_digest: Option<&str>,
 ) -> Result<(), ApiError> {
-    let marker = build_marker(ctx, txid, changed, backups, state);
+    let marker = build_marker(
+        ctx,
+        txid,
+        changed,
+        backups,
+        state,
+        base_head,
+        commit_id,
+        index_digest,
+    );
     let data = marker_bytes(&marker)?;
     let path = RepoPath::parse(&marker_repo_path(txid)).map_err(map_vrw)?;
     vrw.transaction(Scope::Line(ctx.line_id), Actor::Cli, |tx| {
@@ -868,6 +953,35 @@ fn marker_repo_path(txid: &str) -> String {
     format!("{APPLY_DIR}/{txid}/{MARKER_FILE}")
 }
 
+/// Write the marker inside the apply transaction (CoreError flavour).
+#[allow(clippy::too_many_arguments)]
+fn write_marker_in_tx(
+    tx: &metro_vrw::Tx<'_>,
+    ctx: &ApplyContext<'_>,
+    txid: &str,
+    changed: &[String],
+    backups: &[Backup],
+    state: &str,
+    base_head: ObjectId,
+    commit_id: Option<ObjectId>,
+    index_digest: Option<&str>,
+) -> Result<(), CoreError> {
+    let marker = build_marker(
+        ctx,
+        txid,
+        changed,
+        backups,
+        state,
+        base_head,
+        commit_id,
+        index_digest,
+    );
+    let data = marker_bytes(&marker).map_err(|error| CoreError::Config(error.message))?;
+    let path = RepoPath::parse(&marker_repo_path(txid))?;
+    tx.write_repo_file(&path, &data)?;
+    Ok(())
+}
+
 fn read_marker(repo: &Repository, txid: &str) -> Result<Marker, ApiError> {
     let relative = RepoPath::parse(&marker_repo_path(txid)).map_err(|_| rollback_missing())?;
     let path = repo.metro_dir().join(relative.as_str());
@@ -889,14 +1003,108 @@ fn rolled_back_marker(marker: &Marker) -> Marker {
     next
 }
 
+/// One row for `metro addon apply --list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplyEntry {
+    pub txid: String,
+    pub state: String,
+    pub line_id: String,
+    pub addon_name: String,
+    pub addon_version: String,
+    pub created_ns: i64,
+    pub commit_id: Option<String>,
+}
+
+/// List apply markers (newest first). Unreadable markers are skipped.
+pub fn list(repo: &Repository) -> Result<Vec<ApplyEntry>, ApiError> {
+    let dir = repo.metro_dir().join(APPLY_DIR);
+    let mut entries = Vec::new();
+    if !dir.is_dir() {
+        return Ok(entries);
+    }
+    let dir_iter =
+        fs::read_dir(&dir).map_err(|_| api_error("INTERNAL_ERROR", "Cannot read apply dir."))?;
+    for entry in dir_iter {
+        let Ok(entry) = entry else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let marker_path = entry.path().join(MARKER_FILE);
+        let Ok(text) = fs::read_to_string(&marker_path) else {
+            continue;
+        };
+        let Ok(marker) = toml::from_str::<Marker>(&text) else {
+            continue;
+        };
+        if marker.version != MARKER_VERSION {
+            continue;
+        }
+        entries.push(ApplyEntry {
+            txid: marker.txid,
+            state: marker.state,
+            line_id: marker.line_id,
+            addon_name: marker.addon_name,
+            addon_version: marker.addon_version,
+            created_ns: marker.created_ns,
+            commit_id: marker.commit_id,
+        });
+    }
+    entries.sort_by(|left, right| right.created_ns.cmp(&left.created_ns));
+    Ok(entries)
+}
+
+/// Return the txid of an `applying` marker for `line`, if any.
+///
+/// Mutating operations call this under the line lock (M-25). An unreadable
+/// marker is an error: guessing could apply on top of a half-applied tree.
+pub(crate) fn incomplete_apply(
+    metro_dir: &Path,
+    line: LineId,
+) -> Result<Option<String>, CoreError> {
+    let dir = metro_dir.join(APPLY_DIR);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let expected = line.to_hex();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let marker_path = entry.path().join(MARKER_FILE);
+        let text = match fs::read_to_string(&marker_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let marker: Marker = toml::from_str(&text).map_err(|error| {
+            CoreError::Config(format!(
+                "addon apply marker {}: {error}",
+                marker_path.display()
+            ))
+        })?;
+        if marker.state == STATE_APPLYING && marker.line_id == expected {
+            return Ok(Some(marker.txid));
+        }
+    }
+    Ok(None)
+}
+
 // ------------------------------------------------------------- applying
 
+#[allow(clippy::too_many_arguments)]
 fn apply_changes(
     ctx: &ApplyContext<'_>,
     line_repo: &Repository,
     request: &Request,
     changes: &[Change],
     backups: &[Backup],
+    txid: &str,
+    changed: &[String],
+    base_head: ObjectId,
     deadline: Instant,
 ) -> Result<Option<String>, ApiError> {
     let worktree_changes = worktree_changes(changes);
@@ -920,6 +1128,20 @@ fn apply_changes(
     line_repo
         .with_line_tx(|tx| {
             outcome = Some((|| -> Result<Option<String>, ApiError> {
+                // From here on a crash must be recovered: switch the marker
+                // from `preparing` to `applying` inside the same lock.
+                write_marker_in_tx(
+                    tx,
+                    ctx,
+                    txid,
+                    changed,
+                    backups,
+                    STATE_APPLYING,
+                    base_head,
+                    None,
+                    None,
+                )
+                .map_err(map_core)?;
                 tx.apply_worktree(&worktree_changes).map_err(map_vrw)?;
                 restore_exec_modes(ctx.repo.root(), changes, backups);
                 check_deadline(deadline)?;
@@ -939,7 +1161,31 @@ fn apply_changes(
                     Some(message) => {
                         check_deadline(deadline)?;
                         let commit = line_repo
-                            .commit_index_with_tx(tx, index, message, &[], false, None, &[])
+                            .commit_index_with_tx_hook(
+                                tx,
+                                index,
+                                message,
+                                &[],
+                                false,
+                                None,
+                                &[],
+                                |tx, commit_id, next_index| {
+                                    let digest = next_index.encode().ok().map(|bytes| {
+                                        format!("blake3:{}", blake3::hash(&bytes).to_hex())
+                                    });
+                                    write_marker_in_tx(
+                                        tx,
+                                        ctx,
+                                        txid,
+                                        changed,
+                                        backups,
+                                        STATE_APPLYING,
+                                        base_head,
+                                        Some(commit_id),
+                                        digest.as_deref(),
+                                    )
+                                },
+                            )
                             .map_err(map_core)?;
                         Ok(Some(commit.to_string()))
                     }
@@ -1170,6 +1416,10 @@ fn map_core(error: CoreError) -> ApiError {
             format!(
                 "The repository index is out of date ({message}); run `metro fsck --rebuild-index` and retry."
             ),
+        ),
+        CoreError::ApplyIncomplete(txid) => api_error(
+            "APPLY_CONFLICT",
+            format!("An addon apply is incomplete (txid {txid}); roll it back first."),
         ),
         _ => api_error("INTERNAL_ERROR", "The apply operation failed."),
     }
@@ -1723,6 +1973,9 @@ mod tests {
                     existed: false,
                 },
             ],
+            base_head: Some(repo.head().unwrap().to_hex()),
+            commit_id: None,
+            index_digest: None,
         };
         fs::write(txdir.join("marker.toml"), marker_bytes(&marker).unwrap()).unwrap();
 
@@ -1731,6 +1984,93 @@ mod tests {
         assert!(!dir.path().join("crash-added.txt").exists());
         let text = fs::read_to_string(txdir.join("marker.toml")).unwrap();
         assert!(text.contains("state = \"rolled_back\""), "{text}");
+    }
+
+    #[test]
+    fn rollback_does_not_restore_after_a_committed_crash() {
+        let fixture = fixture("rollback-committed");
+        let dir = &fixture._dir;
+        let repo = &fixture.repo;
+        write(dir, "a.txt", b"old\n");
+        commit_all(repo, "base");
+        let base = repo.head().unwrap();
+        write(dir, "a.txt", b"new\n");
+        repo.stage_file("a.txt").unwrap();
+        let commit = repo.commit("change").unwrap();
+
+        // Crash after the ref moved but before the marker became `applied`.
+        let txid = "11111111111111111111111111111111";
+        let txdir = dir.path().join(".metro/addons/apply").join(txid);
+        let backup_dir = txdir.join("backup");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join("0"), b"old\n").unwrap();
+        let marker = Marker {
+            version: MARKER_VERSION,
+            txid: txid.to_owned(),
+            state: STATE_APPLYING.to_owned(),
+            created_ns: 1,
+            line_id: repo.line_id().to_hex(),
+            addon_name: "example-tool".to_owned(),
+            addon_version: "1.2.3".to_owned(),
+            addon_digest: "a".repeat(64),
+            changed: vec!["a.txt".to_owned()],
+            backups: vec![BackupRecord {
+                path: "a.txt".to_owned(),
+                file: Some(format!("{APPLY_DIR}/{txid}/backup/0")),
+                existed: true,
+            }],
+            base_head: Some(base.to_hex()),
+            commit_id: Some(commit.to_hex()),
+            index_digest: None,
+        };
+        fs::write(txdir.join("marker.toml"), marker_bytes(&marker).unwrap()).unwrap();
+
+        // The commit landed: rollback must not delete committed content.
+        assert_eq!(rollback(repo, txid).unwrap(), 0);
+        assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"new\n");
+        let text = fs::read_to_string(txdir.join("marker.toml")).unwrap();
+        assert!(text.contains("state = \"applied\""), "{text}");
+    }
+
+    #[test]
+    fn mutating_ops_are_refused_while_an_apply_is_incomplete() {
+        let fixture = fixture("incomplete");
+        let dir = &fixture._dir;
+        let repo = &fixture.repo;
+        write(dir, "a.txt", b"one\n");
+        commit_all(repo, "base");
+        let head = repo.head().unwrap();
+
+        let txid = "22222222222222222222222222222222";
+        let txdir = dir.path().join(".metro/addons/apply").join(txid);
+        fs::create_dir_all(&txdir).unwrap();
+        let marker = Marker {
+            version: MARKER_VERSION,
+            txid: txid.to_owned(),
+            state: STATE_APPLYING.to_owned(),
+            created_ns: 1,
+            line_id: repo.line_id().to_hex(),
+            addon_name: "example-tool".to_owned(),
+            addon_version: "1.2.3".to_owned(),
+            addon_digest: "a".repeat(64),
+            changed: Vec::new(),
+            backups: Vec::new(),
+            base_head: Some(head.to_hex()),
+            commit_id: None,
+            index_digest: None,
+        };
+        fs::write(txdir.join("marker.toml"), marker_bytes(&marker).unwrap()).unwrap();
+
+        let entries = list(repo).unwrap();
+        assert!(entries.iter().any(|entry| entry.txid == txid));
+        let error = repo.stage_file("a.txt").unwrap_err();
+        assert!(matches!(error, CoreError::ApplyIncomplete(_)), "{error:?}");
+        let error = repo.commit("blocked").unwrap_err();
+        assert!(matches!(error, CoreError::ApplyIncomplete(_)), "{error:?}");
+
+        // Rollback is the escape hatch, then mutations work again.
+        rollback(repo, txid).unwrap();
+        repo.stage_file("a.txt").unwrap();
     }
 
     #[test]

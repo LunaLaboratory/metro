@@ -42,7 +42,9 @@ pub use addon::{
     AddonCommand, AddonError, AddonOutcome, MethodError, MethodHandler, SessionOptions,
 };
 pub use addon_api::{AddonApi, ApiError};
-pub use addon_apply::{apply, rollback, ApplyContext, ApplyResult, APPLY_TIMEOUT_SECS};
+pub use addon_apply::{
+    apply, list as list_applies, rollback, ApplyContext, ApplyEntry, APPLY_TIMEOUT_SECS,
+};
 pub use addon_cache::{AddonCache, CacheMetadata, CachedAddon, CachedAddonView};
 pub use addon_grant::{Capability, GrantEntry, GrantIdentity, GrantState, GrantStore, Grants};
 pub use addon_index::{AddonIndex, GlobalIndex, HostTrust, IndexError};
