@@ -1430,6 +1430,14 @@ impl MethodHandler for AddonPermissions<'_> {
                         format!("{method} requires addon api = 2"),
                     ));
                 }
+                let snapshot_diff = params.get("to").is_some()
+                    || params.get("target").and_then(|value| value.as_str()) == Some("commit");
+                if method == "repo.diff" && snapshot_diff {
+                    return Err(MethodError::new(
+                        "METHOD_NOT_FOUND",
+                        "repo.diff target \"commit\" requires addon api = 2",
+                    ));
+                }
                 self.repo_read
             } else {
                 false

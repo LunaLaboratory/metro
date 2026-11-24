@@ -1,6 +1,6 @@
 # MetroAPI v2 仕様（write / capability）
 
-- 版: 1.2
+- 版: 1.3
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `METRO-API.md`（v1、凍結）、`TIMETABLE.md`（v0.1）、`ADDON-V2.md`、`VRW-API.md`
@@ -346,8 +346,27 @@ result:
 - ref / index が変わると `STALE_CURSOR`。
 - `repo.diff` の 700 KiB 上限と意味は変えない。
 
+## 12. 読み取りの一貫性（M-8 / 2026-11-25）
+
+- `worktree.read` / `repo.status` / `repo.diff`（target = `index` / `worktree`）は
+  **live** である。実行中に外部プロセスが worktree / index / ref を変えると見える。
+- line pin は **commit 先**を固定するだけで、読み取り view は固定しない。
+- 安定した snapshot が必要な addon は、開始時に `repo.head` の commit を控え、
+  次の 2 つで読む:
+  - `repo.blob(revision, path)`（M-3）
+  - `repo.diff` の `target: "commit"` + `to`（v2）
+
+```json
+{"base":"<commit>","target":"commit","to":"<commit>","path":"src/a.txt"}
+```
+
+- `target: "commit"` は **v2 のみ**。v1 addon が呼ぶと `METHOD_NOT_FOUND`。
+- `to` は `target: "commit"` のとき必須。それ以外で指定すると `INVALID_PARAMS`。
+- 既存の `repo.diff`（index / worktree）の意味は変えない。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
 - 2026-11-25: v1.1 §10 に `repo.apply` の単一トランザクション化（M-20 / M-23）を追記。
 - 2026-11-25: v1.2 §11 に `repo.blob` / `repo.diff_page` を追記。
+- 2026-11-25: v1.3 §12 に live / snapshot の読み取り規約と `repo.diff` target `commit` を追記。

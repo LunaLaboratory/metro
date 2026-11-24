@@ -352,13 +352,14 @@ impl<'a> AddonApi<'a> {
     // ------------------------------------------------------------ repo.diff
 
     fn repo_diff(&mut self, params: &Map<String, Value>) -> Result<Value, ApiError> {
-        check_fields(params, &["base", "target", "path", "context"])?;
-        let (base, target, context, path_filter) = diff_params(params)?;
+        check_fields(params, &["base", "target", "to", "path", "context"])?;
+        let (base, target, context, path_filter, to) = diff_params(params)?;
         let diff = self.build_diff(
             &base,
             target,
             context,
             path_filter.as_deref(),
+            to.as_deref(),
             MAX_DIFF_BYTES,
         )?;
         Ok(json!({ "format": "unified", "diff": diff }))
@@ -371,7 +372,15 @@ impl<'a> AddonApi<'a> {
     fn repo_diff_page(&mut self, params: &Map<String, Value>) -> Result<Value, ApiError> {
         check_fields(
             params,
-            &["base", "target", "path", "context", "max_bytes", "cursor"],
+            &[
+                "base",
+                "target",
+                "to",
+                "path",
+                "context",
+                "max_bytes",
+                "cursor",
+            ],
         )?;
         let max_bytes = match opt_u64(params, "max_bytes")? {
             None => DEFAULT_DIFF_PAGE_BYTES as usize,
@@ -394,12 +403,13 @@ impl<'a> AddonApi<'a> {
                 (token, offset)
             }
             None => {
-                let (base, target, context, path_filter) = diff_params(params)?;
+                let (base, target, context, path_filter, to) = diff_params(params)?;
                 let text = self.build_diff(
                     &base,
                     target,
                     context,
                     path_filter.as_deref(),
+                    to.as_deref(),
                     MAX_DIFF_TOTAL_BYTES,
                 )?;
                 let generation = status_generation(self.repo)?;
@@ -442,6 +452,7 @@ impl<'a> AddonApi<'a> {
         target: &'static str,
         context: usize,
         path_filter: Option<&str>,
+        to: Option<&str>,
         limit: usize,
     ) -> Result<String, ApiError> {
         let base_id = self.resolve_commit(base)?;
@@ -472,12 +483,30 @@ impl<'a> AddonApi<'a> {
         } else {
             None
         };
+        // v2 snapshot diff: base..to, both commits (M-8).
+        let commit_map: Option<BTreeMap<String, ObjectId>> = if target == "commit" {
+            let revision = to.ok_or_else(|| {
+                ApiError::invalid_params("`to` is required when `target` is \"commit\".")
+            })?;
+            let id = self.resolve_commit(revision)?;
+            let commit = self.load_commit(id)?;
+            let entries = self.repo.tree_entries(commit.tree()).map_err(map_core)?;
+            Some(
+                entries
+                    .into_iter()
+                    .map(|entry| (entry.path, entry.blob_id))
+                    .collect(),
+            )
+        } else {
+            None
+        };
 
         let mut paths: BTreeSet<&String> = BTreeSet::new();
         paths.extend(base_map.keys());
-        match (&index_map, &worktree_map) {
-            (Some(map), _) => paths.extend(map.keys()),
-            (_, Some(map)) => paths.extend(map.keys()),
+        match (&index_map, &worktree_map, &commit_map) {
+            (Some(map), _, _) => paths.extend(map.keys()),
+            (_, Some(map), _) => paths.extend(map.keys()),
+            (_, _, Some(map)) => paths.extend(map.keys()),
             _ => {}
         }
 
@@ -487,6 +516,9 @@ impl<'a> AddonApi<'a> {
                     .as_ref()
                     .is_some_and(|map| map.contains_key(filter))
                 || worktree_map
+                    .as_ref()
+                    .is_some_and(|map| map.contains_key(filter))
+                || commit_map
                     .as_ref()
                     .is_some_and(|map| map.contains_key(filter));
             if !present {
@@ -505,12 +537,16 @@ impl<'a> AddonApi<'a> {
                 Some(id) => Some(self.repo.blob_bytes(*id).map_err(map_core)?),
                 None => None,
             };
-            let new_bytes = match (&index_map, &worktree_map) {
-                (Some(map), _) => match map.get(path) {
+            let new_bytes = match (&index_map, &worktree_map, &commit_map) {
+                (Some(map), _, _) => match map.get(path) {
                     Some(id) => Some(self.repo.blob_bytes(*id).map_err(map_core)?),
                     None => None,
                 },
-                (_, Some(map)) => map.get(path).cloned(),
+                (_, Some(map), _) => map.get(path).cloned(),
+                (_, _, Some(map)) => match map.get(path) {
+                    Some(id) => Some(self.repo.blob_bytes(*id).map_err(map_core)?),
+                    None => None,
+                },
                 _ => None,
             };
             if old_bytes.as_deref() == new_bytes.as_deref() {
@@ -1062,20 +1098,32 @@ fn zero_to_none(id: ObjectId) -> Option<String> {
     }
 }
 
-fn diff_params(
-    params: &Map<String, Value>,
-) -> Result<(String, &'static str, usize, Option<String>), ApiError> {
+type DiffParams = (String, &'static str, usize, Option<String>, Option<String>);
+
+fn diff_params(params: &Map<String, Value>) -> Result<DiffParams, ApiError> {
     let base = opt_string(params, "base")?.unwrap_or("HEAD").to_owned();
     let target = match opt_string(params, "target")? {
         None => "worktree",
         Some("index") => "index",
         Some("worktree") => "worktree",
+        Some("commit") => "commit",
         Some(_) => {
             return Err(ApiError::invalid_params(
-                "`target` must be \"index\" or \"worktree\".",
+                "`target` must be \"index\", \"worktree\" or \"commit\".",
             ))
         }
     };
+    let to = opt_string(params, "to")?.map(str::to_owned);
+    if target == "commit" && to.is_none() {
+        return Err(ApiError::invalid_params(
+            "`to` is required when `target` is \"commit\".",
+        ));
+    }
+    if target != "commit" && to.is_some() {
+        return Err(ApiError::invalid_params(
+            "`to` is only valid with target \"commit\".",
+        ));
+    }
     let context = context_param(params)?;
     let path_filter = match opt_string(params, "path")? {
         Some(raw) => {
@@ -1089,7 +1137,7 @@ fn diff_params(
         }
         None => None,
     };
-    Ok((base, target, context, path_filter))
+    Ok((base, target, context, path_filter, to))
 }
 
 // ---------------------------------------------------------------- cursors
@@ -2079,6 +2127,65 @@ mod tests {
                 json!({"revision": "nope", "path": "a.txt"})
             )),
             "NOT_FOUND"
+        );
+    }
+
+    #[test]
+    fn repo_diff_commit_targets_are_snapshots() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "one\n");
+        let first = commit_all(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        write(&dir, "b.txt", "two\n");
+        let second = commit_all(&repo, "second");
+
+        // Worktree edits must not leak into a commit..commit diff (M-8).
+        write(&dir, "a.txt", "worktree\n");
+        let mut api = AddonApi::new(&repo);
+
+        let value = call(
+            &mut api,
+            "repo.diff",
+            json!({
+                "base": first.to_string(),
+                "target": "commit",
+                "to": second.to_string()
+            }),
+        )
+        .unwrap();
+        let diff = value["diff"].as_str().unwrap();
+        assert!(diff.contains("+two"), "{diff}");
+        assert!(diff.contains("b.txt"), "{diff}");
+        assert!(!diff.contains("worktree"), "{diff}");
+
+        let filtered = call(
+            &mut api,
+            "repo.diff",
+            json!({
+                "base": first.to_string(),
+                "target": "commit",
+                "to": second.to_string(),
+                "path": "a.txt"
+            }),
+        )
+        .unwrap();
+        let filtered = filtered["diff"].as_str().unwrap();
+        assert!(filtered.contains("a.txt"));
+        assert!(!filtered.contains("b.txt"));
+
+        assert_eq!(
+            error_code(call(&mut api, "repo.diff", json!({"target": "commit"}))),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            error_code(call(
+                &mut api,
+                "repo.diff",
+                json!({"target": "worktree", "to": second.to_string()})
+            )),
+            "INVALID_PARAMS"
         );
     }
 
