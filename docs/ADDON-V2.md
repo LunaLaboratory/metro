@@ -195,7 +195,7 @@ metro addon run <name> [-- <args>...]
 ### 4.4 apply / rollback
 
 ```sh
-metro addon apply --rollback <txid>
+metro addon apply --rollback <txid> [--force]
 ```
 
 - `repo.apply` の transaction id を指定して、退避した旧内容を戻す。
@@ -215,11 +215,15 @@ metro addon apply --list [--json]
   `checkout` / `reset` / `merge` は `APPLY_CONFLICT` で拒否する（M-25）。
   rollback と読み取りは許可する。
 - marker は `base_head` と、ref 更新直前に `commit_id` / `index_digest` を記録する。
+- marker は適用後の content digest（`applied`）も記録する（M-22）。
 - rollback の判定（M-26）:
   - `commit_id == ref.head` → commit は確定済み。worktree を戻さず `applied` にする。
   - `base_head == ref.head` → ref は動いていない。安全に worktree を戻す。
   - どちらでもない → `ROLLBACK_CONFLICT` で停止（推測で戻さない）。
 - `--list` は txid / state / line / addon / commit_id を新しい順に表示する。
+- rollback は適用後の digest と現在の worktree を比較し、ユーザーが編集していれば
+  `ROLLBACK_CONFLICT` で停止する（M-22）。`--force` で上書きできる。
+  digest を持たない旧 marker は従来どおり検証なしで戻す。
 
 #### 4.4.2 backup の prune（M-24）
 

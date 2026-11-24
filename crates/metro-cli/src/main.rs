@@ -87,7 +87,7 @@ commands:
   addon install <file> [--update] [--force] [--grant <caps> | --no-grant]
   addon grant <name> --capabilities <list>
   addon revoke <name> [--capability <name>]
-  addon apply --rollback <txid>
+  addon apply --rollback <txid> [--force]
   addon apply --list [--json]
   addon apply --prune [--keep-days <n>] [--json]
   addon list [--all] [--json]
@@ -3224,6 +3224,7 @@ fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut txid: Option<String> = None;
     let mut list = false;
     let mut prune = false;
+    let mut force = false;
     let mut keep_days: u64 = 7;
     let mut json = global.json;
     let mut index = 0;
@@ -3232,6 +3233,7 @@ fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "--json" => json = true,
             "--list" => list = true,
             "--prune" => prune = true,
+            "--force" => force = true,
             "--keep-days" => {
                 index += 1;
                 keep_days = args
@@ -3327,7 +3329,7 @@ fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let txid = txid.ok_or_else(|| usage("addon apply --rollback <txid>"))?;
     let repo = global.open()?;
-    let restored = addon_apply::rollback(&repo, &txid)
+    let restored = addon_apply::rollback(&repo, &txid, force)
         .map_err(|error| CliError::Addon(format!("{}: {}", error.code, error.message)))?;
     write_grant_audit(&repo, "rollback", &txid);
     if json {

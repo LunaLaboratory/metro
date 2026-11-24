@@ -118,6 +118,7 @@ pub fn apply(ctx: &ApplyContext<'_>, params: &Value) -> Result<Value, ApiError> 
         &backups,
         STATE_PREPARING,
         base_head,
+        &[],
     )?;
 
     let outcome = apply_changes(
@@ -125,7 +126,7 @@ pub fn apply(ctx: &ApplyContext<'_>, params: &Value) -> Result<Value, ApiError> 
     );
 
     match outcome {
-        Ok(commit) => {
+        Ok((commit, applied)) => {
             let commit_id = commit
                 .as_deref()
                 .and_then(|value| ObjectId::from_hex(value).ok());
@@ -141,6 +142,7 @@ pub fn apply(ctx: &ApplyContext<'_>, params: &Value) -> Result<Value, ApiError> 
                 base_head,
                 commit_id,
                 None,
+                &applied,
             );
             audit_apply(ctx.repo, "addon.apply", ctx, &txid);
             Ok(json!({
@@ -164,6 +166,7 @@ pub fn apply(ctx: &ApplyContext<'_>, params: &Value) -> Result<Value, ApiError> 
                 base_head,
                 None,
                 None,
+                &[],
             );
             audit_apply(ctx.repo, "addon.apply.failed", ctx, &txid);
             Err(error)
@@ -171,12 +174,84 @@ pub fn apply(ctx: &ApplyContext<'_>, params: &Value) -> Result<Value, ApiError> 
     }
 }
 
+fn digest_bytes(bytes: &[u8]) -> String {
+    format!("blake3:{}", blake3::hash(bytes).to_hex())
+}
+
+fn applied_records(root: &Path, changes: &[Change]) -> Result<Vec<AppliedRecord>, ApiError> {
+    let mut out = Vec::new();
+    for change in changes {
+        match change {
+            Change::Put { path, bytes } => out.push(AppliedRecord {
+                path: path.as_str().to_owned(),
+                digest: Some(digest_bytes(bytes)),
+            }),
+            Change::Delete { path } => out.push(AppliedRecord {
+                path: path.as_str().to_owned(),
+                digest: None,
+            }),
+            Change::Rename { from, to } => {
+                out.push(AppliedRecord {
+                    path: from.as_str().to_owned(),
+                    digest: None,
+                });
+                let full = resolve_target(root, to.as_str())?;
+                let bytes = fs::read(&full).map_err(|_| {
+                    api_error("ROLLBACK_CONFLICT", "A renamed file could not be read.")
+                })?;
+                out.push(AppliedRecord {
+                    path: to.as_str().to_owned(),
+                    digest: Some(digest_bytes(&bytes)),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn rollback_conflict() -> ApiError {
+    api_error(
+        "ROLLBACK_CONFLICT",
+        "The worktree changed after this apply; rerun with --force to restore it.",
+    )
+}
+
+/// Verify that the worktree still holds what the apply wrote (M-22).
+///
+/// Markers written before 2026-11-25 have no `applied` records; they keep the
+/// legacy behaviour (restore without verification).
+fn verify_applied(repo: &Repository, marker: &Marker, force: bool) -> Result<(), ApiError> {
+    if force || marker.applied.is_empty() {
+        return Ok(());
+    }
+    for record in &marker.applied {
+        let full = resolve_target(repo.root(), &record.path)?;
+        match &record.digest {
+            Some(expected) => {
+                let bytes = match fs::read(&full) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Err(rollback_conflict()),
+                };
+                if &digest_bytes(&bytes) != expected {
+                    return Err(rollback_conflict());
+                }
+            }
+            None => {
+                if fs::symlink_metadata(&full).is_ok() {
+                    return Err(rollback_conflict());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Restore the old worktree bytes of one apply transaction.
 ///
 /// Only files that were changed are restored; newly added files are removed.
 /// The index and refs are intentionally untouched (ADDON-V2 §4.4). A second
 /// rollback of the same transaction is a no-op and returns `0`.
-pub fn rollback(repo: &Repository, txid: &str) -> Result<u64, ApiError> {
+pub fn rollback(repo: &Repository, txid: &str, force: bool) -> Result<u64, ApiError> {
     if !valid_txid(txid) {
         return Err(rollback_missing());
     }
@@ -205,6 +280,11 @@ pub fn rollback(repo: &Repository, txid: &str) -> Result<u64, ApiError> {
             "ROLLBACK_CONFLICT",
             "The ref moved after this apply; refusing to restore the worktree.",
         ));
+    }
+
+    if !committed {
+        // M-22: refuse to overwrite user edits made after the apply.
+        verify_applied(repo, &marker, force)?;
     }
 
     let mut changes = Vec::new();
@@ -827,7 +907,20 @@ struct Marker {
     /// BLAKE3 of the encoded `index.next` (diagnostics, M-26).
     #[serde(default)]
     index_digest: Option<String>,
+    /// Content written by the apply, per path (M-22).
+    #[serde(default)]
+    applied: Vec<AppliedRecord>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppliedRecord {
+    path: String,
+    /// `blake3:<hex>` after the apply; `None` means the path was deleted.
+    digest: Option<String>,
+}
+
+type ApplyOutcome = Result<(Option<String>, Vec<AppliedRecord>), ApiError>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -848,6 +941,7 @@ fn build_marker(
     base_head: ObjectId,
     commit_id: Option<ObjectId>,
     index_digest: Option<&str>,
+    applied: &[AppliedRecord],
 ) -> Marker {
     let records = backups
         .iter()
@@ -875,9 +969,11 @@ fn build_marker(
         base_head: Some(base_head.to_hex()),
         commit_id: commit_id.map(|id| id.to_hex()),
         index_digest: index_digest.map(str::to_owned),
+        applied: applied.to_vec(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_marker_and_backups(
     vrw: &Vrw,
     ctx: &ApplyContext<'_>,
@@ -886,6 +982,7 @@ fn write_marker_and_backups(
     backups: &[Backup],
     state: &str,
     base_head: ObjectId,
+    applied: &[AppliedRecord],
 ) -> Result<(), ApiError> {
     let mut backup_paths = Vec::new();
     for (index, backup) in backups.iter().enumerate() {
@@ -895,7 +992,9 @@ fn write_marker_and_backups(
             backup_paths.push((path, bytes.as_slice()));
         }
     }
-    let marker = build_marker(ctx, txid, changed, backups, state, base_head, None, None);
+    let marker = build_marker(
+        ctx, txid, changed, backups, state, base_head, None, None, applied,
+    );
     let marker_data = marker_bytes(&marker)?;
     let marker_path = RepoPath::parse(&marker_repo_path(txid)).map_err(map_vrw)?;
     vrw.transaction(Scope::Line(ctx.line_id), Actor::Cli, |tx| {
@@ -919,6 +1018,7 @@ fn write_marker(
     base_head: ObjectId,
     commit_id: Option<ObjectId>,
     index_digest: Option<&str>,
+    applied: &[AppliedRecord],
 ) -> Result<(), ApiError> {
     let marker = build_marker(
         ctx,
@@ -929,6 +1029,7 @@ fn write_marker(
         base_head,
         commit_id,
         index_digest,
+        applied,
     );
     let data = marker_bytes(&marker)?;
     let path = RepoPath::parse(&marker_repo_path(txid)).map_err(map_vrw)?;
@@ -965,6 +1066,7 @@ fn write_marker_in_tx(
     base_head: ObjectId,
     commit_id: Option<ObjectId>,
     index_digest: Option<&str>,
+    applied: &[AppliedRecord],
 ) -> Result<(), CoreError> {
     let marker = build_marker(
         ctx,
@@ -975,6 +1077,7 @@ fn write_marker_in_tx(
         base_head,
         commit_id,
         index_digest,
+        applied,
     );
     let data = marker_bytes(&marker).map_err(|error| CoreError::Config(error.message))?;
     let path = RepoPath::parse(&marker_repo_path(txid))?;
@@ -1170,7 +1273,7 @@ fn apply_changes(
     changed: &[String],
     base_head: ObjectId,
     deadline: Instant,
-) -> Result<Option<String>, ApiError> {
+) -> ApplyOutcome {
     let worktree_changes = worktree_changes(changes);
     let mut add = Vec::new();
     let mut remove = Vec::new();
@@ -1188,10 +1291,10 @@ fn apply_changes(
     // One lock for worktree + index + commit (M-20). The index is assembled in
     // memory and written only through the commit protocol, so a failed commit
     // leaves no phantom staged entries (M-23).
-    let mut outcome: Option<Result<Option<String>, ApiError>> = None;
+    let mut outcome: Option<ApplyOutcome> = None;
     line_repo
         .with_line_tx(|tx| {
-            outcome = Some((|| -> Result<Option<String>, ApiError> {
+            outcome = Some((|| -> ApplyOutcome {
                 // From here on a crash must be recovered: switch the marker
                 // from `preparing` to `applying` inside the same lock.
                 write_marker_in_tx(
@@ -1204,14 +1307,31 @@ fn apply_changes(
                     base_head,
                     None,
                     None,
+                    &[],
                 )
                 .map_err(map_core)?;
                 tx.apply_worktree(&worktree_changes).map_err(map_vrw)?;
                 restore_exec_modes(ctx.repo.root(), changes, backups);
+                let applied = applied_records(ctx.repo.root(), changes)?;
+                // Record the applied content so rollback can detect edits made
+                // after the apply (M-22).
+                write_marker_in_tx(
+                    tx,
+                    ctx,
+                    txid,
+                    changed,
+                    backups,
+                    STATE_APPLYING,
+                    base_head,
+                    None,
+                    None,
+                    &applied,
+                )
+                .map_err(map_core)?;
                 check_deadline(deadline)?;
 
                 if !request.stage && request.commit.is_none() {
-                    return Ok(None);
+                    return Ok((None, applied));
                 }
                 let mut index = line_repo.open_index_tx(tx).map_err(map_core)?;
                 if request.stage && (!add.is_empty() || !remove.is_empty()) {
@@ -1247,17 +1367,18 @@ fn apply_changes(
                                         base_head,
                                         Some(commit_id),
                                         digest.as_deref(),
+                                        &applied,
                                     )
                                 },
                             )
                             .map_err(map_core)?;
-                        Ok(Some(commit.to_string()))
+                        Ok((Some(commit.to_string()), applied))
                     }
                     None => {
                         if request.stage {
                             line_repo.write_index_tx(tx, &index).map_err(map_core)?;
                         }
-                        Ok(None)
+                        Ok((None, applied))
                     }
                 }
             })());
@@ -1982,7 +2103,7 @@ mod tests {
         assert!(dir.path().join("added.txt").is_file());
 
         let txid = result["txid"].as_str().unwrap();
-        assert_eq!(rollback(repo, txid).unwrap(), 2);
+        assert_eq!(rollback(repo, txid, false).unwrap(), 2);
         assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"old\n");
         assert!(!dir.path().join("added.txt").exists());
         // Rollback never touches the ref or index.
@@ -1990,9 +2111,9 @@ mod tests {
         assert!(repo.status().unwrap().staged.is_empty());
 
         // Idempotent second call.
-        assert_eq!(rollback(repo, txid).unwrap(), 0);
+        assert_eq!(rollback(repo, txid, false).unwrap(), 0);
 
-        let missing = rollback(repo, "0123456789abcdef0123456789abcdef").unwrap_err();
+        let missing = rollback(repo, "0123456789abcdef0123456789abcdef", false).unwrap_err();
         assert_eq!(missing.code, "ROLLBACK_MISSING");
     }
 
@@ -2040,10 +2161,11 @@ mod tests {
             base_head: Some(repo.head().unwrap().to_hex()),
             commit_id: None,
             index_digest: None,
+            applied: Vec::new(),
         };
         fs::write(txdir.join("marker.toml"), marker_bytes(&marker).unwrap()).unwrap();
 
-        assert_eq!(rollback(repo, txid).unwrap(), 2);
+        assert_eq!(rollback(repo, txid, false).unwrap(), 2);
         assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"old\n");
         assert!(!dir.path().join("crash-added.txt").exists());
         let text = fs::read_to_string(txdir.join("marker.toml")).unwrap();
@@ -2086,11 +2208,12 @@ mod tests {
             base_head: Some(base.to_hex()),
             commit_id: Some(commit.to_hex()),
             index_digest: None,
+            applied: Vec::new(),
         };
         fs::write(txdir.join("marker.toml"), marker_bytes(&marker).unwrap()).unwrap();
 
         // The commit landed: rollback must not delete committed content.
-        assert_eq!(rollback(repo, txid).unwrap(), 0);
+        assert_eq!(rollback(repo, txid, false).unwrap(), 0);
         assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"new\n");
         let text = fs::read_to_string(txdir.join("marker.toml")).unwrap();
         assert!(text.contains("state = \"applied\""), "{text}");
@@ -2122,6 +2245,7 @@ mod tests {
             base_head: Some(head.to_hex()),
             commit_id: None,
             index_digest: None,
+            applied: Vec::new(),
         };
         fs::write(txdir.join("marker.toml"), marker_bytes(&marker).unwrap()).unwrap();
 
@@ -2133,8 +2257,39 @@ mod tests {
         assert!(matches!(error, CoreError::ApplyIncomplete(_)), "{error:?}");
 
         // Rollback is the escape hatch, then mutations work again.
-        rollback(repo, txid).unwrap();
+        rollback(repo, txid, false).unwrap();
         repo.stage_file("a.txt").unwrap();
+    }
+
+    #[test]
+    fn rollback_refuses_to_overwrite_user_edits_unless_forced() {
+        let fixture = fixture("rollback-digest");
+        let dir = &fixture._dir;
+        let repo = &fixture.repo;
+        write(dir, "a.txt", b"old\n");
+        commit_all(repo, "base");
+
+        let staging = TestDir::new("rollback-digest-staging");
+        fs::write(staging.path().join("a.txt"), b"new\n").unwrap();
+        let params = json!({
+            "changes": [{"op": "put", "path": "a.txt", "staging": "a.txt"}],
+            "stage": false
+        });
+        let capabilities = all_capabilities();
+        let context = ctx(repo, staging.path(), &capabilities);
+        let result = apply(&context, &params).unwrap();
+        let txid = result["txid"].as_str().unwrap().to_owned();
+        assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"new\n");
+
+        // The user edits the file after the apply.
+        fs::write(dir.path().join("a.txt"), b"user\n").unwrap();
+        let error = rollback(repo, &txid, false).unwrap_err();
+        assert_eq!(error.code, "ROLLBACK_CONFLICT");
+        assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"user\n");
+
+        // `--force` restores the backup anyway.
+        rollback(repo, &txid, true).unwrap();
+        assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"old\n");
     }
 
     #[test]
@@ -2163,6 +2318,7 @@ mod tests {
                 base_head: Some(repo.head().unwrap().to_hex()),
                 commit_id: None,
                 index_digest: None,
+                applied: Vec::new(),
             };
             fs::write(txdir.join("marker.toml"), marker_bytes(&marker).unwrap()).unwrap();
             txdir
