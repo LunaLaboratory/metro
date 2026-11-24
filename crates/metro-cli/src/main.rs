@@ -104,7 +104,7 @@ commands:
   official allowlist [--json]
   official verify <file.maps> [--json]
   official revoke <key_id> [--reason <text>] [--json]
-  migrate";
+  migrate [--check] [--json]";
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -4595,13 +4595,30 @@ fn print_pin_json(name: &str, entry: &metro_core::PinEntry) {
 
 fn cmd_migrate(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut json = global.json;
+    let mut check = false;
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            "--check" => check = true,
             other => return Err(usage(format!("unknown migrate option: {other}"))),
         }
     }
     let repo = global.open()?;
+    if check {
+        let current = repo.format_version();
+        let target = repo.target_format_version();
+        if json {
+            println!(
+                "{{\"format_version\":{current},\"target\":{target},\"up_to_date\":{},\"objects_rewritten\":false}}",
+                current >= target
+            );
+        } else if !global.quiet {
+            println!(
+                "repository format is v{current} (target v{target}); objects are not rewritten"
+            );
+        }
+        return Ok(EXIT_OK);
+    }
     if repo.line_store().read_current_next()?.is_some() {
         return Err(CliError::Core(CoreError::NotImplemented(
             "run `metro recover` before migrating",

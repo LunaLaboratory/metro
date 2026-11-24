@@ -336,6 +336,16 @@ impl Repository {
         self.config.durability()
     }
 
+    /// Repository config format version (M-11).
+    pub fn format_version(&self) -> u32 {
+        self.config.format_version
+    }
+
+    /// Version `metro migrate` targets.
+    pub fn target_format_version(&self) -> u32 {
+        crate::config::CONFIG_FORMAT_VERSION_V2
+    }
+
     /// Files at or above this size are chunked (M-5).
     pub fn chunk_threshold_bytes(&self) -> u64 {
         self.config.chunk_threshold_bytes
@@ -7892,6 +7902,34 @@ mod tests {
             .unwrap();
         assert!(big.is_chunked(), "2048 >= 1024 must be chunked");
         assert!(!small.is_chunked(), "512 < 1024 must stay a blob");
+    }
+
+    #[test]
+    fn migrate_format_does_not_rewrite_objects() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "two\n");
+        commit_files(&repo, "base");
+        assert_eq!(repo.format_version(), 1);
+
+        let ids = repo.store().list_object_ids().unwrap();
+        assert!(!ids.is_empty());
+        let before: Vec<(ObjectId, Vec<u8>)> = ids
+            .iter()
+            .map(|id| (*id, fs::read(repo.store().object_path(*id)).unwrap()))
+            .collect();
+
+        assert_eq!(repo.migrate_format().unwrap(), 2);
+        assert_eq!(repo.format_version(), 2);
+        assert_eq!(repo.store().list_object_ids().unwrap(), ids);
+        for (id, bytes) in before {
+            assert_eq!(fs::read(repo.store().object_path(id)).unwrap(), bytes);
+        }
+        // Old v1 trees/commits are still readable and fsck stays clean.
+        assert!(repo.fsck().unwrap().ok());
+        let head = repo.head().unwrap();
+        assert!(repo.tree_entries_at_commit(head).unwrap().len() == 2);
     }
 
     #[test]

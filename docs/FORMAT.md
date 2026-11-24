@@ -1,6 +1,6 @@
 # metro v0.1 FORMAT
 
-- 版: 1.1
+- 版: 1.2
 - 状態: **規範仕様（唯一の正本）**
 - 日付: 2026-11-07
 - 対象: v0.1 の object / index / ref / config の wire format
@@ -352,3 +352,25 @@ raw = 4d4554524f4f424a0001018d00000000000000e3559d2789346e3fd0809d4c747c331d4013
 - ref の magic / version / checksum / generation を検証する。
 - 未知の type / version / kind は拒否する。
 - すべての読み込みで展開サイズ上限を適用する。
+
+---
+
+## 10. Encoding 変更時の ID 移行方針（M-11 / 2026-11-25）
+
+object の `version` は **per-object** の header にあり、reader は既知の version を
+すべて読む（例: tree は v1/v2、commit は v1/v2）。
+
+- `metro migrate` は `config.format_version` だけを上げ、**object を書き換えない**。
+  既存 ObjectId は安定し、v1 の tree / commit もそのまま読める。
+- 新しい encoding を入れる場合の規則:
+  1. **version を上げる**。同じ version でバイト列を変えてはいけない。
+  2. 旧 reader を維持する（新 version を書き、旧 version も読む）のが第一候補。
+     既存 object は書き換え不要。
+  3. 旧 version を捨てる場合だけ、明示的な移行コマンドを用意する。
+     ref / index / tags / tombstones / pins / sideline を 1 つの排他区間で
+     新しい ID に書き換え、途中状態を recovery で判別できるようにする。
+     **object の in-place 書き換えはしない**（content-addressed を壊すため）。
+- `metro migrate --check` は現在の `format_version` と target、および
+  `objects_rewritten = false` を表示する。
+- `fsck` は全 object の header version を検証し、未知 version を拒否する。
+
