@@ -310,3 +310,47 @@ packed_unreachable = packed - R
 | D19-5 | sideline を対象に含めるか | **今回の対象外**。ストア境界を §3.3 に明記。将来 `gc --sidelines` |
 
 未決のまま残すもの: pack 内 delta（無関係）、`gc` の既定 worker 数（既存 `METRO_PACK_WORKERS` に従う）。
+
+---
+
+## 追記: 実行中 addon の保持（2026-11-25 / M-1・M-2）
+
+`metro addon run` が読んでいる revision を `gc` が消さないようにした。
+
+### 保持の仕組み
+
+- `addon run` は開始時に `locks/addons.lock` を **shared** で取得し、
+  セッション終了まで保持する。
+  - 同じタイミングで `addons/active/<session>.toml` を書く。
+  - 内容: `session` / `name` / `version` / `line` / `head` / `started_ns` / `pid`。
+  - 終了時（Drop）に marker を削除する。
+- `gc` は同じ lock を **exclusive** で取得する。取得できなければ
+  `gc refused: an addon session is running` で停止する（fail closed）。
+- lock 順序は **repo -> addons -> line**。`addon run` は addons を取ってから
+  line lock を取るため、`gc` と交差しない。
+
+### 到達可能性
+
+- marker の `head` は `RootKind::Session` として到達可能性の root に加える。
+- marker が読めない・TOML が壊れている・`head` / `line` が不正な場合は
+  **gc 全体を拒否**する（推測で消さない）。
+
+### crash したセッション
+
+- exclusive lock を保持している間に残っている marker は、起動中のセッションが
+  存在し得ないため **stale** と判定できる。
+- その `head` は今回の gc の root として保持したうえで、marker を削除する
+  （`addon.session.prune` を audit に記録）。次回の gc では通常どおり回収できる。
+- marker を書いた直後に crash した場合も、次回の gc が 1 回だけ head を保持する。
+
+### テスト
+
+- `gc_is_refused_while_an_addon_session_runs`
+- `gc_prunes_a_stale_session_marker_and_keeps_its_head`
+- `gc_fails_closed_on_an_unreadable_session_marker`
+- `addon_session` の marker lifecycle / malformed marker / prune
+
+### 残り
+
+- OS sandbox（M-10）と read lease の粒度（line 単位）は別途。
+- `repo.gc` を addon API に出す場合は capability と監査が必要（未対応のまま）。

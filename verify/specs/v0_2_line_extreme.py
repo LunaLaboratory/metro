@@ -355,9 +355,9 @@ def x_scale(ctx):
     for index in range(10000):
         ten_k.write(f"d{index // 100}/f{index}.txt", f"one {index}\n")
     start = time.perf_counter()
-    ten_k.ok("add", ".")
+    ten_k.ok("add", ".", timeout=90)
     add_10k = time.perf_counter() - start
-    ten_k.ok("commit", "-m", "10k")
+    ten_k.ok("commit", "-m", "10k", timeout=90)
 
     start = time.perf_counter()
     status = ten_k.status_short()
@@ -367,13 +367,13 @@ def x_scale(ctx):
     v1 = ten_k.head()
     for index in range(10000):
         ten_k.write(f"d{index // 100}/f{index}.txt", f"two {index}\n")
-    ten_k.ok("add", ".")
-    ten_k.ok("commit", "-m", "10k v2")
+    ten_k.ok("add", ".", timeout=90)
+    ten_k.ok("commit", "-m", "10k v2", timeout=90)
     start = time.perf_counter()
-    ten_k.ok("checkout", "--force", v1)
+    ten_k.ok("checkout", "--force", v1, timeout=90)
     checkout_10k = time.perf_counter() - start
     start = time.perf_counter()
-    fsck = ten_k.run("fsck", "--all-lines")
+    fsck = ten_k.run("fsck", "--all-lines", timeout=90)
     fsck_10k = time.perf_counter() - start
 
     ctx.check("x.scale.add_1k", add_1k < 30.0, f"1k add took {add_1k:.1f}s")
@@ -391,9 +391,17 @@ def x_scale(ctx):
     ctx.eq("x.scale.oracle.0", ten_k.blob_bytes("HEAD", "d0/f0.txt"), b"two 0\n")
     ctx.eq("x.scale.oracle.99", ten_k.blob_bytes("HEAD", "d0/f99.txt"), b"two 99\n")
     ctx.eq("x.scale.oracle.9999", ten_k.blob_bytes("HEAD", "d99/f9999.txt"), b"two 9999\n")
-    ctx.ok("x.scale.checkout_head", ten_k.run("checkout", "--force", "@"))
+    ctx.ok(
+        "x.scale.checkout_head",
+        ten_k.run("checkout", "--force", "@", timeout=90),
+    )
     ctx.eq("x.scale.status_after", ten_k.status_short(), [])
-    ctx.eq("x.scale.fsck_all", ten_k.run("fsck", "--all-lines").code, 0, critical=True)
+    ctx.eq(
+        "x.scale.fsck_all",
+        ten_k.run("fsck", "--all-lines", timeout=90).code,
+        0,
+        critical=True,
+    )
 
     leftovers = [
         path

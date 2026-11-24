@@ -2654,6 +2654,16 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
         addon_version: verification.version.clone(),
         addon_digest: verification.digest.clone(),
     };
+    // Register the session before the child starts: `gc` takes the same lock
+    // exclusively, so the revision the addon reads cannot be collected (M-1).
+    let _session = metro_core::addon_session::ActiveSession::begin(
+        repo.metro_dir(),
+        &target_name,
+        &verification.version,
+        repo.line_id(),
+        repo.head()?,
+    )
+    .map_err(|error| CliError::Addon(error.to_string()))?;
     let outcome = addon::run_child(&command, &options, &mut handler);
     let _ = std::fs::remove_dir_all(&workdir);
     if let Some(staging) = staging_dir {

@@ -110,6 +110,8 @@ pub enum RootKind {
     Tag,
     Tombstone,
     Pin,
+    /// A running addon session's pinned commit (M-1).
+    Session,
 }
 
 /// A root object and where it came from.
@@ -193,6 +195,17 @@ pub struct LineSnapshot {
     pub index_generation: Option<u64>,
     pub index_missing: bool,
     pub index_next_pending: bool,
+}
+
+/// Roots collected from outside the per-line snapshot: tags, tombstones, pins
+/// and active addon sessions.
+#[derive(Clone, Copy, Debug)]
+pub struct RootInputs<'a> {
+    pub lines: &'a [(LineId, String)],
+    pub tags: &'a [(String, ObjectId)],
+    pub tombstones: &'a [(String, ObjectId)],
+    pub pins: &'a [(String, ObjectId)],
+    pub sessions: &'a [(String, ObjectId)],
 }
 
 /// Type lookup for root validation: direct store reads or the fsck cache.
@@ -350,20 +363,19 @@ fn add_index_roots(
 /// Tags and tombstones are roots regardless of their object type. `fsck`
 /// additionally enforces that they point at commits; `gc` must stay
 /// conservative even when that check fails.
-pub fn meta_roots(
-    tags: &[(String, ObjectId)],
-    tombstones: &[(String, ObjectId)],
-    pins: &[(String, ObjectId)],
-) -> Roots {
+pub fn meta_roots(inputs: &RootInputs<'_>) -> Roots {
     let mut roots = Roots::default();
-    for (name, head) in tags {
+    for (name, head) in inputs.tags {
         roots.push(*head, RootKind::Tag, format!("tag {name}"));
     }
-    for (name, head) in tombstones {
+    for (name, head) in inputs.tombstones {
         roots.push(*head, RootKind::Tombstone, format!("tombstone {name}"));
     }
-    for (name, id) in pins {
+    for (name, id) in inputs.pins {
         roots.push(*id, RootKind::Pin, format!("pin {name}"));
+    }
+    for (name, head) in inputs.sessions {
+        roots.push(*head, RootKind::Session, format!("session {name}"));
     }
     roots
 }
@@ -372,19 +384,16 @@ pub fn meta_roots(
 pub fn analyze(
     store: &ObjectStore,
     metro_dir: &Path,
-    lines: &[(LineId, String)],
-    tags: &[(String, ObjectId)],
-    tombstones: &[(String, ObjectId)],
-    pins: &[(String, ObjectId)],
+    inputs: &RootInputs<'_>,
     max_path_bytes: usize,
 ) -> Reachability {
     let mut roots = Roots::default();
-    for (id, name) in lines {
+    for (id, name) in inputs.lines {
         let snapshot = snapshot_line(store, metro_dir, *id, name);
         roots.entries.extend(snapshot.roots.entries);
         roots.errors.extend(snapshot.roots.errors);
     }
-    let meta = meta_roots(tags, tombstones, pins);
+    let meta = meta_roots(inputs);
     roots.entries.extend(meta.entries);
     roots.errors.extend(meta.errors);
     walk(store, &roots, max_path_bytes)
@@ -671,14 +680,18 @@ mod tests {
     }
 
     fn analyze_repo(repo: &Repository) -> Reachability {
-        let (lines, tags, tombstones, pins) = repo.reachability_inputs().unwrap();
+        let (lines, tags, tombstones, pins, sessions) = repo.reachability_inputs().unwrap();
+        let inputs = RootInputs {
+            lines: &lines,
+            tags: &tags,
+            tombstones: &tombstones,
+            pins: &pins,
+            sessions: &sessions,
+        };
         analyze(
             repo.store(),
             repo.metro_dir(),
-            &lines,
-            &tags,
-            &tombstones,
-            &pins,
+            &inputs,
             repo.config().max_path_bytes,
         )
     }

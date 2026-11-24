@@ -10,6 +10,7 @@ pub mod addon_apply;
 pub mod addon_cache;
 pub mod addon_grant;
 pub mod addon_index;
+pub mod addon_session;
 pub mod audit;
 pub mod branchline;
 pub mod chunk;

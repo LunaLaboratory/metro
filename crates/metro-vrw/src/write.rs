@@ -228,21 +228,57 @@ impl WriterLock {
         }
     }
 
-    fn try_acquire_file(path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    /// Take a **shared** lock on an arbitrary lock file.
+    ///
+    /// Used as a read lease: addon sessions hold it shared, `gc` takes the same
+    /// file exclusively so it cannot collect objects a running addon may read.
+    pub fn acquire_shared_file(
+        path: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<Self, StorageError> {
+        let start = std::time::Instant::now();
+        loop {
+            match Self::try_acquire_shared_file(path) {
+                Ok(lock) => return Ok(lock),
+                Err(StorageError::LockBusy) => {
+                    if start.elapsed() >= timeout {
+                        return Err(StorageError::LockBusy);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+    }
+
+    fn try_acquire_file(path: &Path) -> Result<Self, StorageError> {
+        let file = Self::open_lock_file(path)?;
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Self { file }),
             Err(error) if is_lock_busy(&error) => Err(StorageError::LockBusy),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn try_acquire_shared_file(path: &Path) -> Result<Self, StorageError> {
+        let file = Self::open_lock_file(path)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(Self { file }),
+            Err(error) if is_lock_busy(&error) => Err(StorageError::LockBusy),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn open_lock_file(path: &Path) -> Result<File, StorageError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?)
     }
 }
 
@@ -305,4 +341,21 @@ pub fn fsync_directory_with(path: &Path, durability: Durability) -> Result<(), S
 pub(crate) fn sync_file(path: &Path) -> Result<(), StorageError> {
     OpenOptions::new().write(true).open(path)?.sync_all()?;
     Ok(())
+}
+
+/// Atomically write an internal metadata file (session markers, leases).
+///
+/// Core code calls this instead of `atomic_write` directly so the write
+/// boundary stays in `metro-vrw`.
+pub fn write_internal_file(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    atomic_write_with(path, bytes, Durability::Critical)
+}
+
+/// Remove a file. `NotFound` is success: internal markers are best effort.
+pub fn remove_file(path: &Path) -> Result<(), StorageError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }

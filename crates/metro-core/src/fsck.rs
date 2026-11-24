@@ -205,10 +205,7 @@ pub fn add_pack_problems(report: &mut FsckReport, store: &ObjectStore) -> Result
 pub fn run_all(
     store: &ObjectStore,
     metro_dir: &Path,
-    lines: &[(LineId, String)],
-    tags: &[(String, ObjectId)],
-    tombstones: &[(String, ObjectId)],
-    pins: &[(String, ObjectId)],
+    inputs: &reachability::RootInputs<'_>,
     max_path_bytes: usize,
 ) -> Result<FsckReport, CoreError> {
     let mut merged = FsckReport::default();
@@ -217,7 +214,7 @@ pub fn run_all(
     let mut roots = Roots::default();
     let mut refs_readable = true;
 
-    for (id, name) in lines {
+    for (id, name) in inputs.lines {
         let snapshot = reachability::snapshot_line_cached(&cache, metro_dir, *id, name);
         for warning in line_warnings(&snapshot, name) {
             warnings.insert(warning);
@@ -229,7 +226,7 @@ pub fn run_all(
 
     // Tags and tombstones must point at commits. Their heads are roots either
     // way, so a corrupt tag cannot make an object look deletable.
-    for (name, head) in tags {
+    for (name, head) in inputs.tags {
         match store.read(*head) {
             Ok(metro_domain::Object::Commit(_)) => {}
             Ok(other) => merged.errors.push(FsckIssue {
@@ -242,7 +239,7 @@ pub fn run_all(
             }),
         }
     }
-    for (id, head) in tombstones {
+    for (id, head) in inputs.tombstones {
         match store.read(*head) {
             Ok(metro_domain::Object::Commit(_)) => {}
             Ok(other) => merged.errors.push(FsckIssue {
@@ -255,7 +252,7 @@ pub fn run_all(
             }),
         }
     }
-    let meta = reachability::meta_roots(tags, tombstones, pins);
+    let meta = reachability::meta_roots(inputs);
     roots.entries.extend(meta.entries);
     roots.errors.extend(meta.errors);
 

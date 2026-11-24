@@ -82,6 +82,7 @@ type ReachabilityInputs = (
     Vec<(String, ObjectId)>,
     Vec<(String, ObjectId)>,
     Vec<(String, ObjectId)>,
+    Vec<(String, ObjectId)>,
 );
 
 /// How a merge finished (D11).
@@ -3444,7 +3445,8 @@ impl Repository {
             tombstones.push((id, head));
         }
         let pins = self.pin_store().ids()?;
-        Ok((lines, tags, tombstones, pins))
+        let sessions = crate::addon_session::roots(&self.metro_dir)?;
+        Ok((lines, tags, tombstones, pins, sessions))
     }
 
     // ---------------------------------------------------------------- pin
@@ -3489,14 +3491,18 @@ impl Repository {
     /// only: deletion is `gc`. Missing/broken roots are an error (dangling
     /// references), not orphans.
     pub fn orphans(&self) -> Result<Vec<ObjectId>, CoreError> {
-        let (lines, tags, tombstones, pins) = self.reachability_inputs()?;
+        let (lines, tags, tombstones, pins, sessions) = self.reachability_inputs()?;
+        let inputs = crate::reachability::RootInputs {
+            lines: &lines,
+            tags: &tags,
+            tombstones: &tombstones,
+            pins: &pins,
+            sessions: &sessions,
+        };
         let analysis = crate::reachability::analyze(
             &self.store,
             &self.metro_dir,
-            &lines,
-            &tags,
-            &tombstones,
-            &pins,
+            &inputs,
             self.config.max_path_bytes,
         );
         if !analysis.ok() {
@@ -3609,15 +3615,19 @@ impl Repository {
 
     /// Check every line, tag, tombstone and pin in the repository.
     pub fn fsck_all_lines(&self) -> Result<crate::fsck::FsckReport, CoreError> {
-        let (lines, tags, tombstones, pins) = self.reachability_inputs()?;
+        let (lines, tags, tombstones, pins, sessions) = self.reachability_inputs()?;
         let start = profile::stamp();
+        let inputs = crate::reachability::RootInputs {
+            lines: &lines,
+            tags: &tags,
+            tombstones: &tombstones,
+            pins: &pins,
+            sessions: &sessions,
+        };
         let report = crate::fsck::run_all(
             &self.store,
             &self.metro_dir,
-            &lines,
-            &tags,
-            &tombstones,
-            &pins,
+            &inputs,
             self.config.max_path_bytes,
         )?;
         let mut report = report;
@@ -3663,6 +3673,10 @@ impl Repository {
     /// rerun retires.
     pub fn gc(&self, dry_run: bool) -> Result<GcReport, CoreError> {
         let _repo = self.repo_lock()?;
+        // Fail closed while an addon session holds the shared read lease
+        // (M-1 / M-2). Taking this before the line locks keeps the order
+        // repo -> addons -> lines consistent with `addon run`.
+        let _sessions = crate::addon_session::lock_for_gc(&self.metro_dir, self.lock_timeout)?;
         let _locks = self.lock_all_lines()?;
         let check = self.fsck_all_lines()?;
         if !check.ok() {
@@ -3670,14 +3684,18 @@ impl Repository {
                 "gc refused: fsck reports errors".to_owned(),
             ));
         }
-        let (lines, tags, tombstones, pins) = self.reachability_inputs()?;
+        let (lines, tags, tombstones, pins, sessions) = self.reachability_inputs()?;
+        let inputs = crate::reachability::RootInputs {
+            lines: &lines,
+            tags: &tags,
+            tombstones: &tombstones,
+            pins: &pins,
+            sessions: &sessions,
+        };
         let analysis = crate::reachability::analyze(
             &self.store,
             &self.metro_dir,
-            &lines,
-            &tags,
-            &tombstones,
-            &pins,
+            &inputs,
             self.config.max_path_bytes,
         );
         if !analysis.ok() {
@@ -3689,6 +3707,18 @@ impl Repository {
             return Err(CoreError::Config(format!(
                 "gc refused: reachability is incomplete: {first}"
             )));
+        }
+        // With the exclusive session lock held, every marker still present is
+        // from a crashed session; its head was added above as a root, so this
+        // GC keeps it and the next one may collect it.
+        let pruned = crate::addon_session::prune_stale(&self.metro_dir)?;
+        if pruned > 0 {
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "addon.session.prune",
+                ObjectId::ZERO,
+                self.durability(),
+            );
         }
         let reachable = analysis.reachable;
 
@@ -6033,14 +6063,18 @@ mod tests {
     }
 
     fn analyze_repo(repo: &Repository) -> crate::reachability::Reachability {
-        let (lines, tags, tombstones, pins) = repo.reachability_inputs().unwrap();
+        let (lines, tags, tombstones, pins, sessions) = repo.reachability_inputs().unwrap();
+        let inputs = crate::reachability::RootInputs {
+            lines: &lines,
+            tags: &tags,
+            tombstones: &tombstones,
+            pins: &pins,
+            sessions: &sessions,
+        };
         crate::reachability::analyze(
             repo.store(),
             repo.metro_dir(),
-            &lines,
-            &tags,
-            &tombstones,
-            &pins,
+            &inputs,
             repo.config().max_path_bytes,
         )
     }
@@ -7538,5 +7572,82 @@ mod tests {
         let rebuilt = repo.read_index().unwrap();
         assert_eq!(rebuilt.head, external_id);
         assert!(!rebuilt.entries().iter().any(|entry| entry.path == "b.txt"));
+    }
+
+    #[test]
+    fn gc_is_refused_while_an_addon_session_runs() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        repo.stage_file("a.txt").unwrap();
+        repo.commit("first").unwrap();
+
+        let session = crate::addon_session::ActiveSession::begin(
+            repo.metro_dir(),
+            "demo",
+            "1.0.0",
+            repo.line_id(),
+            repo.head().unwrap(),
+        )
+        .unwrap();
+        let marker = session.marker_path().to_path_buf();
+        assert!(marker.is_file());
+
+        let error = repo.gc(false).unwrap_err();
+        assert!(
+            matches!(error, CoreError::Config(ref message) if message.contains("addon session")),
+            "{error:?}"
+        );
+        assert!(marker.is_file());
+
+        drop(session);
+        assert!(!marker.exists());
+        repo.gc(false).unwrap();
+    }
+
+    #[test]
+    fn gc_prunes_a_stale_session_marker_and_keeps_its_head() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        repo.stage_file("a.txt").unwrap();
+        let head = repo.commit("first").unwrap();
+
+        // Simulate a crashed session: a valid marker with no live lease.
+        let active = repo.metro_dir().join(crate::addon_session::ACTIVE_DIR);
+        fs::create_dir_all(&active).unwrap();
+        let marker = active.join("stale.toml");
+        fs::write(
+            &marker,
+            format!(
+                "session = \"stale\"\nname = \"demo\"\nversion = \"1.0.0\"\nline = \"{}\"\nhead = \"{}\"\nstarted_ns = 0\npid = 1\n",
+                repo.line_id().to_hex(),
+                head.to_hex()
+            ),
+        )
+        .unwrap();
+
+        repo.gc(false).unwrap();
+        assert!(!marker.exists());
+        assert!(repo.store().exists(head));
+    }
+
+    #[test]
+    fn gc_fails_closed_on_an_unreadable_session_marker() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        repo.stage_file("a.txt").unwrap();
+        repo.commit("first").unwrap();
+
+        let active = repo.metro_dir().join(crate::addon_session::ACTIVE_DIR);
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("broken.toml"), "not = [valid").unwrap();
+
+        let error = repo.gc(false).unwrap_err();
+        assert!(
+            matches!(error, CoreError::Config(ref message) if message.contains("addon session marker")),
+            "{error:?}"
+        );
     }
 }
