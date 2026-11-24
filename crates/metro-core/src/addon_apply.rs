@@ -115,9 +115,7 @@ pub fn apply(ctx: &ApplyContext<'_>, params: &Value) -> Result<Value, ApiError> 
     // worktree write so a crash is always recoverable.
     write_marker_and_backups(&vrw, ctx, &txid, &changed, &backups, STATE_APPLYING)?;
 
-    let outcome = apply_changes(
-        &vrw, ctx, &line_repo, &request, &changes, &backups, deadline,
-    );
+    let outcome = apply_changes(ctx, &line_repo, &request, &changes, &backups, deadline);
 
     match outcome {
         Ok(commit) => {
@@ -894,7 +892,6 @@ fn rolled_back_marker(marker: &Marker) -> Marker {
 // ------------------------------------------------------------- applying
 
 fn apply_changes(
-    vrw: &Vrw,
     ctx: &ApplyContext<'_>,
     line_repo: &Repository,
     request: &Request,
@@ -903,27 +900,66 @@ fn apply_changes(
     deadline: Instant,
 ) -> Result<Option<String>, ApiError> {
     let worktree_changes = worktree_changes(changes);
-    vrw.transaction(Scope::Line(ctx.line_id), Actor::Cli, |tx| {
-        tx.apply_worktree(&worktree_changes)
-    })
-    .map_err(map_vrw)?;
-
-    restore_exec_modes(ctx.repo.root(), changes, backups);
-    check_deadline(deadline)?;
-
-    if request.stage {
-        stage_changes(line_repo, ctx.line_id, changes, deadline)?;
-        check_deadline(deadline)?;
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    for change in changes {
+        match change {
+            Change::Put { path, .. } => add.push(path.as_str().to_owned()),
+            Change::Delete { path } => remove.push(path.as_str().to_owned()),
+            Change::Rename { from, to } => {
+                remove.push(from.as_str().to_owned());
+                add.push(to.as_str().to_owned());
+            }
+        }
     }
 
-    let commit = match &request.commit {
-        Some(message) => {
-            check_deadline(deadline)?;
-            Some(line_repo.commit(message).map_err(map_core)?.to_string())
-        }
-        None => None,
-    };
-    Ok(commit)
+    // One lock for worktree + index + commit (M-20). The index is assembled in
+    // memory and written only through the commit protocol, so a failed commit
+    // leaves no phantom staged entries (M-23).
+    let mut outcome: Option<Result<Option<String>, ApiError>> = None;
+    line_repo
+        .with_line_tx(|tx| {
+            outcome = Some((|| -> Result<Option<String>, ApiError> {
+                tx.apply_worktree(&worktree_changes).map_err(map_vrw)?;
+                restore_exec_modes(ctx.repo.root(), changes, backups);
+                check_deadline(deadline)?;
+
+                if !request.stage && request.commit.is_none() {
+                    return Ok(None);
+                }
+                let mut index = line_repo.open_index_tx(tx).map_err(map_core)?;
+                if request.stage && (!add.is_empty() || !remove.is_empty()) {
+                    index.written_at_ns = now_ns();
+                    line_repo
+                        .stage_paths_into_index_tx(tx, &mut index, &add, &remove)
+                        .map_err(map_core)?;
+                    check_deadline(deadline)?;
+                }
+                match &request.commit {
+                    Some(message) => {
+                        check_deadline(deadline)?;
+                        let commit = line_repo
+                            .commit_index_with_tx(tx, index, message, &[], false, None, &[])
+                            .map_err(map_core)?;
+                        Ok(Some(commit.to_string()))
+                    }
+                    None => {
+                        if request.stage {
+                            line_repo.write_index_tx(tx, &index).map_err(map_core)?;
+                        }
+                        Ok(None)
+                    }
+                }
+            })());
+            Ok(())
+        })
+        .map_err(map_core)?;
+    outcome.unwrap_or_else(|| {
+        Err(api_error(
+            "INTERNAL_ERROR",
+            "The apply transaction ended without a result.",
+        ))
+    })
 }
 
 fn worktree_changes(changes: &[Change]) -> Vec<WorktreeChange> {
@@ -980,62 +1016,6 @@ fn restore_exec_modes(root: &Path, changes: &[Change], backups: &[Backup]) {
     {
         let _ = (root, changes, backups);
     }
-}
-
-fn stage_changes(
-    line_repo: &Repository,
-    line: LineId,
-    changes: &[Change],
-    deadline: Instant,
-) -> Result<(), ApiError> {
-    let mut existing = Vec::new();
-    let mut removed = Vec::new();
-    for change in changes {
-        match change {
-            Change::Put { path, .. } => existing.push(path.as_str().to_owned()),
-            Change::Delete { path } => removed.push(path.as_str().to_owned()),
-            Change::Rename { from, to } => {
-                removed.push(from.as_str().to_owned());
-                existing.push(to.as_str().to_owned());
-            }
-        }
-    }
-
-    if !existing.is_empty() {
-        check_deadline(deadline)?;
-        line_repo.add_paths(&existing).map_err(map_core)?;
-    }
-    if !removed.is_empty() {
-        // `add_paths` refuses missing paths, so deletions are written to the
-        // index directly. This mirrors the core `write_index_tx` header
-        // update: head / generation come from the line ref.
-        let mut index = line_repo.read_index().map_err(map_core)?;
-        for path in &removed {
-            index.remove(path);
-        }
-        let ref_state = line_repo.ref_state().map_err(map_core)?;
-        index.head = ref_state.head;
-        index.index_generation = ref_state.generation;
-        index.written_at_ns = now_ns();
-        let bytes = index.encode().map_err(map_core)?;
-        let relative = index_repo_path(line_repo)?;
-        let vrw = open_vrw(line_repo)?;
-        vrw.transaction(Scope::Line(line), Actor::Cli, |tx| {
-            tx.write_repo_file(&relative, &bytes)
-        })
-        .map_err(map_vrw)?;
-    }
-    Ok(())
-}
-
-fn index_repo_path(repo: &Repository) -> Result<RepoPath, ApiError> {
-    let relative = repo
-        .index_path()
-        .strip_prefix(repo.metro_dir())
-        .map_err(|_| api_error("INTERNAL_ERROR", "The index path is outside .metro."))?
-        .to_string_lossy()
-        .replace('\\', "/");
-    RepoPath::parse(&relative).map_err(|_| api_error("INTERNAL_ERROR", "The index path is denied."))
 }
 
 fn restore_backups(vrw: &Vrw, line: LineId, backups: &[Backup]) -> Result<(), ApiError> {
@@ -1185,6 +1165,12 @@ fn map_core(error: CoreError) -> ApiError {
         CoreError::Storage(metro_storage::StorageError::LockBusy) => {
             api_error("APPLY_CONFLICT", "The repository is busy; retry.")
         }
+        CoreError::RebaseRequired(message) => api_error(
+            "APPLY_CONFLICT",
+            format!(
+                "The repository index is out of date ({message}); run `metro fsck --rebuild-index` and retry."
+            ),
+        ),
         _ => api_error("INTERNAL_ERROR", "The apply operation failed."),
     }
 }
@@ -1340,6 +1326,50 @@ mod tests {
         assert!(status.staged.is_empty(), "{status:?}");
         assert!(status.unstaged.is_empty(), "{status:?}");
         assert!(status.untracked.is_empty(), "{status:?}");
+    }
+
+    #[cfg(feature = "fault")]
+    #[test]
+    fn failed_commit_leaves_no_phantom_staged_entries() {
+        use metro_test_support::{clear, install, FaultPoint};
+
+        let fixture = fixture("commit-fail");
+        let dir = &fixture._dir;
+        let repo = &fixture.repo;
+        write(dir, "keep.txt", b"keep\n");
+        commit_all(repo, "base");
+
+        let staging = TestDir::new("commit-fail-staging");
+        fs::write(staging.path().join("new.txt"), b"new\n").unwrap();
+        let params = json!({
+            "changes": [
+                {"op": "put", "path": "new.txt", "staging": "new.txt"}
+            ],
+            "stage": true,
+            "commit": {"message": "must fail"}
+        });
+        let capabilities = all_capabilities();
+        let context = ctx(repo, staging.path(), &capabilities);
+
+        // Fail after `index.next` is written but before the ref moves.
+        let _plan = install(FaultPoint::BeforeRefReplace);
+        let result = apply(&context, &params);
+        clear();
+
+        assert!(result.is_err(), "injected ref failure must abort apply");
+        // The worktree is restored and the index still holds the old base:
+        // nothing was staged on disk (M-23).
+        assert!(!dir.path().join("new.txt").exists());
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty(), "{status:?}");
+        assert!(status.unstaged.is_empty(), "{status:?}");
+
+        // Recovery discards the stale index.next without rebuilding the index.
+        let reopened = Repository::open(dir.path()).unwrap();
+        reopened.recover().unwrap();
+        let status = reopened.status().unwrap();
+        assert!(status.staged.is_empty(), "{status:?}");
+        assert!(!dir.path().join("new.txt").exists());
     }
 
     #[test]

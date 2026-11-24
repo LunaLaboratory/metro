@@ -1,6 +1,6 @@
 # MetroAPI v2 仕様（write / capability）
 
-- 版: 1.0
+- 版: 1.1
 
 - 状態: **仕様決定済み（2026-11-19）。実装前**
 - 関連: `METRO-API.md`（v1、凍結）、`TIMETABLE.md`（v0.1）、`ADDON-V2.md`、`VRW-API.md`
@@ -258,6 +258,28 @@ MetroAPI v2 は v1 の error に加えて次を返す。
 9. SDK が heartbeat を自動送信する。
 10. Timetable v0.1 の既存テストが green（envelope 不変）。
 
+## 10. repo.apply の原子性（v1.1 / 2026-11-25）
+
+`repo.apply` の worktree / index / commit を **1 つの line lock** で行うようにした
+（M-20 / M-23）。
+
+- worktree 変更、index の組み立て、commit を同じ transaction 内で実行する。
+- index はメモリ上で組み立て、`index.next` → ref CAS → rename の
+  commit プロトコルでのみ永続化する。
+- したがって **commit が失敗した場合、index には staged 変更が残らない**。
+  worktree は既存どおり backup から復元する。
+- `stage = true` で `commit` なしの場合は、同じ transaction の最後に index を
+  1 回だけ書く。
+- 失敗時の `index.next` は recovery が「ref と一致しない next」として破棄する
+  （index は保持される）。
+
+追加のエラー:
+
+| code | 意味 |
+|---|---|
+| `APPLY_CONFLICT`（既存） | index の基準が ref とずれている場合も返す。ユーザーは `metro fsck --rebuild-index` が必要 |
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
+- 2026-11-25: v1.1 §10 に `repo.apply` の単一トランザクション化（M-20 / M-23）を追記。

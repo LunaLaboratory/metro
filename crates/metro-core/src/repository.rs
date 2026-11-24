@@ -1647,7 +1647,11 @@ impl Repository {
         )
     }
 
-    fn write_index_tx(&self, tx: &metro_vrw::Tx<'_>, index: &Index) -> Result<(), CoreError> {
+    pub(crate) fn write_index_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        index: &Index,
+    ) -> Result<(), CoreError> {
         // Keep `head` / `index_generation` as the base the entries were staged
         // against. Overwriting them with the *current* ref head hides drift
         // after an external push (M-15 / M-17).
@@ -1657,8 +1661,48 @@ impl Repository {
         Ok(())
     }
 
+    /// Locked base index for a caller that will modify it in memory.
+    ///
+    /// Runs recovery and verifies the index base, but does not write anything.
+    pub(crate) fn open_index_tx(&self, tx: &metro_vrw::Tx<'_>) -> Result<Index, CoreError> {
+        self.ensure_line_open()?;
+        self.recover_locked(tx)?;
+        let index = self.read_index()?;
+        let ref_state = self.ref_state()?;
+        if index.head != ref_state.head || index.index_generation != ref_state.generation {
+            return Err(CoreError::RebaseRequired(rebase_message(
+                Some(index.head),
+                ref_state.head,
+            )));
+        }
+        Ok(index)
+    }
+
+    /// Stage `add` paths and drop `remove` paths in an in-memory index.
+    ///
+    /// Blobs are written through `tx`; the index file is left untouched. The
+    /// caller either commits the index (`commit_index_with_tx`) or writes it
+    /// with `write_index_tx`, so a failed commit leaves no staged changes.
+    pub(crate) fn stage_paths_into_index_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        index: &mut Index,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<(), CoreError> {
+        for path in remove {
+            let relative = worktree::normalize_relative(path)?;
+            index.remove(&relative);
+        }
+        for path in add {
+            let relative = worktree::normalize_relative(path)?;
+            self.stage_into_index(tx, index, &relative)?;
+        }
+        Ok(())
+    }
+
     /// Run `f` in a line-locked VRW transaction at the current line.
-    fn with_line_tx<T>(
+    pub(crate) fn with_line_tx<T>(
         &self,
         f: impl FnOnce(&metro_vrw::Tx<'_>) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
@@ -2512,9 +2556,38 @@ impl Repository {
         }
         self.ensure_line_open()?;
         self.recover_locked(tx)?;
-
-        let ref_state = self.ref_state()?;
         let index = self.read_index()?;
+        self.commit_index_with_tx(
+            tx,
+            index,
+            message,
+            extra_mounts,
+            allow_empty,
+            signer,
+            remove_mounts,
+        )
+    }
+
+    /// Commit an index assembled in memory.
+    ///
+    /// `repo.apply` stages into a local `Index` and commits it in one
+    /// transaction (M-20 / M-23): if the commit fails, the on-disk index was
+    /// never written, so no phantom staged entries remain.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_index_with_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        index: Index,
+        message: &str,
+        extra_mounts: &[MountEntry],
+        allow_empty: bool,
+        signer: Option<&[u8; 32]>,
+        remove_mounts: &[String],
+    ) -> Result<ObjectId, CoreError> {
+        if message.trim().is_empty() {
+            return Err(CoreError::EmptyCommitMessage);
+        }
+        let ref_state = self.ref_state()?;
         // The index entries are the staged tree. If the ref moved after
         // `recover_locked` (external push, another process), committing would
         // record a tree that silently reverts those commits (M-15).
