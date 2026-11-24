@@ -59,6 +59,7 @@ commands:
   checkout [--force] <rev>
   reset --soft|--mixed|--hard <rev>
   fsck [--rebuild-index] [--prune-temp] [--orphans]
+  index migrate [--force] [--json]
   recover
   line add <name> [--from <rev>]
   line list [--all]
@@ -300,6 +301,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "checkout" => cmd_checkout(&global, rest),
         "reset" => cmd_reset(&global, rest),
         "fsck" => cmd_fsck(&global, rest),
+        "index" => cmd_index(&global, rest),
         "recover" => cmd_recover(&global, rest),
         "line" => cmd_line(&global, rest),
         "change" => cmd_change(&global, rest),
@@ -5749,6 +5751,42 @@ fn matches_filter(path: &str, filter: &str) -> bool {
     path.strip_prefix(filter)
         .map(|rest| rest.starts_with('/'))
         .unwrap_or(false)
+}
+
+fn cmd_index(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let Some(sub) = args.first() else {
+        return Err(usage("index requires migrate"));
+    };
+    match sub.as_str() {
+        "migrate" => cmd_index_migrate(global, &args[1..]),
+        other => Err(usage(format!("unknown index action: {other}"))),
+    }
+}
+
+fn cmd_index_migrate(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut force = false;
+    let mut json = global.json;
+    for arg in args {
+        match arg.as_str() {
+            "--force" => force = true,
+            "--json" => json = true,
+            value => return Err(usage(format!("unknown index migrate option: {value}"))),
+        }
+    }
+    let repo = global.open()?;
+    let report = repo.migrate_index(force)?;
+    if json {
+        println!(
+            "{{\"index\":{{\"backed_up\":{},\"entries\":{},\"base_assumed\":{}}}}}",
+            report.backed_up, report.entries, report.base_assumed
+        );
+    } else {
+        println!(
+            "index migrated: {} entries (backup: {}, base assumed: {})",
+            report.entries, report.backed_up, report.base_assumed
+        );
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_recover(global: &Global, args: &[String]) -> Result<u8, CliError> {

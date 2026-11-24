@@ -30,6 +30,8 @@ pub enum CoreError {
     /// Mutating operations on the same line are refused until the user rolls
     /// it back explicitly.
     ApplyIncomplete(String),
+    /// The on-disk state needs an explicit recovery step before it can be used.
+    RecoveryRequired(String),
     AlreadyInitialized,
     NotInitialized,
     NoChanges,
@@ -122,6 +124,7 @@ impl std::fmt::Display for CoreError {
                 f,
                 "an addon apply is incomplete (txid {txid}); run `metro addon apply --list`, then `metro addon apply --rollback {txid}`"
             ),
+            Self::RecoveryRequired(message) => write!(f, "recovery required: {message}"),
             Self::AlreadyInitialized => f.write_str("repository already initialized"),
             Self::NotInitialized => f.write_str("repository not initialized"),
             Self::NoChanges => f.write_str("nothing to commit"),

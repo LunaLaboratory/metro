@@ -389,6 +389,10 @@ Signature {
 
 ### 8.1 index
 
+> **2026-11-25 改訂（M-18 / M-21）:** 以下の v1 表は初期仕様。実装は §8.1.1 の v2。
+> `base_generation` / `locks/index-<id>.lock` / `IndexConflict` / `metro index reload` は
+> 実装していない（line lock と `RebaseRequired` を使う）。
+
 バイナリ形式 v1:
 
 ```text
@@ -408,6 +412,35 @@ checksum: [u8; 32]                  # BLAKE3
 - 不一致時は `IndexConflict`。呼び出し側は再読込してリトライする。
 - `metro index reload` で HEAD から再構築できる。
 - stat cache は正しさの根拠ではなく、変更検出を高速化するヒントとして扱う。
+
+### 8.1.1 実装の index 形式（v2 / 2026-11-25）
+
+```text
+magic: "METROIDX" (8 bytes)
+version: u32 (2)
+line_id: [u8; 16]
+base_head: [u8; 32]        # この index が基づく commit
+index_generation: u64      # base_head の ref generation
+written_at_ns: i64
+base_assumed: u8           # 1 = v1 から読み、base が証明できない
+entry_count: u32
+entries: [IndexEntry; entry_count]  # path 昇順
+checksum: [u8; 32]                  # BLAKE3
+```
+
+- v1（version 1）も読める。v1 は `base_assumed = true` として扱う。
+  v1 の `head` は旧実装が保存のたびに現在の ref で上書きしていたため、
+  base を証明できない。
+- 書き込みは常に v2。v1 を読んで書いた場合も `base_assumed = true` を残す。
+- 排他は **line lock**（`.metro/locks/lines/<id>.lock`）。index 専用 lock は無い。
+- 書き込みは現在の line lock 内で index を読み、`base_head` / generation を
+  確認してから書く。
+- `base_head != ref.head` などの不一致は `RebaseRequired`。自動 rebuild はしない。
+- `metro index migrate [--force]`:
+  - 既存 index を `index.v1.bak` に退避し、HEAD から再構築して v2 にする。
+  - v2 で `base_assumed = false` なら no-op（staged を捨てない）。
+  - 壊れた index は `--force` が必要（`RecoveryRequired`）。
+- `metro index reload` は実装していない（`fsck --rebuild-index` が同等）。
 
 `IndexEntry`:
 

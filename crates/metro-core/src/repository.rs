@@ -167,6 +167,16 @@ pub struct LogEntry {
     pub commit: Commit,
 }
 
+/// Result of `metro index migrate` (M-21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexMigration {
+    /// A backup (`index.v1.bak`) was written.
+    pub backed_up: bool,
+    pub entries: usize,
+    /// The input was a v1 index whose base could not be proven.
+    pub base_assumed: bool,
+}
+
 #[derive(Debug)]
 pub struct Repository {
     root: PathBuf,
@@ -4364,6 +4374,59 @@ impl Repository {
     }
 
     /// Rebuild the index from the current ref head. Staged changes are lost.
+    /// Migrate the index to the v2 format (M-21).
+    ///
+    /// v1 `head` was overwritten on every save, so its base cannot be proven.
+    /// Migration therefore backs up the old file and rebuilds the index from
+    /// the current HEAD. A corrupt index needs `force`.
+    pub fn migrate_index(&self, force: bool) -> Result<IndexMigration, CoreError> {
+        self.with_line_tx(|tx| {
+            let path = self.index_path();
+            let bytes = if path.is_file() {
+                Some(fs::read(&path)?)
+            } else {
+                None
+            };
+            let mut assumed = false;
+            if let Some(bytes) = &bytes {
+                match Index::decode(bytes, self.line_id) {
+                    Ok(index) if !index.base_assumed => {
+                        // Already v2 with a proven base: do not discard staged
+                        // entries by rebuilding.
+                        return Ok(IndexMigration {
+                            backed_up: false,
+                            entries: index.entries().len(),
+                            base_assumed: false,
+                        });
+                    }
+                    Ok(_) => assumed = true,
+                    Err(CoreError::CorruptIndex(message)) => {
+                        if !force {
+                            return Err(CoreError::RecoveryRequired(format!(
+                                "index is corrupt ({message}); run `metro index migrate --force` to rebuild from HEAD"
+                            )));
+                        }
+                        assumed = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+
+            if let Some(bytes) = &bytes {
+                let backup = path.with_extension("v1.bak");
+                metro_vrw::write_internal_file(&backup, bytes)?;
+            }
+            let ref_state = self.ref_state()?;
+            let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
+            self.write_index_file_tx(tx, &rebuilt, &self.index_path())?;
+            Ok(IndexMigration {
+                backed_up: bytes.is_some(),
+                entries: rebuilt.entries().len(),
+                base_assumed: assumed,
+            })
+        })
+    }
+
     pub fn rebuild_index_from_head(&self) -> Result<(), CoreError> {
         self.with_line_tx(|tx| {
             let ref_state = self.ref_state()?;
@@ -7713,6 +7776,55 @@ mod tests {
         let (snapshot_ref, snapshot_index) = repo.consistent_state().unwrap();
         assert_eq!(snapshot_ref.head, snapshot_index.head);
         assert_eq!(snapshot_index.index_generation, snapshot_ref.generation);
+    }
+
+    #[test]
+    fn migrate_index_backs_up_v1_and_rebuilds() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        repo.stage_file("a.txt").unwrap();
+        repo.commit("base").unwrap();
+        write(&dir, "b.txt", "two\n");
+        repo.stage_file("b.txt").unwrap();
+
+        // Downgrade the on-disk index to v1 (v2 adds a byte at offset 76).
+        let path = repo.index_path();
+        let v2 = fs::read(&path).unwrap();
+        let mut v1 = v2.clone();
+        v1.remove(76);
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let payload = v1.len() - 32;
+        let checksum = metro_format::object_id(&v1[..payload]);
+        v1[payload..].copy_from_slice(checksum.as_bytes());
+        fs::write(&path, &v1).unwrap();
+
+        let report = repo.migrate_index(false).unwrap();
+        assert!(report.backed_up);
+        assert!(report.base_assumed);
+        assert!(path.with_extension("v1.bak").is_file());
+        // The explicit rebuild uses HEAD, so staged changes are discarded.
+        let index = repo.read_index().unwrap();
+        assert!(!index.base_assumed);
+        assert!(!index.entries().iter().any(|entry| entry.path == "b.txt"));
+    }
+
+    #[test]
+    fn migrate_index_requires_force_for_a_corrupt_index() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        repo.stage_file("a.txt").unwrap();
+        repo.commit("base").unwrap();
+
+        fs::write(repo.index_path(), b"garbage").unwrap();
+        let error = repo.migrate_index(false).unwrap_err();
+        assert!(matches!(error, CoreError::RecoveryRequired(_)), "{error:?}");
+
+        let report = repo.migrate_index(true).unwrap();
+        assert!(report.backed_up);
+        assert_eq!(report.entries, 1);
+        assert!(!repo.read_index().unwrap().base_assumed);
     }
 
     #[test]

@@ -9,8 +9,10 @@ use metro_format::object_id;
 use crate::error::CoreError;
 
 const INDEX_MAGIC: &[u8; 8] = b"METROIDX";
-const INDEX_VERSION: u32 = 1;
-const INDEX_HEADER_LEN: usize = 8 + 4 + 16 + 32 + 8 + 8 + 4;
+const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION_V1: u32 = 1;
+const INDEX_HEADER_LEN_V1: usize = 8 + 4 + 16 + 32 + 8 + 8 + 4;
+const INDEX_HEADER_LEN_V2: usize = INDEX_HEADER_LEN_V1 + 1;
 const INDEX_CHECKSUM_LEN: usize = 32;
 const MAX_INDEX_PATH_BYTES: u32 = 32_767;
 const MAX_INDEX_ENTRIES: usize = 1_000_000;
@@ -99,9 +101,12 @@ impl IndexEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Index {
     pub line_id: LineId,
+    /// Commit the entries are based on (v2 `base_head`; v1 `head`).
     pub head: ObjectId,
     pub index_generation: u64,
     pub written_at_ns: i64,
+    /// True when a v1 index was loaded and its base cannot be proven (M-21).
+    pub base_assumed: bool,
     entries: Vec<IndexEntry>,
 }
 
@@ -112,8 +117,15 @@ impl Index {
             head: ObjectId::ZERO,
             index_generation: 0,
             written_at_ns: 0,
+            base_assumed: false,
             entries: Vec::new(),
         }
+    }
+
+    /// Mark the base as assumed (v1 migration); chainable.
+    pub fn with_base_assumed(mut self, assumed: bool) -> Self {
+        self.base_assumed = assumed;
+        self
     }
 
     pub fn new(
@@ -162,6 +174,7 @@ impl Index {
             head,
             index_generation,
             written_at_ns,
+            base_assumed: false,
             entries,
         })
     }
@@ -212,13 +225,15 @@ impl Index {
             }
             merged.push(entry);
         }
-        *self = Index::new(
+        let mut next = Index::new(
             self.line_id,
             self.head,
             self.index_generation,
             self.written_at_ns,
             merged,
         )?;
+        next.base_assumed = self.base_assumed;
+        *self = next;
         Ok(())
     }
 
@@ -257,6 +272,7 @@ impl Index {
         writer.put_bytes(self.head.as_bytes());
         writer.put_u64(self.index_generation);
         writer.put_i64(self.written_at_ns);
+        writer.put_bytes(&[u8::from(self.base_assumed)]);
         writer.put_u32(entry_count);
         for entry in &self.entries {
             writer.put_string(&entry.path);
@@ -275,7 +291,7 @@ impl Index {
     }
 
     pub fn decode(bytes: &[u8], line_id: LineId) -> Result<Self, CoreError> {
-        if bytes.len() < INDEX_HEADER_LEN + INDEX_CHECKSUM_LEN {
+        if bytes.len() < INDEX_HEADER_LEN_V1 + INDEX_CHECKSUM_LEN {
             return Err(CoreError::CorruptIndex("index is too short".to_owned()));
         }
         let payload_len = bytes.len() - INDEX_CHECKSUM_LEN;
@@ -288,10 +304,13 @@ impl Index {
             return Err(CoreError::CorruptIndex("bad magic".to_owned()));
         }
         let version = reader.read_u32()?;
-        if version != INDEX_VERSION {
+        if version != INDEX_VERSION && version != INDEX_VERSION_V1 {
             return Err(CoreError::CorruptIndex(format!(
                 "unsupported version: {version}"
             )));
+        }
+        if version == INDEX_VERSION && bytes.len() < INDEX_HEADER_LEN_V2 + INDEX_CHECKSUM_LEN {
+            return Err(CoreError::CorruptIndex("index is too short".to_owned()));
         }
         let stored_line_id = reader.read_line_id()?;
         if stored_line_id != line_id {
@@ -300,6 +319,12 @@ impl Index {
         let head = reader.read_object_id()?;
         let index_generation = reader.read_u64()?;
         let written_at_ns = reader.read_i64()?;
+        let base_assumed = if version == INDEX_VERSION_V1 {
+            // v1 overwrote `head` on every save, so its base cannot be proven.
+            true
+        } else {
+            reader.read_bytes(1)?[0] != 0
+        };
         let entry_count = reader.read_u32()? as usize;
         if entry_count > MAX_INDEX_ENTRIES {
             return Err(CoreError::CorruptIndex(format!(
@@ -354,7 +379,8 @@ impl Index {
                 }
             }
         }
-        let index = Self::new(line_id, head, index_generation, written_at_ns, entries)?;
+        let index = Self::new(line_id, head, index_generation, written_at_ns, entries)?
+            .with_base_assumed(base_assumed);
         Ok(index)
     }
 
@@ -665,6 +691,7 @@ mod tests {
         writer.put_bytes(ObjectId::ZERO.as_bytes());
         writer.put_u64(0);
         writer.put_i64(0);
+        writer.put_bytes(&[0]);
         writer.put_u32(entries.len() as u32);
         for entry in entries {
             writer.put_string(&entry.path);
@@ -711,6 +738,7 @@ mod tests {
         writer.put_bytes(ObjectId::ZERO.as_bytes());
         writer.put_u64(0);
         writer.put_i64(0);
+        writer.put_bytes(&[0]);
         writer.put_u32(1_000_000);
         let mut bytes = writer.into_inner();
         let checksum = object_id(&bytes);
@@ -804,6 +832,37 @@ mod tests {
             index.encode(),
             Err(CoreError::CorruptIndex(message)) if message.contains("flags")
         ));
+    }
+
+    #[test]
+    fn v1_index_is_marked_base_assumed_and_v2_roundtrips() {
+        let line = LineId::from_bytes([1; 16]);
+        let index = Index::new(
+            line,
+            ObjectId::from_bytes([3; 32]),
+            4,
+            5,
+            vec![entry("a.txt")],
+        )
+        .unwrap();
+        let v2 = index.encode().unwrap();
+        let decoded = Index::decode(&v2, line).unwrap();
+        assert!(!decoded.base_assumed);
+        assert_eq!(decoded.head, index.head);
+        assert_eq!(decoded.index_generation, 4);
+
+        // Downgrade the bytes to v1: drop the `base_assumed` byte (offset 76)
+        // and rewrite the version + checksum.
+        let mut v1 = v2.clone();
+        v1.remove(76);
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let payload = v1.len() - INDEX_CHECKSUM_LEN;
+        let checksum = object_id(&v1[..payload]);
+        v1[payload..].copy_from_slice(checksum.as_bytes());
+
+        let decoded = Index::decode(&v1, line).unwrap();
+        assert!(decoded.base_assumed);
+        assert_eq!(decoded.head, index.head);
     }
 
     #[test]
