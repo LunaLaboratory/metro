@@ -1056,6 +1056,70 @@ pub fn list(repo: &Repository) -> Result<Vec<ApplyEntry>, ApiError> {
     Ok(entries)
 }
 
+/// Result of `metro addon apply --prune`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub removed: usize,
+    pub kept: usize,
+}
+
+/// Remove old apply transactions (M-24).
+///
+/// Only `applied` / `rolled_back` / `failed` markers older than
+/// `older_than_ns` are removed. `preparing` / `applying` and unreadable
+/// markers are always kept.
+pub fn prune(repo: &Repository, older_than_ns: i64) -> Result<PruneReport, ApiError> {
+    let dir = repo.metro_dir().join(APPLY_DIR);
+    if !dir.is_dir() {
+        return Ok(PruneReport::default());
+    }
+    let mut report = PruneReport::default();
+    let entries = fs::read_dir(&dir)
+        .map_err(|_| api_error("INTERNAL_ERROR", "Cannot read the apply directory."))?;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            report.kept += 1;
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            report.kept += 1;
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let marker_path = entry.path().join(MARKER_FILE);
+        let text = match fs::read_to_string(&marker_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                report.kept += 1;
+                continue;
+            }
+            Err(_) => return Err(api_error("INTERNAL_ERROR", "Cannot read an apply marker.")),
+        };
+        let marker: Marker = match toml::from_str(&text) {
+            Ok(marker) => marker,
+            // A corrupt marker may still be needed for a manual recovery.
+            Err(_) => {
+                report.kept += 1;
+                continue;
+            }
+        };
+        let removable = matches!(
+            marker.state.as_str(),
+            STATE_APPLIED | STATE_ROLLED_BACK | STATE_FAILED
+        ) && marker.created_ns <= older_than_ns;
+        if removable {
+            metro_vrw::remove_dir_all(&entry.path())
+                .map_err(|error| map_core(CoreError::from(error)))?;
+            report.removed += 1;
+        } else {
+            report.kept += 1;
+        }
+    }
+    Ok(report)
+}
+
 /// Return the txid of an `applying` marker for `line`, if any.
 ///
 /// Mutating operations call this under the line lock (M-25). An unreadable
@@ -2071,6 +2135,59 @@ mod tests {
         // Rollback is the escape hatch, then mutations work again.
         rollback(repo, txid).unwrap();
         repo.stage_file("a.txt").unwrap();
+    }
+
+    #[test]
+    fn prune_removes_only_old_finished_applies() {
+        let fixture = fixture("prune");
+        let dir = &fixture._dir;
+        let repo = &fixture.repo;
+        write(dir, "a.txt", b"one\n");
+        commit_all(repo, "base");
+
+        let root = dir.path().join(".metro/addons/apply");
+        let make = |txid: &str, state: &str, created_ns: i64| {
+            let txdir = root.join(txid);
+            fs::create_dir_all(&txdir).unwrap();
+            let marker = Marker {
+                version: MARKER_VERSION,
+                txid: txid.to_owned(),
+                state: state.to_owned(),
+                created_ns,
+                line_id: repo.line_id().to_hex(),
+                addon_name: "example-tool".to_owned(),
+                addon_version: "1.2.3".to_owned(),
+                addon_digest: "a".repeat(64),
+                changed: Vec::new(),
+                backups: Vec::new(),
+                base_head: Some(repo.head().unwrap().to_hex()),
+                commit_id: None,
+                index_digest: None,
+            };
+            fs::write(txdir.join("marker.toml"), marker_bytes(&marker).unwrap()).unwrap();
+            txdir
+        };
+
+        let old_applied = make("a1", STATE_APPLIED, 10);
+        let old_rolled = make("a2", STATE_ROLLED_BACK, 10);
+        let old_failed = make("a3", STATE_FAILED, 10);
+        let old_applying = make("a4", STATE_APPLYING, 10);
+        let old_preparing = make("a5", STATE_PREPARING, 10);
+        let recent_applied = make("a6", STATE_APPLIED, 1_000);
+        let corrupt = root.join("a7");
+        fs::create_dir_all(&corrupt).unwrap();
+        fs::write(corrupt.join("marker.toml"), "not = [valid").unwrap();
+
+        let report = prune(repo, 100).unwrap();
+        assert_eq!(report.removed, 3);
+        assert_eq!(report.kept, 4);
+        assert!(!old_applied.exists());
+        assert!(!old_rolled.exists());
+        assert!(!old_failed.exists());
+        assert!(old_applying.exists());
+        assert!(old_preparing.exists());
+        assert!(recent_applied.exists());
+        assert!(corrupt.exists());
     }
 
     #[test]

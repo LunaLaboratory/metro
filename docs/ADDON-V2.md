@@ -221,6 +221,18 @@ metro addon apply --list [--json]
   - どちらでもない → `ROLLBACK_CONFLICT` で停止（推測で戻さない）。
 - `--list` は txid / state / line / addon / commit_id を新しい順に表示する。
 
+#### 4.4.2 backup の prune（M-24）
+
+```sh
+metro addon apply --prune [--keep-days <n>] [--json]
+```
+
+- 削除対象は `applied` / `rolled_back` / `failed` の marker のうち、
+  `created_ns` が cutoff より古いものだけ。
+- `preparing` / `applying` と、読めない marker は常に残す。
+- 既定は **7 日**。`--keep-days 0` で即時削除。
+- object store の GC とは別管理（`gc` は apply dir を触らない）。
+
 ---
 
 ## 5. `repo.apply`

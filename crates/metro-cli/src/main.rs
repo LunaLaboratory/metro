@@ -89,6 +89,7 @@ commands:
   addon revoke <name> [--capability <name>]
   addon apply --rollback <txid>
   addon apply --list [--json]
+  addon apply --prune [--keep-days <n>] [--json]
   addon list [--all] [--json]
   addon show <name>
   addon verify <name|file>
@@ -3222,12 +3223,23 @@ fn cmd_addon_revoke(global: &Global, args: &[String]) -> Result<u8, CliError> {
 fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut txid: Option<String> = None;
     let mut list = false;
+    let mut prune = false;
+    let mut keep_days: u64 = 7;
     let mut json = global.json;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--json" => json = true,
             "--list" => list = true,
+            "--prune" => prune = true,
+            "--keep-days" => {
+                index += 1;
+                keep_days = args
+                    .get(index)
+                    .ok_or_else(|| usage("--keep-days requires a number"))?
+                    .parse::<u64>()
+                    .map_err(|_| usage("--keep-days must be a non-negative integer"))?;
+            }
             "--rollback" => {
                 index += 1;
                 txid = Some(
@@ -3240,10 +3252,15 @@ fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
         index += 1;
     }
+    if list && (prune || txid.is_some()) {
+        return Err(usage(
+            "addon apply takes only one of --list, --prune, --rollback",
+        ));
+    }
+    if prune && txid.is_some() {
+        return Err(usage("addon apply takes either --prune or --rollback"));
+    }
     if list {
-        if txid.is_some() {
-            return Err(usage("addon apply takes either --list or --rollback"));
-        }
         let repo = global.open()?;
         let entries = addon_apply::list(&repo)
             .map_err(|error| CliError::Addon(format!("{}: {}", error.code, error.message)))?;
@@ -3282,6 +3299,29 @@ fn cmd_addon_apply(global: &Global, args: &[String]) -> Result<u8, CliError> {
                     entry.commit_id.as_deref().unwrap_or("-")
                 );
             }
+        }
+        return Ok(EXIT_OK);
+    }
+    if prune {
+        let repo = global.open()?;
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        let keep_days = keep_days.min(36_500) as i64;
+        let cutoff = now_ns.saturating_sub(keep_days.saturating_mul(86_400_000_000_000));
+        let report = addon_apply::prune(&repo, cutoff)
+            .map_err(|error| CliError::Addon(format!("{}: {}", error.code, error.message)))?;
+        if json {
+            println!(
+                "{{\"prune\":{{\"removed\":{},\"kept\":{},\"keep_days\":{}}}}}",
+                report.removed, report.kept, keep_days
+            );
+        } else {
+            println!(
+                "pruned {} transaction(s), kept {} (older than {} day(s))",
+                report.removed, report.kept, keep_days
+            );
         }
         return Ok(EXIT_OK);
     }

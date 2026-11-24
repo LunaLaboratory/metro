@@ -24,8 +24,8 @@ pub mod write;
 pub use metro_storage::Durability as PolicyDurability;
 pub use write::{
     atomic_replace, atomic_replace_with, atomic_write, atomic_write_with, fsync_directory,
-    fsync_directory_with, init_layout, remove_file, write_internal_file, write_worktree_file,
-    WriterLock, WORKTREE_TEMP_PREFIX,
+    fsync_directory_with, init_layout, remove_dir_all, remove_file, write_internal_file,
+    write_worktree_file, WriterLock, WORKTREE_TEMP_PREFIX,
 };
 
 /// Identity of a running addon. Attached to every addon write.

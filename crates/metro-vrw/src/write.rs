@@ -359,3 +359,12 @@ pub fn remove_file(path: &Path) -> Result<(), StorageError> {
         Err(error) => Err(error.into()),
     }
 }
+
+/// Remove a directory tree. `NotFound` is success.
+pub fn remove_dir_all(path: &Path) -> Result<(), StorageError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}

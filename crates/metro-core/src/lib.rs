@@ -43,7 +43,8 @@ pub use addon::{
 };
 pub use addon_api::{AddonApi, ApiError};
 pub use addon_apply::{
-    apply, list as list_applies, rollback, ApplyContext, ApplyEntry, APPLY_TIMEOUT_SECS,
+    apply, list as list_applies, prune as prune_applies, rollback, ApplyContext, ApplyEntry,
+    PruneReport, APPLY_TIMEOUT_SECS,
 };
 pub use addon_cache::{AddonCache, CacheMetadata, CachedAddon, CachedAddonView};
 pub use addon_grant::{Capability, GrantEntry, GrantIdentity, GrantState, GrantStore, Grants};
