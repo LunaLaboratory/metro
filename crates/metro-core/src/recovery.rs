@@ -2,6 +2,11 @@
 //!
 //! The decision function is intentionally separate from filesystem I/O so the
 //! state table in `docs/RECOVERY.md` can be tested exhaustively.
+//!
+//! Since 2026-11-24 (M-17 / M-27) a *present* index that disagrees with the ref
+//! is **never rebuilt automatically**: rebuilding would silently discard staged
+//! changes after an external `push`. Rebuilding only happens when the index is
+//! missing or corrupt; `metro fsck --rebuild-index` is the explicit escape.
 
 use metro_domain::ObjectId;
 
@@ -25,10 +30,15 @@ pub enum IndexRecovery {
     ApplyNext,
     /// Ref did not commit; discard the pending index.next.
     DiscardNext,
-    /// Index is missing or stale; rebuild it from ref.
+    /// Index is missing; rebuild it from ref (nothing to lose).
     RebuildIndex,
-    /// Discard a non-matching index.next and rebuild the index from ref.
+    /// Index is missing and index.next is stale; discard next, then rebuild.
     DiscardNextAndRebuildIndex,
+    /// Index exists but is based on another head; keep it and require rebase.
+    RebaseRequired,
+    /// Index exists with a different base and index.next is stale; discard the
+    /// next file, keep the index, and require rebase.
+    DiscardNextAndRebase,
 }
 
 fn matches(left: IndexState, right: RefState) -> bool {
@@ -46,16 +56,21 @@ pub fn decide(
         if matches(next, ref_state) {
             return IndexRecovery::ApplyNext;
         }
-        if !index_matches {
+        if index_matches {
+            return IndexRecovery::DiscardNext;
+        }
+        if index.is_none() {
             return IndexRecovery::DiscardNextAndRebuildIndex;
         }
-        return IndexRecovery::DiscardNext;
+        return IndexRecovery::DiscardNextAndRebase;
     }
 
     if index_matches {
         IndexRecovery::Nothing
-    } else {
+    } else if index.is_none() {
         IndexRecovery::RebuildIndex
+    } else {
+        IndexRecovery::RebaseRequired
     }
 }
 
@@ -134,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn new_mismatch_mismatch_discards_and_rebuilds() {
+    fn new_mismatch_mismatch_keeps_the_index() {
         let reference = RefState {
             head: oid(2),
             generation: 2,
@@ -149,7 +164,7 @@ mod tests {
         };
         assert_eq!(
             decide(reference, Some(index), Some(next)),
-            IndexRecovery::DiscardNextAndRebuildIndex
+            IndexRecovery::DiscardNextAndRebase
         );
     }
 
@@ -160,5 +175,37 @@ mod tests {
             generation: 2,
         };
         assert_eq!(decide(reference, None, None), IndexRecovery::RebuildIndex);
+    }
+
+    #[test]
+    fn present_mismatch_requires_rebase() {
+        let reference = RefState {
+            head: oid(2),
+            generation: 2,
+        };
+        let index = IndexState {
+            head: oid(1),
+            generation: 1,
+        };
+        assert_eq!(
+            decide(reference, Some(index), None),
+            IndexRecovery::RebaseRequired
+        );
+    }
+
+    #[test]
+    fn missing_index_with_stale_next_discards_and_rebuilds() {
+        let reference = RefState {
+            head: oid(2),
+            generation: 2,
+        };
+        let next = IndexState {
+            head: oid(3),
+            generation: 3,
+        };
+        assert_eq!(
+            decide(reference, None, Some(next)),
+            IndexRecovery::DiscardNextAndRebuildIndex
+        );
     }
 }

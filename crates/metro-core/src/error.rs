@@ -20,6 +20,11 @@ pub enum CoreError {
     RefExists,
     CorruptRef(String),
     CorruptIndex(String),
+    /// The index was staged against a different head than the ref.
+    ///
+    /// Committing would silently revert the commits that moved the ref, so the
+    /// operation stops until the user rebuilds the index explicitly.
+    RebaseRequired(String),
     AlreadyInitialized,
     NotInitialized,
     NoChanges,
@@ -104,6 +109,10 @@ impl std::fmt::Display for CoreError {
             Self::RefExists => f.write_str("ref already exists"),
             Self::CorruptRef(message) => write!(f, "corrupt ref: {message}"),
             Self::CorruptIndex(message) => write!(f, "corrupt index: {message}"),
+            Self::RebaseRequired(message) => write!(
+                f,
+                "index is out of date ({message}); run `metro fsck --rebuild-index` to discard staged changes and rebuild it"
+            ),
             Self::AlreadyInitialized => f.write_str("repository already initialized"),
             Self::NotInitialized => f.write_str("repository not initialized"),
             Self::NoChanges => f.write_str("nothing to commit"),

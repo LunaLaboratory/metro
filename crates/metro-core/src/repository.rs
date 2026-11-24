@@ -1647,10 +1647,10 @@ impl Repository {
     }
 
     fn write_index_tx(&self, tx: &metro_vrw::Tx<'_>, index: &Index) -> Result<(), CoreError> {
-        let ref_state = self.ref_state()?;
+        // Keep `head` / `index_generation` as the base the entries were staged
+        // against. Overwriting them with the *current* ref head hides drift
+        // after an external push (M-15 / M-17).
         let mut next = index.clone();
-        next.head = ref_state.head;
-        next.index_generation = ref_state.generation;
         next.written_at_ns = now_ns();
         self.write_index_file_tx(tx, &next, &self.index_path())?;
         Ok(())
@@ -2514,6 +2514,15 @@ impl Repository {
 
         let ref_state = self.ref_state()?;
         let index = self.read_index()?;
+        // The index entries are the staged tree. If the ref moved after
+        // `recover_locked` (external push, another process), committing would
+        // record a tree that silently reverts those commits (M-15).
+        if index.head != ref_state.head || index.index_generation != ref_state.generation {
+            return Err(CoreError::RebaseRequired(rebase_message(
+                Some(index.head),
+                ref_state.head,
+            )));
+        }
         let mut mounts = self.tree_entries_and_mounts_at(ref_state.head)?.1;
         mounts.retain(|mount| !remove_mounts.iter().any(|path| path == &mount.path));
         for extra in extra_mounts {
@@ -4265,11 +4274,11 @@ impl Repository {
                 head: ref_state.head,
                 generation: ref_state.generation,
             },
-            index.map(|index| IndexState {
+            index.as_ref().map(|index| IndexState {
                 head: index.head,
                 generation: index.index_generation,
             }),
-            next.map(|index| IndexState {
+            next.as_ref().map(|index| IndexState {
                 head: index.head,
                 generation: index.index_generation,
             }),
@@ -4295,6 +4304,22 @@ impl Repository {
                 let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
                 self.write_index_file_tx(tx, &rebuilt, &self.index_path())?;
                 Ok(())
+            }
+            IndexRecovery::RebaseRequired | IndexRecovery::DiscardNextAndRebase => {
+                if matches!(decision, IndexRecovery::DiscardNextAndRebase) {
+                    remove_if_exists(&self.index_next_path())?;
+                }
+                let _ = crate::audit::record_with(
+                    &self.metro_dir,
+                    "recover.rebase-required",
+                    ref_state.head,
+                    self.durability(),
+                );
+                let index_head = index.as_ref().map(|index| index.head);
+                Err(CoreError::RebaseRequired(rebase_message(
+                    index_head,
+                    ref_state.head,
+                )))
             }
         }
     }
@@ -4515,6 +4540,23 @@ fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
         Ok(()) => Ok(()),
         Err(error) if worktree::is_missing(&error) => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// First 12 hex characters of an object id, for error messages.
+fn short_id(id: ObjectId) -> String {
+    let hex = id.to_hex();
+    hex[..hex.len().min(12)].to_owned()
+}
+
+fn rebase_message(index_head: Option<ObjectId>, ref_head: ObjectId) -> String {
+    match index_head {
+        Some(head) => format!(
+            "index is based on {} but the ref is {}",
+            short_id(head),
+            short_id(ref_head)
+        ),
+        None => format!("index is missing; ref is {}", short_id(ref_head)),
     }
 }
 
@@ -7443,5 +7485,58 @@ mod tests {
             repo.read_index().unwrap().index_generation,
             ref_state.generation
         );
+    }
+
+    #[test]
+    fn external_head_move_requires_rebase_and_preserves_staged_changes() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        repo.stage_file("a.txt").unwrap();
+        repo.commit("first").unwrap();
+
+        // Stage a second file against the current head.
+        write(&dir, "b.txt", "two\n");
+        repo.stage_file("b.txt").unwrap();
+        let staged = repo.read_index().unwrap();
+        let base = repo.ref_state().unwrap();
+        assert_eq!(staged.head, base.head);
+        assert!(staged.entries().iter().any(|entry| entry.path == "b.txt"));
+
+        // Simulate another process pushing a commit: same tree, new commit
+        // object, ref moves forward. The local index still points at `base`.
+        let head = repo.read_commit(base.head).unwrap();
+        let identity = Identity::new("Other", "other@example.com", 0, 0);
+        let external = Commit::new(
+            vec![base.head],
+            head.tree(),
+            identity.clone(),
+            identity,
+            "external\n",
+            repo.line_id(),
+        )
+        .unwrap();
+        let external_id = repo
+            .vrw
+            .transaction(Scope::Repo, Actor::Core, |tx| {
+                tx.write_object(&Object::Commit(external))
+            })
+            .unwrap();
+        repo.refs().update(base.generation, external_id).unwrap();
+
+        // Committing would silently revert the external commit, so it stops.
+        let error = repo.commit("second").unwrap_err();
+        assert!(matches!(error, CoreError::RebaseRequired(_)), "{error:?}");
+
+        // The staged entry and its base are preserved (M-17 / M-27).
+        let after = repo.read_index().unwrap();
+        assert_eq!(after.head, base.head);
+        assert!(after.entries().iter().any(|entry| entry.path == "b.txt"));
+
+        // `fsck --rebuild-index` is the explicit escape hatch.
+        repo.rebuild_index_from_head().unwrap();
+        let rebuilt = repo.read_index().unwrap();
+        assert_eq!(rebuilt.head, external_id);
+        assert!(!rebuilt.entries().iter().any(|entry| entry.path == "b.txt"));
     }
 }

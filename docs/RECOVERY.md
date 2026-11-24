@@ -1,6 +1,6 @@
 # metro v0.1 RECOVERY
 
-- 版: 1.0-draft
+- 版: 1.1-draft
 - 状態: v0.1 の起動時復旧と fsck の規範
 - 日付: 2026-11-02
 - 関連: `FORMAT.md`、`STORAGE.md`、`TRANSACTIONS.md`
@@ -50,6 +50,38 @@ else:
 | 新 | なし | なし | index を再構築（`RebuildIndex`） |
 
 この判定は `metro-core` の `recovery::decide` に実装し、単体テストで固定する。
+
+> **2026-11-24 改訂（M-17 / M-27）:** 上表の
+> 「新 / 不一致 / 不一致 → 再構築」と「新 / 不一致 / なし → 再構築」は廃止した。
+> index が存在して ref と一致しない場合は **rebuild せず保持**し、
+> `RebaseRequired` を返す（§2.2）。
+
+### 2.2 非破壊の復旧（v1.1）
+
+`index` が **存在する** のに ref と一致しない場合、HEAD からの rebuild は行わない。
+rebuild すると staged 変更が無言で消えるため（push 着地後の `add` / `commit`）。
+
+| Ref | Index | index.next | 復旧 |
+|---|---|---|---|
+| 新 | 一致 | 新 | `ApplyNext` |
+| 旧 | 一致 | 新 | `DiscardNext` |
+| 新 | 不一致 | 不一致 | `DiscardNextAndRebase`（next だけ破棄し、index は保持） |
+| 新 | 不一致 | なし | `RebaseRequired`（index を保持） |
+| 新 | なし | なし | `RebuildIndex`（失うものが無いので再構築） |
+| 新 | なし | 不一致 | `DiscardNextAndRebuildIndex` |
+
+- `RebaseRequired` は `CoreError::RebaseRequired` として返り、`add` / `commit` /
+  `reset` / `checkout` / `merge` などの変更系コマンドを止める。
+- index は削除しない。`head` / `index_generation` も書き換えない
+  （`write_index_tx` は `written_at_ns` だけ更新する）。
+- commit 時にも `index.head == ref.head && index.index_generation == ref.generation`
+  を検査する。`recover_locked` の後で外部 push が入る窓（M-15）を塞ぐ。
+- 明示的な復旧は `metro fsck --rebuild-index`（staged を破棄して HEAD から再構築）。
+- 自動 rebuild は「index が無い」「index が壊れている」場合だけ。
+
+## 変更履歴（追記）
+
+- 2026-11-24: v1.1 §2.2 に非破壊の復旧（`RebaseRequired`）を追記。M-17 / M-27。
 
 ---
 
