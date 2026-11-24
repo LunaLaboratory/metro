@@ -1,6 +1,6 @@
 # Architecture
 
-- 版: 1.0-draft
+- 版: 1.1-draft
 - 対象: v0.1
 - 関連: `FORMAT.md`、`STORAGE.md`、`TRANSACTIONS.md`、`RECOVERY.md`、`COMMANDS.md`
 
@@ -66,3 +66,36 @@ metro-format ─────────┘
 - storage から CLI の都合（表示文字列・終了コード）を持ち込まない。
 - `metro-test-support` を `metro-cli` の依存に入れない。
 - `target/` や build artifact を commit しない。
+
+## 6. Typed IDs（M-14 / 2026-11-25）
+
+`metro-domain` に `CommitId` / `TreeId` / `BlobId` / `ChunkListId` を追加した。
+いずれも `ObjectId` の newtype で、**wire format は変えない**。
+
+型を付ける境界:
+
+- `RefStore::update` / `prepare_update` は `CommitId` を受ける（ref は commit を指す）。
+- `Repository::verify_new_commit` は `CommitId` / `TreeId` を受ける。
+- 型付き accessor:
+  - `Commit::tree_id()` / `Commit::parent_ids()`
+  - `TreeEntry::blob_id()` / `tree_id()` / `chunk_list_id()`
+  - `ChunkRef::blob_id()`
+  - `IndexEntry::blob()`
+
+generic な走査（`ObjectStore::read(ObjectId)`、fsck、reachability）は
+`ObjectId` のまま。型の正しさは実行時検証（`object_type` / fsck）でも確認する。
+blob / chunk の読み取り API を完全に型付きにするのは段階的に行う。
+
+## 7. Consistent reads（M-19 / 2026-11-25）
+
+`status` と `diff` は lock を取らずに ref と index を別々に読むため、commit の途中で
+「新しい ref + 古い index」を観測し得た。
+
+- `Repository::consistent_state()` を追加:
+  1. ref → index → ref を読み、前後の ref が一致し、
+     `index.head == ref.head` かつ `index.index_generation == ref.generation` なら採用。
+  2. 不一致なら数回 retry（`yield_now`）。
+  3. それでも不一致なら line lock を取って 1 回だけ読み直す。
+     それでも不一致なら `fsck --rebuild-index` を案内して失敗する。
+- `status` と CLI `diff`（HEAD / index side）はこの snapshot を使う。
+- 通常経路は lock-free のまま。書き込みと競合した場合だけ lock に落ちる。

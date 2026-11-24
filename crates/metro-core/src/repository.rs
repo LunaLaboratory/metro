@@ -1170,7 +1170,7 @@ impl Repository {
         tx: &metro_vrw::Tx<'_>,
         store: &RefStore,
         expected_generation: u64,
-        head: ObjectId,
+        head: metro_domain::CommitId,
     ) -> Result<Ref, CoreError> {
         let next = store.prepare_update(expected_generation, head)?;
         self.write_ref_record_tx(tx, store, next)?;
@@ -1186,6 +1186,38 @@ impl Repository {
 
     pub fn head(&self) -> Result<ObjectId, CoreError> {
         Ok(self.ref_state()?.head)
+    }
+
+    /// A ref/index pair that belong to the same generation (M-19).
+    ///
+    /// Readers take no lock. A commit writes `ref` and `index` in sequence, so
+    /// reading them separately can observe a transient mix. Re-read until both
+    /// agree and the ref did not move; if that keeps failing, take the line
+    /// lock for one stable read.
+    pub fn consistent_state(&self) -> Result<(Ref, Index), CoreError> {
+        for _ in 0..4 {
+            let before = self.ref_state()?;
+            let index = self.read_index()?;
+            let after = self.ref_state()?;
+            if before == after
+                && index.head == after.head
+                && index.index_generation == after.generation
+            {
+                return Ok((after, index));
+            }
+            std::thread::yield_now();
+        }
+        let _lock = self.lock()?;
+        let ref_state = self.ref_state()?;
+        let index = self.read_index()?;
+        if index.head == ref_state.head && index.index_generation == ref_state.generation {
+            Ok((ref_state, index))
+        } else {
+            Err(CoreError::Config(
+                "index is not synchronized with the ref; run `metro fsck --rebuild-index`"
+                    .to_owned(),
+            ))
+        }
     }
 
     pub fn read_index(&self) -> Result<Index, CoreError> {
@@ -1775,8 +1807,8 @@ impl Repository {
 
     pub fn status(&self) -> Result<Status, CoreError> {
         let index_start = profile::stamp();
-        let head = self.head()?;
-        let index = self.read_index()?;
+        let (ref_state, index) = self.consistent_state()?;
+        let head = ref_state.head;
         profile::since(profile::STATUS_INDEX, index_start);
         let walk_start = profile::stamp();
         let scan = worktree::scan_worktree(&self.root)?;
@@ -2208,7 +2240,7 @@ impl Repository {
             self.checkout_mounts(&mounts, false)?;
             self.write_index_file_tx(tx, &index, &self.index_path())?;
             tx.flush_pending()?;
-            self.write_ref_update_tx(tx, &self.refs, reference.generation, theirs)?;
+            self.write_ref_update_tx(tx, &self.refs, reference.generation, theirs.into())?;
             let _ = crate::audit::record_with(
                 &self.metro_dir,
                 "merge.fast-forward",
@@ -2320,7 +2352,7 @@ impl Repository {
             None => commit,
         };
         let commit_id = tx.write_object_deferred(&Object::Commit(commit))?;
-        self.verify_new_commit(commit_id, tree_id)?;
+        self.verify_new_commit(commit_id.into(), tree_id.into())?;
         tx.flush_pending()?;
         let generation = reference
             .generation
@@ -2331,7 +2363,7 @@ impl Repository {
         index.index_generation = generation;
         index.written_at_ns = now_ns();
         self.write_index_file_tx(tx, &index, &self.index_path())?;
-        self.write_ref_update_tx(tx, &self.refs, reference.generation, commit_id)?;
+        self.write_ref_update_tx(tx, &self.refs, reference.generation, commit_id.into())?;
         let _ = crate::audit::record_with(&self.metro_dir, "merge", commit_id, self.durability());
         Ok(MergeReport {
             outcome: MergeOutcome::Clean,
@@ -2715,7 +2747,7 @@ impl Repository {
             None => commit,
         };
         let commit_id = tx.write_object_deferred(&Object::Commit(commit))?;
-        self.verify_new_commit(commit_id, tree_id)?;
+        self.verify_new_commit(commit_id.into(), tree_id.into())?;
         tx.flush_pending()?;
 
         let next_generation = ref_state
@@ -2736,7 +2768,7 @@ impl Repository {
 
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::BeforeRefReplace)?;
-        self.write_ref_update_tx(tx, &self.refs, ref_state.generation, commit_id)?;
+        self.write_ref_update_tx(tx, &self.refs, ref_state.generation, commit_id.into())?;
         #[cfg(feature = "fault")]
         fault::hit(FaultPoint::AfterRefReplace)?;
 
@@ -2845,6 +2877,17 @@ impl Repository {
                 other.object_type()
             ))),
         }
+    }
+
+    /// Flatten a commit's tree into index entries.
+    pub fn tree_entries_at_commit(
+        &self,
+        commit_id: ObjectId,
+    ) -> Result<Vec<IndexEntry>, CoreError> {
+        if commit_id.is_zero() {
+            return Ok(Vec::new());
+        }
+        Ok(self.tree_entries_and_mounts_at(commit_id)?.0)
     }
 
     pub fn tree_entries(&self, tree_id: ObjectId) -> Result<Vec<IndexEntry>, CoreError> {
@@ -3490,7 +3533,7 @@ impl Repository {
             self.checkout_entries(&entries, self.line_id, target, next_generation, true)?;
         self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
         self.checkout_mounts(&mounts, true)?;
-        self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target)?;
+        self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target.into())?;
         self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
         let _ = crate::audit::record_with(&self.metro_dir, "reset.hard", target, self.durability());
         Ok(())
@@ -3522,7 +3565,7 @@ impl Repository {
             .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
         let next_index = Index::new(self.line_id, target, next_generation, now_ns(), entries)?;
         self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
-        self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target)?;
+        self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target.into())?;
         self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
         let _ = crate::audit::record_with(&self.metro_dir, "reset", target, self.durability());
         Ok(())
@@ -4493,7 +4536,13 @@ impl Repository {
     ///
     /// Parents are verified by `read_commit` in the commit path; deep history
     /// verification is `fsck`'s job.
-    fn verify_new_commit(&self, commit_id: ObjectId, tree_id: ObjectId) -> Result<(), CoreError> {
+    fn verify_new_commit(
+        &self,
+        commit_id: metro_domain::CommitId,
+        tree_id: metro_domain::TreeId,
+    ) -> Result<(), CoreError> {
+        let commit_id = commit_id.as_object();
+        let tree_id = tree_id.as_object();
         // The commit object is small; read it fully. The 100k blobs referenced
         // by the tree are checked for existence and kind only (header read),
         // not hash/decompress: `add` validated content at write time and
@@ -7645,6 +7694,28 @@ mod tests {
     }
 
     #[test]
+    fn consistent_state_rejects_a_split_index_and_ref() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+
+        let ref_state = repo.ref_state().unwrap();
+        let mut index = repo.read_index().unwrap();
+        index.head = ObjectId::from_bytes([9; 32]);
+        index.index_generation = ref_state.generation + 1;
+        index.write(&repo.index_path()).unwrap();
+
+        let error = repo.consistent_state().unwrap_err();
+        assert!(matches!(error, CoreError::Config(_)), "{error:?}");
+
+        repo.rebuild_index_from_head().unwrap();
+        let (snapshot_ref, snapshot_index) = repo.consistent_state().unwrap();
+        assert_eq!(snapshot_ref.head, snapshot_index.head);
+        assert_eq!(snapshot_index.index_generation, snapshot_ref.generation);
+    }
+
+    #[test]
     fn external_head_move_requires_rebase_and_preserves_staged_changes() {
         let dir = TestDir::new();
         let repo = init(&dir);
@@ -7679,7 +7750,9 @@ mod tests {
                 tx.write_object(&Object::Commit(external))
             })
             .unwrap();
-        repo.refs().update(base.generation, external_id).unwrap();
+        repo.refs()
+            .update(base.generation, external_id.into())
+            .unwrap();
 
         // Committing would silently revert the external commit, so it stops.
         let error = repo.commit("second").unwrap_err();

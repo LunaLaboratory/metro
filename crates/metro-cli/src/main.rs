@@ -5591,6 +5591,7 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
 
     let repo = global.open()?;
+    let snapshot = repo.consistent_state()?;
     let filters: Vec<String> = filters
         .iter()
         .map(|filter| repo_relative(&repo, filter))
@@ -5629,8 +5630,8 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     };
 
-    let left_map = side_map(&repo, &left)?;
-    let right_map = side_map(&repo, &right)?;
+    let left_map = side_map(&repo, &left, &snapshot)?;
+    let right_map = side_map(&repo, &right, &snapshot)?;
     let mut printed = 0;
     let mut read_total = 0u64;
     for path in union_keys(&left_map, &right_map) {
@@ -5682,10 +5683,14 @@ struct DiffSide {
 
 const MAX_WORKTREE_DIFF_BYTES: u64 = 64 * 1024 * 1024;
 
-fn side_map(repo: &Repository, side: &Side) -> Result<DiffSide, CliError> {
+fn side_map(
+    repo: &Repository,
+    side: &Side,
+    snapshot: &(metro_core::Ref, metro_core::Index),
+) -> Result<DiffSide, CliError> {
     let entries: Vec<IndexEntry> = match side {
-        Side::Head => repo.head_tree_entries()?,
-        Side::Index => repo.read_index()?.entries().to_vec(),
+        Side::Head => repo.tree_entries_at_commit(snapshot.0.head)?,
+        Side::Index => snapshot.1.entries().to_vec(),
         Side::Revision(revision) => repo.revision_tree_entries(revision)?,
         Side::Worktree => {
             return Ok(DiffSide {

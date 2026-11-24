@@ -111,7 +111,11 @@ impl RefStore {
         decode_ref(&bytes).map(Some)
     }
 
-    pub fn update(&self, expected_generation: u64, head: ObjectId) -> Result<Ref, CoreError> {
+    pub fn update(
+        &self,
+        expected_generation: u64,
+        head: metro_domain::CommitId,
+    ) -> Result<Ref, CoreError> {
         let next = self.prepare_update(expected_generation, head)?;
         self.write(self.read()?, next)?;
         Ok(next)
@@ -121,7 +125,7 @@ impl RefStore {
     pub fn prepare_update(
         &self,
         expected_generation: u64,
-        head: ObjectId,
+        head: metro_domain::CommitId,
     ) -> Result<Ref, CoreError> {
         let current_opt = self.read()?;
         let current = current_opt.unwrap_or(Ref::UNBORN);
@@ -132,7 +136,10 @@ impl RefStore {
             .generation
             .checked_add(1)
             .ok_or(CoreError::CorruptRef("generation overflow".to_owned()))?;
-        Ok(Ref { head, generation })
+        Ok(Ref {
+            head: head.as_object(),
+            generation,
+        })
     }
 
     pub fn write(&self, expected: Option<Ref>, next: Ref) -> Result<(), CoreError> {
@@ -209,7 +216,7 @@ mod tests {
         let dir = TestDir::new();
         let store = store(&dir);
         let head = ObjectId::from_bytes([7; 32]);
-        let updated = store.update(0, head).unwrap();
+        let updated = store.update(0, head.into()).unwrap();
         assert_eq!(updated.head, head);
         assert_eq!(updated.generation, 1);
         assert_eq!(store.read().unwrap(), Some(updated));
@@ -219,9 +226,11 @@ mod tests {
     fn stale_generation_conflicts() {
         let dir = TestDir::new();
         let store = store(&dir);
-        store.update(0, ObjectId::from_bytes([1; 32])).unwrap();
+        store
+            .update(0, ObjectId::from_bytes([1; 32]).into())
+            .unwrap();
         assert!(matches!(
-            store.update(0, ObjectId::from_bytes([2; 32])),
+            store.update(0, ObjectId::from_bytes([2; 32]).into()),
             Err(CoreError::RefConflict { .. })
         ));
     }
@@ -230,7 +239,9 @@ mod tests {
     fn detects_checksum_corruption() {
         let dir = TestDir::new();
         let store = store(&dir);
-        store.update(0, ObjectId::from_bytes([1; 32])).unwrap();
+        store
+            .update(0, ObjectId::from_bytes([1; 32]).into())
+            .unwrap();
         let path = store.path();
         let mut bytes = fs::read(path).unwrap();
         bytes[12] ^= 0xff;

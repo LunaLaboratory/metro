@@ -29,6 +29,11 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
+    /// Typed blob id (M-14).
+    pub fn blob(&self) -> metro_domain::BlobId {
+        metro_domain::BlobId::from_object(self.blob_id)
+    }
+
     /// Build an entry from an already-validated tree path.
     ///
     /// Tree decoding validates every entry name, so re-validating the joined

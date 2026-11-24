@@ -94,6 +94,58 @@ impl fmt::Display for ObjectId {
     }
 }
 
+/// Typed object ids (M-14).
+///
+/// The wire format is unchanged: these are newtypes over `ObjectId` used at
+/// boundaries where the object kind is known (refs point at commits, a commit's
+/// tree, tree entries' blobs). They prevent passing a blob where a commit is
+/// expected; `fsck` and runtime reads still validate the actual object kind.
+macro_rules! typed_object_id {
+    ($name:ident) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(ObjectId);
+
+        impl $name {
+            pub const ZERO: Self = Self(ObjectId::ZERO);
+
+            pub const fn from_object(id: ObjectId) -> Self {
+                Self(id)
+            }
+
+            pub const fn as_object(self) -> ObjectId {
+                self.0
+            }
+
+            pub fn is_zero(self) -> bool {
+                self.0.is_zero()
+            }
+        }
+
+        impl From<ObjectId> for $name {
+            fn from(id: ObjectId) -> Self {
+                Self(id)
+            }
+        }
+
+        impl From<$name> for ObjectId {
+            fn from(id: $name) -> Self {
+                id.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    };
+}
+
+typed_object_id!(CommitId);
+typed_object_id!(TreeId);
+typed_object_id!(BlobId);
+typed_object_id!(ChunkListId);
+
 impl fmt::Debug for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ObjectId(b3:{})", self.to_hex())
@@ -254,6 +306,21 @@ impl TreeEntry {
             kind,
             id,
         })
+    }
+
+    /// Typed id when this entry is a blob (M-14).
+    pub fn blob_id(&self) -> Option<BlobId> {
+        matches!(self.kind, TreeEntryKind::Blob).then(|| BlobId::from_object(self.id))
+    }
+
+    /// Typed id when this entry is a subtree (M-14).
+    pub fn tree_id(&self) -> Option<TreeId> {
+        matches!(self.kind, TreeEntryKind::Tree).then(|| TreeId::from_object(self.id))
+    }
+
+    /// Typed id when this entry is a chunk list (M-14).
+    pub fn chunk_list_id(&self) -> Option<ChunkListId> {
+        matches!(self.kind, TreeEntryKind::ChunkList).then(|| ChunkListId::from_object(self.id))
     }
 }
 
@@ -468,6 +535,16 @@ impl Commit {
         &self.parents
     }
 
+    /// Typed parent ids (M-14).
+    pub fn parent_ids(&self) -> impl Iterator<Item = CommitId> + '_ {
+        self.parents.iter().copied().map(CommitId::from_object)
+    }
+
+    /// Typed tree id (M-14).
+    pub fn tree_id(&self) -> TreeId {
+        TreeId::from_object(self.tree)
+    }
+
     pub fn tree(&self) -> ObjectId {
         self.tree
     }
@@ -519,6 +596,13 @@ pub const CHUNK_THRESHOLD_BYTES: u64 = 1024 * 1024;
 pub struct ChunkRef {
     pub id: ObjectId,
     pub len: u64,
+}
+
+impl ChunkRef {
+    /// Chunks are blob objects (M-14).
+    pub fn blob_id(self) -> BlobId {
+        BlobId::from_object(self.id)
+    }
 }
 
 /// A large file split into content-defined chunks (blob objects).
@@ -644,6 +728,38 @@ mod tests {
             "f468ac73e3dcf41feaf7ee1a0e1836f91acf0178cbed88830997a46b86966646"
         );
         assert_eq!(id, ObjectId::from_hex(&id.to_hex()).unwrap());
+    }
+
+    #[test]
+    fn typed_ids_mark_commit_tree_blob_and_chunks() {
+        let raw = ObjectId::from_bytes([5; 32]);
+        assert_eq!(CommitId::from_object(raw).as_object(), raw);
+        assert_eq!(ObjectId::from(BlobId::from_object(raw)), raw);
+        assert_eq!(CommitId::from_object(raw).to_string(), raw.to_string());
+
+        let tree = TreeId::from_object(raw);
+        let identity = Identity::new("A", "a@example.com", 0, 0);
+        let commit = Commit::new(
+            vec![raw],
+            tree.as_object(),
+            identity.clone(),
+            identity,
+            "m",
+            LineId::ZERO,
+        )
+        .unwrap();
+        assert_eq!(commit.tree_id(), tree);
+        assert_eq!(
+            commit.parent_ids().collect::<Vec<_>>(),
+            vec![CommitId::from_object(raw)]
+        );
+
+        let entry = TreeEntry::new("a", FileMode::Regular, TreeEntryKind::Blob, raw).unwrap();
+        assert_eq!(entry.blob_id(), Some(BlobId::from_object(raw)));
+        assert_eq!(entry.tree_id(), None);
+
+        let chunk = ChunkRef { id: raw, len: 3 };
+        assert_eq!(chunk.blob_id(), BlobId::from_object(raw));
     }
 
     #[test]
