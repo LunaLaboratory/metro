@@ -5195,13 +5195,19 @@ fn print_status_json(status: &Status, durability: Durability) {
         json_string(&status.head.to_string())
     };
     println!(
-        "{{\"line\":\"central\",\"head\":{},\"durability\":\"{}\",\"staged\":{},\"unstaged\":{},\"untracked\":{},\"mounts\":{}}}",
+        "{{\"line\":\"central\",\"head\":{},\"durability\":\"{}\",\"staged\":{},\"unstaged\":{},\"untracked\":{},\"mounts\":{},\"base_mismatch\":{},\"base_head\":{}}}",
         head,
         durability_name(durability),
         json_entries(&status.staged),
         json_entries(&status.unstaged),
         json_paths(&status.untracked),
-        json_mounts(&status.mounts)
+        json_mounts(&status.mounts),
+        status.base_mismatch,
+        if status.base_head.is_zero() {
+            "null".to_owned()
+        } else {
+            json_string(&status.base_head.to_string())
+        }
     );
 }
 
@@ -5250,6 +5256,14 @@ fn print_status_long(status: &Status, durability: Durability) {
     println!("On line central\n");
     if durability == Durability::Unsafe {
         println!("durability: unsafe (fsync disabled)\n");
+    }
+    if status.base_mismatch {
+        println!(
+            "Index base: out of date (index {}, HEAD {})",
+            short_id(status.base_head),
+            short_id(status.head)
+        );
+        println!("  run `metro fsck --rebuild-index` to rebuild it\n");
     }
     if status.head.is_zero() {
         println!("No commits yet\n");

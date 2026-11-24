@@ -1051,8 +1051,7 @@ fn status_entry<'m>(
 
 /// Cheap identity of the ref/index state that `repo.status` was computed from.
 fn status_generation(repo: &Repository) -> Result<String, ApiError> {
-    let reference = repo.ref_state().map_err(map_core)?;
-    let index = repo.read_index().map_err(map_core)?;
+    let (reference, index, _) = repo.status_state().map_err(map_core)?;
     Ok(format!(
         "{}:{}:{}:{}",
         reference.head, reference.generation, index.index_generation, index.written_at_ns

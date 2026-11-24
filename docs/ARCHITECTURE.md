@@ -80,7 +80,10 @@ metro-format ─────────┘
   - `Commit::tree_id()` / `Commit::parent_ids()`
   - `TreeEntry::blob_id()` / `tree_id()` / `chunk_list_id()`
   - `ChunkRef::blob_id()`
-  - `IndexEntry::blob()`
+  - `IndexEntry::blob()` は chunked entry で `None`、`IndexEntry::chunk_list()` は
+    chunked entry で `Some`
+  - `Repository::read_commit_id()` / `read_blob_id()` / `read_chunk_list_id()` /
+    `tree_entries_typed()`（型が違えばエラー）
 
 generic な走査（`ObjectStore::read(ObjectId)`、fsck、reachability）は
 `ObjectId` のまま。型の正しさは実行時検証（`object_type` / fsck）でも確認する。
@@ -99,6 +102,10 @@ blob / chunk の読み取り API を完全に型付きにするのは段階的�
      それでも不一致なら `fsck --rebuild-index` を案内して失敗する。
 - `status` と CLI `diff`（HEAD / index side）はこの snapshot を使う。
 - 通常経路は lock-free のまま。書き込みと競合した場合だけ lock に落ちる。
+- `status` は永続的な不一致をエラーにせず、`base_mismatch` / `base_head` を返す。
+  - long status は「Index base: out of date」を表示する。
+  - `status --json` は `base_mismatch` / `base_head` を追加する。
+  - `diff` は一致した snapshot が必要なため strict のまま（`consistent_state`）。
 
 ## 8. Chunk threshold（M-5 / M-7 / 2026-11-25）
 

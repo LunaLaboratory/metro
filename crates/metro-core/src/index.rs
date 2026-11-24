@@ -31,9 +31,15 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
-    /// Typed blob id (M-14).
-    pub fn blob(&self) -> metro_domain::BlobId {
-        metro_domain::BlobId::from_object(self.blob_id)
+    /// Typed blob id (M-14). `None` when the entry points at a chunk list.
+    pub fn blob(&self) -> Option<metro_domain::BlobId> {
+        (!self.is_chunked()).then(|| metro_domain::BlobId::from_object(self.blob_id))
+    }
+
+    /// Typed chunk-list id (M-14). `None` for a plain blob.
+    pub fn chunk_list(&self) -> Option<metro_domain::ChunkListId> {
+        self.is_chunked()
+            .then(|| metro_domain::ChunkListId::from_object(self.blob_id))
     }
 
     /// Build an entry from an already-validated tree path.

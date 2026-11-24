@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use metro_domain::{
-    Blob, Commit, CommitSignature, FileMode, Identity, LineId, Object, ObjectId, ObjectType,
-    TreeEntryKind,
+    Blob, BlobId, ChunkList, ChunkListId, Commit, CommitId, CommitSignature, FileMode, Identity,
+    LineId, Object, ObjectId, ObjectType, TreeEntryKind, TreeId,
 };
 use metro_format::object_id;
 #[cfg(feature = "fault")]
@@ -53,6 +53,10 @@ pub struct Status {
     pub unstaged: Vec<StatusEntry>,
     pub untracked: Vec<String>,
     pub mounts: Vec<MountEntry>,
+    /// The index is based on another head (M-17 / M-19).
+    pub base_mismatch: bool,
+    /// Head recorded by the index (meaningful when `base_mismatch`).
+    pub base_head: ObjectId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1238,6 +1242,30 @@ impl Repository {
         Ok(self.ref_state()?.head)
     }
 
+    /// Lenient ref/index snapshot for `status` (M-19).
+    ///
+    /// A persistent mismatch is returned with `base_mismatch = true` so status
+    /// can show it, rather than failing the whole read.
+    pub fn status_state(&self) -> Result<(Ref, Index, bool), CoreError> {
+        for _ in 0..4 {
+            let before = self.ref_state()?;
+            let index = self.read_index()?;
+            let after = self.ref_state()?;
+            if before == after
+                && index.head == after.head
+                && index.index_generation == after.generation
+            {
+                return Ok((after, index, false));
+            }
+            std::thread::yield_now();
+        }
+        let _lock = self.lock()?;
+        let ref_state = self.ref_state()?;
+        let index = self.read_index()?;
+        let mismatch =
+            index.head != ref_state.head || index.index_generation != ref_state.generation;
+        Ok((ref_state, index, mismatch))
+    }
     /// A ref/index pair that belong to the same generation (M-19).
     ///
     /// Readers take no lock. A commit writes `ref` and `index` in sequence, so
@@ -1361,6 +1389,29 @@ impl Repository {
             Object::ChunkList(list) => crate::chunk::assemble(&self.store, &list),
             other => Err(CoreError::CorruptRef(format!(
                 "expected blob or chunk list, got {:?}: {id}",
+                other.object_type()
+            ))),
+        }
+    }
+
+    /// Strict blob read (M-14): a chunk list or other type is an error.
+    pub fn read_blob_id(&self, id: BlobId) -> Result<Vec<u8>, CoreError> {
+        profile::counters::inc(profile::counters::BLOB_READS);
+        match self.store.read(id.as_object())? {
+            Object::Blob(blob) => Ok(blob.into_bytes()),
+            other => Err(CoreError::CorruptRef(format!(
+                "expected blob, got {:?}: {id}",
+                other.object_type()
+            ))),
+        }
+    }
+
+    /// Strict chunk-list read (M-14).
+    pub fn read_chunk_list_id(&self, id: ChunkListId) -> Result<ChunkList, CoreError> {
+        match self.store.read(id.as_object())? {
+            Object::ChunkList(list) => Ok(list),
+            other => Err(CoreError::CorruptRef(format!(
+                "expected chunk list, got {:?}: {id}",
                 other.object_type()
             ))),
         }
@@ -1857,7 +1908,7 @@ impl Repository {
 
     pub fn status(&self) -> Result<Status, CoreError> {
         let index_start = profile::stamp();
-        let (ref_state, index) = self.consistent_state()?;
+        let (ref_state, index, base_mismatch) = self.status_state()?;
         let head = ref_state.head;
         profile::since(profile::STATUS_INDEX, index_start);
         let walk_start = profile::stamp();
@@ -1979,6 +2030,8 @@ impl Repository {
             unstaged,
             untracked,
             mounts,
+            base_mismatch,
+            base_head: index.head,
         })
     }
 
@@ -2152,7 +2205,7 @@ impl Repository {
         }
     }
 
-    fn ancestor_depths(&self, start: ObjectId) -> Result<BTreeMap<ObjectId, usize>, CoreError> {
+    fn ancestor_depths(&self, start: CommitId) -> Result<BTreeMap<CommitId, usize>, CoreError> {
         let mut depths = BTreeMap::new();
         let mut stack = vec![(start, 0usize)];
         while let Some((id, distance)) = stack.pop() {
@@ -2165,9 +2218,9 @@ impl Repository {
                 }
             }
             depths.insert(id, distance);
-            let commit = self.read_commit(id)?;
-            for parent in commit.parents() {
-                stack.push((*parent, distance + 1));
+            let commit = self.read_commit_id(id)?;
+            for parent in commit.parent_ids() {
+                stack.push((parent, distance + 1));
             }
         }
         Ok(depths)
@@ -2181,7 +2234,9 @@ impl Repository {
         if ancestor.is_zero() || descendant.is_zero() {
             return Ok(false);
         }
-        Ok(self.ancestor_depths(descendant)?.contains_key(&ancestor))
+        Ok(self
+            .ancestor_depths(descendant.into())?
+            .contains_key(&ancestor.into()))
     }
 
     /// Merge targets are revisions (`HEAD`, tags, ids) or line names.
@@ -2202,9 +2257,9 @@ impl Repository {
     /// Lowest common ancestor. Multiple equally-good bases (criss-cross) are
     /// rejected instead of producing a virtual merge base (D11).
     pub fn merge_base(&self, ours: ObjectId, theirs: ObjectId) -> Result<ObjectId, CoreError> {
-        let ours_depths = self.ancestor_depths(ours)?;
-        let theirs_depths = self.ancestor_depths(theirs)?;
-        let mut best: Option<(usize, ObjectId)> = None;
+        let ours_depths = self.ancestor_depths(ours.into())?;
+        let theirs_depths = self.ancestor_depths(theirs.into())?;
+        let mut best: Option<(usize, CommitId)> = None;
         let mut ties = 0usize;
         for (id, ours_distance) in &ours_depths {
             let Some(theirs_distance) = theirs_depths.get(id) else {
@@ -2229,7 +2284,7 @@ impl Repository {
             Some((_, _)) if ties > 1 => Err(CoreError::Config(format!(
                 "multiple merge bases ({ties}) are not supported; merge the branches manually"
             ))),
-            Some((_, id)) => Ok(id),
+            Some((_, id)) => Ok(id.as_object()),
         }
     }
 
@@ -2942,6 +2997,11 @@ impl Repository {
 
     pub fn tree_entries(&self, tree_id: ObjectId) -> Result<Vec<IndexEntry>, CoreError> {
         self.flatten_tree(tree_id)
+    }
+
+    /// Typed tree read (M-14).
+    pub fn tree_entries_typed(&self, tree_id: TreeId) -> Result<Vec<IndexEntry>, CoreError> {
+        self.flatten_tree(tree_id.as_object())
     }
 
     fn flatten_tree(&self, tree_id: ObjectId) -> Result<Vec<IndexEntry>, CoreError> {
@@ -4631,7 +4691,7 @@ impl Repository {
             return Ok(index);
         }
         let commit = self.read_commit(head)?;
-        let entries = self.flatten_tree(commit.tree())?;
+        let entries = self.tree_entries_typed(commit.tree_id())?;
         Index::new(self.line_id, head, generation, now_ns(), entries)
     }
 
@@ -4776,6 +4836,11 @@ impl Repository {
                 other.object_type()
             ))),
         }
+    }
+
+    /// Typed commit read (M-14).
+    pub fn read_commit_id(&self, id: CommitId) -> Result<Commit, CoreError> {
+        self.read_commit(id.as_object())
     }
 
     fn line_dir(&self) -> PathBuf {
@@ -7930,6 +7995,48 @@ mod tests {
         assert!(repo.fsck().unwrap().ok());
         let head = repo.head().unwrap();
         assert!(repo.tree_entries_at_commit(head).unwrap().len() == 2);
+    }
+
+    #[test]
+    fn status_reports_a_base_mismatch() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+
+        let ref_state = repo.ref_state().unwrap();
+        let mut index = repo.read_index().unwrap();
+        index.head = ObjectId::from_bytes([9; 32]);
+        index.index_generation = ref_state.generation + 1;
+        index.write(&repo.index_path()).unwrap();
+
+        let status = repo.status().unwrap();
+        assert!(status.base_mismatch);
+        assert_eq!(status.head, ref_state.head);
+        assert_eq!(status.base_head, ObjectId::from_bytes([9; 32]));
+
+        repo.rebuild_index_from_head().unwrap();
+        assert!(!repo.status().unwrap().base_mismatch);
+    }
+
+    #[test]
+    fn typed_reads_validate_object_kinds() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+
+        let head = repo.head().unwrap();
+        let commit = repo.read_commit_id(head.into()).unwrap();
+        assert_eq!(commit.tree_id().as_object(), commit.tree());
+        let entries = repo.tree_entries_typed(commit.tree_id()).unwrap();
+        let entry = entries.iter().find(|entry| entry.path == "a.txt").unwrap();
+        let blob = entry.blob().unwrap();
+        assert_eq!(repo.read_blob_id(blob).unwrap(), b"one\n");
+        assert!(entry.chunk_list().is_none());
+
+        // A commit id is not a blob.
+        assert!(repo.read_blob_id(head.into()).is_err());
     }
 
     #[test]
