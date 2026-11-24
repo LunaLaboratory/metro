@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use metro_domain::LineId;
+use metro_domain::{LineId, CHUNK_THRESHOLD_BYTES};
 use metro_storage::Durability;
 use metro_vrw::atomic_write;
 
@@ -13,6 +13,8 @@ pub const CONFIG_FORMAT_VERSION: u32 = 1;
 pub const CONFIG_FORMAT_VERSION_V2: u32 = 2;
 pub const DEFAULT_MAX_OBJECT_SIZE: u32 = 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_PATH_BYTES: usize = 32_767;
+/// Default chunking threshold (1 MiB), kept in `metro-domain` for the format.
+pub const DEFAULT_CHUNK_THRESHOLD_BYTES: u64 = CHUNK_THRESHOLD_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoConfig {
@@ -20,11 +22,25 @@ pub struct RepoConfig {
     pub line_id: String,
     pub max_object_size: u32,
     pub max_path_bytes: usize,
+    /// Files at or above this size are chunked (M-5). Default 1 MiB.
+    #[serde(
+        default = "default_chunk_threshold",
+        skip_serializing_if = "chunk_threshold_is_default"
+    )]
+    pub chunk_threshold_bytes: u64,
     pub durability: DurabilityConfig,
     pub user: UserConfig,
     /// Present in sideline repositories (`<id>` or `<branchline>-<sideline>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sideline_id: Option<String>,
+}
+
+fn default_chunk_threshold() -> u64 {
+    DEFAULT_CHUNK_THRESHOLD_BYTES
+}
+
+fn chunk_threshold_is_default(value: &u64) -> bool {
+    *value == DEFAULT_CHUNK_THRESHOLD_BYTES
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +61,7 @@ impl RepoConfig {
             line_id: line_id.to_hex(),
             max_object_size: DEFAULT_MAX_OBJECT_SIZE,
             max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+            chunk_threshold_bytes: DEFAULT_CHUNK_THRESHOLD_BYTES,
             durability: DurabilityConfig {
                 mode: "critical".to_owned(),
             },
@@ -95,6 +112,14 @@ impl RepoConfig {
         if self.max_path_bytes == 0 || self.max_path_bytes > DEFAULT_MAX_PATH_BYTES {
             return Err(CoreError::Config(format!(
                 "max_path_bytes must be between 1 and {DEFAULT_MAX_PATH_BYTES}"
+            )));
+        }
+        if self.chunk_threshold_bytes == 0
+            || self.chunk_threshold_bytes > u64::from(self.max_object_size)
+        {
+            return Err(CoreError::Config(format!(
+                "chunk_threshold_bytes must be between 1 and max_object_size ({})",
+                self.max_object_size
             )));
         }
         self.line_id()?;
@@ -178,5 +203,27 @@ mod tests {
         config.validate().unwrap();
         config.durability.mode = "fast".to_owned();
         assert!(matches!(config.validate(), Err(CoreError::Config(_))));
+    }
+
+    #[test]
+    fn chunk_threshold_defaults_and_validates() {
+        let config = RepoConfig::new(LineId::ZERO, "Test", "test@example.com");
+        assert_eq!(config.chunk_threshold_bytes, DEFAULT_CHUNK_THRESHOLD_BYTES);
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("chunk_threshold_bytes"), "{text}");
+
+        let mut custom = RepoConfig::new(LineId::ZERO, "Test", "test@example.com");
+        custom.chunk_threshold_bytes = 256 * 1024;
+        let text = toml::to_string(&custom).unwrap();
+        assert!(text.contains("chunk_threshold_bytes = 262144"), "{text}");
+        let parsed: RepoConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.chunk_threshold_bytes, 256 * 1024);
+
+        custom.chunk_threshold_bytes = 0;
+        assert!(matches!(custom.validate(), Err(CoreError::Config(_))));
+        custom.chunk_threshold_bytes = u64::from(custom.max_object_size) + 1;
+        assert!(matches!(custom.validate(), Err(CoreError::Config(_))));
+        custom.chunk_threshold_bytes = 256 * 1024;
+        custom.validate().unwrap();
     }
 }

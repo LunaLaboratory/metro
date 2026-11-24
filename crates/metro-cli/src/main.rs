@@ -52,6 +52,8 @@ commands:
   commit -m <msg> [--sign <key-id>]
   config get durability.mode [--json]
   config set durability.mode <critical|unsafe> [--yes]
+  config get chunk.threshold_bytes [--json]
+  config set chunk.threshold_bytes <bytes>
   status [--short]
   log [-n <count>] [--oneline]
   diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
@@ -4854,6 +4856,7 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
 }
 
 const DURABILITY_KEY: &str = "durability.mode";
+const CHUNK_THRESHOLD_KEY: &str = "chunk.threshold_bytes";
 
 fn cmd_config(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let subcommand = args
@@ -4885,12 +4888,24 @@ fn cmd_config_get(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     }
     let key = key.ok_or_else(|| usage("config get requires a key (durability.mode)"))?;
-    if key != DURABILITY_KEY {
+    if key != DURABILITY_KEY && key != CHUNK_THRESHOLD_KEY {
         return Err(usage(format!(
-            "unknown config key: {key} (expected {DURABILITY_KEY})"
+            "unknown config key: {key} (expected {DURABILITY_KEY} or {CHUNK_THRESHOLD_KEY})"
         )));
     }
     let repo = global.open()?;
+    if key == CHUNK_THRESHOLD_KEY {
+        let value = repo.chunk_threshold_bytes();
+        if json {
+            println!(
+                "{{\"key\":{},\"value\":{value}}}",
+                json_string(CHUNK_THRESHOLD_KEY)
+            );
+        } else {
+            println!("{value}");
+        }
+        return Ok(EXIT_OK);
+    }
     let durability = repo.durability();
     if json {
         println!(
@@ -4927,10 +4942,32 @@ fn cmd_config_set(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let key = key.ok_or_else(|| usage("config set requires <key> <value>"))?;
     let value = value.ok_or_else(|| usage("config set requires <key> <value>"))?;
-    if key != DURABILITY_KEY {
+    if key != DURABILITY_KEY && key != CHUNK_THRESHOLD_KEY {
         return Err(usage(format!(
-            "unknown config key: {key} (expected {DURABILITY_KEY})"
+            "unknown config key: {key} (expected {DURABILITY_KEY} or {CHUNK_THRESHOLD_KEY})"
         )));
+    }
+    if key == CHUNK_THRESHOLD_KEY {
+        let bytes = value
+            .parse::<u64>()
+            .map_err(|_| usage("chunk.threshold_bytes must be a positive integer"))?;
+        let mut repo = global.open()?;
+        let previous = repo.chunk_threshold_bytes();
+        repo.set_chunk_threshold_bytes(bytes)?;
+        if previous != bytes {
+            eprintln!(
+                "warning: chunk.threshold_bytes changed; files crossing the threshold get a new ObjectId when staged again (old history remains readable)"
+            );
+        }
+        if global.json {
+            println!(
+                "{{\"key\":{},\"value\":{bytes}}}",
+                json_string(CHUNK_THRESHOLD_KEY)
+            );
+        } else if !global.quiet {
+            println!("{CHUNK_THRESHOLD_KEY} = {bytes}");
+        }
+        return Ok(EXIT_OK);
     }
     let durability = parse_durability(value)?;
     if durability == Durability::Unsafe && !yes {

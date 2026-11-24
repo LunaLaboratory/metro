@@ -1,6 +1,6 @@
 # Architecture
 
-- 版: 1.1-draft
+- 版: 1.2-draft
 - 対象: v0.1
 - 関連: `FORMAT.md`、`STORAGE.md`、`TRANSACTIONS.md`、`RECOVERY.md`、`COMMANDS.md`
 
@@ -99,3 +99,28 @@ blob / chunk の読み取り API を完全に型付きにするのは段階的�
      それでも不一致なら `fsck --rebuild-index` を案内して失敗する。
 - `status` と CLI `diff`（HEAD / index side）はこの snapshot を使う。
 - 通常経路は lock-free のまま。書き込みと競合した場合だけ lock に落ちる。
+
+## 8. Chunk threshold（M-5 / M-7 / 2026-11-25）
+
+1 MiB 未満のファイルは chunk 化されず、単一 blob になる。900 KiB のファイルを
+少し変えると毎回フル blob が増えるため、閾値を repo 単位で設定できるようにした。
+
+```toml
+# .metro/config.toml（既定値なら省略される）
+chunk_threshold_bytes = 262144
+```
+
+```sh
+metro config get chunk.threshold_bytes
+metro config set chunk.threshold_bytes 262144
+```
+
+- 既定は **1 MiB**（`metro-domain::CHUNK_THRESHOLD_BYTES`）。
+- 値は `1..=max_object_size`。0 や上限超えは拒否。
+- 設定は `config.toml` に保存され、`add` のたびに参照する。
+- 変更は **wire format を変えない**。ただし閾値を跨いだファイルは、
+  次に stage したときに blob と chunk list で **ObjectId が変わる**（M-7）。
+  古い object は履歴から引き続き読める。既存ファイルを一括で移行はしない。
+- 変更は audit log に `config.chunk_threshold_bytes=<old>-><new>` として残る。
+- 新規 repo では大きいファイルを追加する前に設定するのが望ましい。
+

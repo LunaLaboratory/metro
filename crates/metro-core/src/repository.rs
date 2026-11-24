@@ -336,6 +336,36 @@ impl Repository {
         self.config.durability()
     }
 
+    /// Files at or above this size are chunked (M-5).
+    pub fn chunk_threshold_bytes(&self) -> u64 {
+        self.config.chunk_threshold_bytes
+    }
+
+    /// Change the chunking threshold and persist `config.toml`.
+    ///
+    /// The wire format does not change, but files whose size crosses the new
+    /// threshold get a different ObjectId (blob vs chunk list) when staged
+    /// again. Old history remains readable.
+    pub fn set_chunk_threshold_bytes(&mut self, bytes: u64) -> Result<(), CoreError> {
+        if bytes == 0 || bytes > u64::from(self.config.max_object_size) {
+            return Err(CoreError::Config(format!(
+                "chunk_threshold_bytes must be between 1 and max_object_size ({})",
+                self.config.max_object_size
+            )));
+        }
+        let previous = self.config.chunk_threshold_bytes;
+        self.config.chunk_threshold_bytes = bytes;
+        let config_path = self.metro_dir.join("config.toml");
+        self.config.save(&config_path)?;
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            &format!("config.chunk_threshold_bytes={previous}->{bytes}"),
+            ObjectId::ZERO,
+            self.durability(),
+        );
+        Ok(())
+    }
+
     /// Change the repository durability mode and persist `config.toml`.
     /// This does not retroactively make old writes durable.
     pub fn set_durability(&mut self, durability: Durability) -> Result<(), CoreError> {
@@ -1669,7 +1699,7 @@ impl Repository {
         let read_start = profile::stamp();
         let contents = fs::read(&full)?;
         profile::since(profile::ADD_READ, read_start);
-        let (blob_id, flags) = if contents.len() as u64 >= metro_domain::CHUNK_THRESHOLD_BYTES {
+        let (blob_id, flags) = if contents.len() as u64 >= self.config.chunk_threshold_bytes {
             (crate::chunk::chunk_and_store(writer, &contents)?, 1)
         } else {
             (
@@ -7825,6 +7855,43 @@ mod tests {
         assert!(report.backed_up);
         assert_eq!(report.entries, 1);
         assert!(!repo.read_index().unwrap().base_assumed);
+    }
+
+    #[test]
+    fn chunk_threshold_is_configurable() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        assert_eq!(
+            repo.chunk_threshold_bytes(),
+            metro_domain::CHUNK_THRESHOLD_BYTES
+        );
+        repo.set_chunk_threshold_bytes(1024).unwrap();
+        assert!(repo.set_chunk_threshold_bytes(0).is_err());
+
+        // The setting is persisted in config.toml.
+        let repo = Repository::open(dir.0.as_path()).unwrap();
+        assert_eq!(repo.chunk_threshold_bytes(), 1024);
+
+        let big = "x".repeat(2048);
+        let small = "y".repeat(512);
+        write(&dir, "big.txt", &big);
+        write(&dir, "small.txt", &small);
+        repo.stage_file("big.txt").unwrap();
+        repo.stage_file("small.txt").unwrap();
+
+        let index = repo.read_index().unwrap();
+        let big = index
+            .entries()
+            .iter()
+            .find(|entry| entry.path == "big.txt")
+            .unwrap();
+        let small = index
+            .entries()
+            .iter()
+            .find(|entry| entry.path == "small.txt")
+            .unwrap();
+        assert!(big.is_chunked(), "2048 >= 1024 must be chunked");
+        assert!(!small.is_chunked(), "512 < 1024 must stay a blob");
     }
 
     #[test]
