@@ -6,6 +6,9 @@
 - 担当: [tsubame](.agents/registry/tsubame.md)（kite(v1) から引き継ぎ）
 - 現在地: v0.1.x hardening の主要項目（R1 / R3 / R4 / R7 / R8 / D3a、D5 の v0.1.x 部分）完了
 
+> **2026-11-26 追記**: 本文は 2026-11-06 時点の記録。最新の現在地は §12、
+> v0.3.0 の成果物は `docs/V0.3-RELEASE.md` を参照。
+
 ---
 
 ## 1. 最初に読むもの
@@ -267,3 +270,44 @@ Start-VM -Name metro-test
 - `F:\metro\operational\repos\clean`（破壊試験の基準スナップショット）
 - `/home/nekomakura/metro-vm/repo`（VM crash の証跡）
 - 他 worktree / `.agents/` の他者領域
+
+## 12. 2026-11-26 現在地（追記）
+
+### 状態
+
+- 版: **v0.3.0**（tag `releases/metro/v0.3.0`、`metro --version` = `metro 0.3.0`）
+- branch: `metro`（upstream なし。push はまだ）
+- 最新の計画: `docs/ROADMAP.md`、決定: `docs/DECISIONS.md`、リリース: `docs/V0.3-RELEASE.md`
+- SDK: `@neko-makura/metro-addon-sdk` 0.3.0 を npm 公開済み
+- 配布物: `release/metro/v0.3.0/v0-3-0.tar.gz`（Windows / Linux 同梱、BLAKE3 付き）
+
+### v0.1 以降の主な追加
+
+- v0.2: line / branchline / sideline、chunking / pack / GC、Ed25519 署名 / policy
+- v0.3: merge / remote（CLI 無効）/ view / pin / `reset --hard` / addon / package
+- 最適化: VRW（write を `metro-vrw` に集約）、`metro-storage` read-only、unsafe durability、
+  read path（status / diff / fsck）、typed ObjectId、index v2
+- 安全性: `metro index rebase`、push 受信の repo + line lock（O-1）
+
+### 開発環境の変化
+
+- WSL は現在 **Ubuntu-26.04 のみ**（Ubuntu-24.04 はこのマシンから消えている）。
+  `scripts/ci.sh` は distro 非依存。`/mnt/d/...` を repo root にしない方針は継続。
+- CI は Linux 側で zigcc を CC / linker に使う（`scripts/ci.sh` / 旧 `run_ci.sh`）。
+- Windows の full test は `cargo test --workspace --locked`、
+  fault は `cargo test -p metro-core --features fault --locked`。
+
+### 次にやる候補
+
+1. ARM64 / RPi4 release gate の再実行（公開前の必須条件）
+2. 公式サイトの未決 4 件（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
+3. v0.4 daemon / addon 自動実行（D25）
+4. `metro index rebase` の mount 対応、`metro-sync`、delta pack（M-6）
+5. unsafe 電源断 VM マトリクス、Windows NTFS 100k の正式比較
+
+### 触る前に読むもの
+
+- `docs/SPEC.md` §8.1.2（index rebase）、`docs/RECOVERY.md` §2.2（RebaseRequired）
+- `docs/WRITE-BOUNDARY.md`（V4/V5）、`docs/VRW.md` / `VRW-API.md`
+- `docs/PARALLEL-PLAN.md`（`repository.rs` は同時編集しない）
+- `docs/DOC-VERSIONS.md`（仕様文書は追記方式）

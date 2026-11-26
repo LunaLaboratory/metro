@@ -200,3 +200,22 @@ b3sum v0-3-0.tar.gz
 ```
 
 公開順序・ヘッダ・受け入れ条件は `docs/OFFICIAL-SITE.md` §12 を参照。
+
+## v0.3.0 リリース記録（2026-11-26）
+
+- 版: `0.3.0`（workspace `Cargo.toml` / `Cargo.lock` を bump）。
+- tag: `releases/metro/v0.3.0`。
+- 成果物: `release/metro/v0.3.0/v0-3-0.tar.gz`
+  - `windows-x86_64/metro.exe` 6,153,216 bytes（Windows ネイティブビルド）
+  - `linux-x86_64/metro` 5,877,600 bytes / 0755（WSL Ubuntu 26.04 でビルド）
+  - BLAKE3 `a04b9ade15646adfc1d30c04ee0afd214b9d78fb5b5fcdb8b304e0f8504a4cb3`
+  - SHA256 `93455c7a701f6b639010e8fd0b13058d277447158f4098c60a6be36c5f9fa484`
+- 作成環境: Windows 11 + WSL Ubuntu 26.04（ext4、`CARGO_TARGET_DIR=$HOME/metro-target`）。
+  `tar --sort=name --mtime="UTC 2026-11-26" --owner=0 --group=0 --numeric-owner`。
+- 確認:
+  - 両バイナリの `--version` が `metro 0.3.0`。
+  - Linux 成果物で `init` / `add` / `commit` / `status --json` / `fsck` の smoke 成功。
+  - WSL full CI（10 spec 100%、perf gate、fuzz 1M、deny / audit）green。
+- **未完了**: ARM64 / RPi4 の release gate 再実行。公開前に §2–§3 を実施する。
+- 詳細: `docs/V0.3-RELEASE.md`。
+

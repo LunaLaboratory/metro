@@ -1,24 +1,26 @@
 # metro
 
-Git に似た操作感を持つ独自のバージョン管理システムです。branch と worktree を `line` に統合する構想ですが、v0.1 は **単一 line（central）の最小核** に絞っています。
+Git に似た操作感を持つ独自のバージョン管理システムです。branch と worktree を `line` に統合し、1 リポジトリで複数 line を扱えます。
 
 ## 状態
 
-v0.1 のローカル最小核は実装済みです。`metro-format` の object encode/decode、`metro-storage` の loose object store / writer lock、`metro-core` の init / ref / index / commit pipeline / status / diff / checkout / reset / fsck / fault injection、`metro-cli` の全 v0.1 コマンドが動きます。
+**v0.3.0**（2026-11-26）。v0.1 の最小核から v0.3 の collaboration / addon まで実装済みです。
 
 サポート対象は **Windows 11 NTFS** と **WSL2 Ubuntu x86_64（ext4）** です。ARM64 はリリース前の cross-check と RPI4 実機 smoke のみ対象です（`docs/DECISIONS.md` D27 / `docs/RELEASE.md`）。
 
-- `crates/metro-domain`: 型・不変条件（std のみ）
+- `crates/metro-domain`: 型・不変条件（std のみ、typed ObjectId）
 - `crates/metro-format`: wire format（blake3）
-- `crates/metro-storage`: loose object store / zstd / writer lock
-- `crates/metro-core`: repository / index / ref / commit / status / diff / worktree / recovery / fsck
+- `crates/metro-storage`: read-only の object store / pack reader / zstd
+- `crates/metro-vrw`: 書き込み境界（repo / line lock、object / ref / index / worktree write、durability）
+- `crates/metro-core`: repository / index / ref / commit / status / diff / worktree / recovery / fsck / merge / remote / view / addon
 - `crates/metro-sign`: Ed25519 adapter
 - `crates/metro-package`: package / addon の manifest と `.maps`（D23 P1/P2 の形式層）
 - `crates/metro-cli`: `metro` バイナリ
 - `crates/metro-test-support`: crash/failure test support（dev only）
 - `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
-- `addon/` / `package/`: v0.2 以降の設計メモ（P1-P4 実装済み、daemon は v0.4）
-- `sdk/`: `@neko-makura/metro-addon-sdk`（TypeScript、Timetable v0.1 / MetroAPI v1・v2 クライアント）
+- `addon/` / `package/`: addon / package の設計メモ（daemon は v0.4）
+- `sdk/`: `@neko-makura/metro-addon-sdk` 0.3.0（TypeScript、Timetable v0.1 / MetroAPI v1・v2 クライアント）
+- `release/metro/v0.3.0/`: 配布用 `v0-3-0.tar.gz` と checksums（公開は公式サイト運用待ち）
 
 ## ドキュメント
 
@@ -54,6 +56,7 @@ v0.1 の規範:
 - `docs/REMOTE.md`: remote プロトコル v1（SSH / fetch / push / pull / clone、D12）
 - `docs/CI.md`: CI/CD（local runner / PR CI / nightly benchmark）
 - `docs/RELEASE.md`: リリース手順（ARM64 cross-check / RPI4 smoke / SDK publish、D27-D29）
+- `docs/V0.3-RELEASE.md`: v0.3.0 のリリースノート・成果物・checksum・既知の制限
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
 - `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1-P4 実装済み）
 - `docs/VRW.md`: VRW / unsafe / addon capability / official native の仕様（D30–D33、V3 実装中）
@@ -90,24 +93,27 @@ v0.1 の規範:
 
 矛盾する場合、v0.1 の format / storage / transaction / CLI は上記 5 文書を優先します。
 
-## v0.1 の範囲
+## できること（v0.3）
 
-- `init` / `add` / `commit` / `status` / `log` / `diff` / `show` / `checkout`
-- `reset --soft` / `reset --mixed`
-- `fsck`
-- 単一 line（`central`）
-- single writer / multiple reader
-- `critical` durability
-- `index.next` による commit 後の index 追従
+- 基本: `init` / `add` / `commit` / `status` / `log` / `diff` / `show` / `checkout` / `reset --soft|--mixed|--hard` / `fsck` / `recover`
+- line: `tag` / `line add|list|show|rename` / `change` / `end` / `close`
+- branchline: `line branchline add|list|remove`
+- sideline: `line sideline add|list|merge|restore|remove`（Mount tree entry）
+- ストレージ: chunking（閾値は repo 単位） / pack / `gc --pack|--prune-packed|--compact` / 到達可能性 GC
+- 署名: `key generate|list|trust|revoke` / `verify` / commit v2 / owners / policy / audit hash chain
+- 協調: `merge`（3-way、`--abort`） / view（sparse） / pin（GC root）
+- remote: ライブラリ実装済み（SSH / `file://`、fetch / push / pull / clone）。CLI は `REMOTE_CLI_ENABLED = false` の間は無効
+- addon / package: `.maps` の build / install / verify / grant / apply / run、official trust、MetroAPI v2
+- durability: `critical`（既定） / `unsafe`（fsync のみ省略。gc / pack / prune は critical 固定）
+- index: v2（`base_head` / `base_assumed`）、`metro index migrate`、`metro index rebase`
+- SDK: `@neko-makura/metro-addon-sdk` 0.3.0
 
-v0.1 に含めない:
+v0.3 に含めない（v0.4 以降）:
 
-- tag / line / change / end / close / branchline / sideline
-- merge / remote / clone / push / pull
-- chunking / packfile / gc / view / pinned
-- owners / policy / keys / signatures / hash-chain audit
-- `reset --hard`
-- addon / package
+- addon daemon / 自動実行（D25）
+- `metro-sync`
+- pack の delta 圧縮（M-6）
+- 公式サイトの公開・配信運用
 
 ## 使い方
 
@@ -115,28 +121,38 @@ v0.1 に含めない:
 metro init
 metro add .                 # ディレクトリは再帰
 metro add -A                # tracked の変更・削除を stage
-metro commit -m "message"
+metro commit -m "message" [--sign <key-id>]
 metro status [--short] [--json]
 metro log [-n <count>] [--oneline]
 metro diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
 metro show <rev>
 metro checkout [--force] <rev>
-metro reset --soft|--mixed <rev>
-metro fsck [--rebuild-index] [--prune-temp]
+metro reset --soft|--mixed|--hard <rev>
+metro fsck [--rebuild-index] [--prune-temp] [--orphans]
 metro recover
 metro gc [--dry-run] [--pack | --prune-packed | --compact]
-metro gc --pack            # loose object を 1 つの pack にまとめる（loose は残す）
-metro gc --prune-packed    # pack に検証済みコピーがある loose の重複を削除
-metro gc --compact         # 複数 pack を 1 つに統合（重複除去・旧 pack 退役）
+metro tag [<name>] [<rev>] | metro tag -d <name>
+metro line add <name> [--from <rev>] | metro line list | metro line show <name>
+metro change <name|id> | metro end <name|id> [--reason <text>]
+metro merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
+metro view set|add <name> <path>... | metro view apply <name> | metro view clear
+metro pin add <name> <rev|id> | metro pin list | metro pin remove <name>
+metro key generate | metro key trust <id> --owner <name> | metro verify
+metro addon build <dir> --key <id> --out <file>
+metro addon install <file> | metro addon run <name> -- <args>...
+metro index migrate [--force] | metro index rebase [--from <rev>] [--ours|--theirs]
+metro migrate [--check]
 ```
 
 - pack 化の典型的な流れ: `metro gc --pack` → `metro gc --prune-packed`（以後の読み込みは pack から）。
 - pack は増分で溜まるため、必要に応じて `metro gc --compact` で 1 つにまとめる。
-
+- `metro index rebase` は外部 push で index の base がずれたとき、staged を保ったまま載せ替える。
+  conflict は `--ours` / `--theirs`、v1 index の base は `--from <commit>`、破棄は `--discard-staged`。
 - `<rev>` は `HEAD` / `@` / `b3:<hex>` / 8 文字以上の一意な hex 省略形。
 - `--repo <path>` でリポジトリを明示できる。
-- `--json` は `status` / `log` / `commit` / `show` / `fsck` で使える。
+- `--json` は `status` / `log` / `commit` / `show` / `fsck` / `index` / `addon` などで使える。
 - `init` の user は `METRO_USER_NAME` / `METRO_USER_EMAIL`、なければ `USERNAME` から作る。
+- 環境変数: `METRO_WORKERS` / `METRO_CHECKOUT_WORKERS` / `METRO_PACK_WORKERS` / `METRO_LINE`。
 
 ## ビルド
 
@@ -144,27 +160,29 @@ metro gc --compact         # 複数 pack を 1 つに統合（重複除去・旧
 cargo check --workspace
 cargo test --workspace --locked
 cargo test -p metro-core --features fault --locked
+cargo clippy --workspace --all-targets -- -D warnings
 cargo run --release -p metro-fuzz -- 1000000
 ```
+
+WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + deny/audit を実行する。
+リリース手順は `docs/RELEASE.md`、v0.3.0 の成果物は `docs/V0.3-RELEASE.md`。
 
 ## 設計の要点
 
 - object は immutable、content-addressed
 - ref 更新は単一ファイルの atomic replace。これが commit point
-- object を fsync してから ref を更新する
+- object を fsync してから ref を更新する（`unsafe` は fsync のみ省略）
 - untracked file は暗黙に削除しない
-- index は再構築可能なキャッシュ
-- writer は repo-wide lock。reader は lock を取らない
+- index は再構築可能なキャッシュ（v2 は base を保持する）
+- writer は repo lock → line lock の順で排他。reader は lock を取らない
+- 書き込みは `metro-vrw` に集約し、`metro-storage` は read-only（V4/V5）
 - 不明な format / version / kind は拒否する
 
-## 実装順
+## リリース
 
-1. `FORMAT.md` の test vector を固定（完了）
-2. object store / writer lock（完了）
-3. ref / index / init / commit pipeline / index.next（完了）
-4. fsck / 状態ベース crash test / fault injection（完了）
-5. CLI の最小コマンド（完了）
-6. status / log / diff / show / checkout / reset（完了）
-7. 実プロセス kill / Linux / ARM64 実機検証（未）
-
-branchline / sideline / chunking / owners / policy / keys / merge / remote は v0.2 以降です。
+- 現在: **v0.3.0**（2026-11-26）。`metro --version` は `metro 0.3.0`。
+- 配布物: `release/metro/v0.3.0/v0-3-0.tar.gz`
+  （`windows-x86_64/metro.exe` と `linux-x86_64/metro`）。
+- checksum と公開手順: `docs/V0.3-RELEASE.md` / `docs/OFFICIAL-SITE.md` §12。
+- SDK: `@neko-makura/metro-addon-sdk` 0.3.0（npm 公開済み）。
+- ARM64 / RPi4 の release gate は公開前に再実行する（`docs/RELEASE.md` §2–§3）。
