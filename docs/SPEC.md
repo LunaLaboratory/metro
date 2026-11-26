@@ -442,6 +442,26 @@ checksum: [u8; 32]                  # BLAKE3
   - 壊れた index は `--force` が必要（`RecoveryRequired`）。
 - `metro index reload` は実装していない（`fsck --rebuild-index` が同等）。
 
+### 8.1.2 `metro index rebase`（2026-11-26）
+
+`base_head != ref.head` のとき、staged changes を新しい HEAD に載せ替える。
+ref は動かさない。
+
+- 3-way: base = `index.head`（`--from <commit>` で明示可）、ours = index entries、
+  theirs = ref head tree。path 単位で `(mode, object id)` を比較する。
+- 片側だけ変更 → その側を採用。両側が違う内容に変更 → conflict。
+  既定は何も書かず `IndexRebaseConflict`（exit 1）で停止する。
+- `--ours` / `--theirs` は conflict の解決方針。`--from` は v1 の
+  `base_assumed = true` のとき必須（`RecoveryRequired`）。
+- worktree は「現在のファイルが index と一致する」path だけ更新する。
+  unstaged edit / untracked file は上書きせず `DirtyWorktree` /
+  `UntrackedConflict` で停止する。sparse view の外は materialize しない。
+- mount が base と HEAD で異なる場合は対象外（`checkout` / `line sideline` を使う）。
+- `--discard-staged` は index を HEAD から再構築する（staged は捨てる。
+  worktree は触らないので、内容は unstaged として残る）。
+- 成功時は index v2 を base = `ref.head` / generation = ref generation で書き、
+  `base_assumed = false` にする。`index.next` は recovery の決定に従って破棄する。
+
 `IndexEntry`:
 
 - path

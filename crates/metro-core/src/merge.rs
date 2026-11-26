@@ -635,7 +635,7 @@ pub fn merged_mounts(merged: &MergeTrees) -> Vec<crate::tree::MountEntry> {
 
 /// 3-way compare: `Some(Some(v))` = take v, `Some(None)` = delete, `None` =
 /// conflict.
-fn merge_value<T: Clone + Eq>(
+pub(crate) fn merge_value<T: Clone + Eq>(
     base: Option<&T>,
     ours: Option<&T>,
     theirs: Option<&T>,

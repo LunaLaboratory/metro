@@ -1,6 +1,6 @@
 # metro v0.1 RECOVERY
 
-- 版: 1.1-draft
+- 版: 1.2-draft
 - 状態: v0.1 の起動時復旧と fsck の規範
 - 日付: 2026-11-02
 - 関連: `FORMAT.md`、`STORAGE.md`、`TRANSACTIONS.md`
@@ -77,11 +77,16 @@ rebuild すると staged 変更が無言で消えるため（push 着地後の `
 - commit 時にも `index.head == ref.head && index.index_generation == ref.generation`
   を検査する。`recover_locked` の後で外部 push が入る窓（M-15）を塞ぐ。
 - 明示的な復旧は `metro fsck --rebuild-index`（staged を破棄して HEAD から再構築）。
+- 非破壊の復帰は `metro index rebase`（v1.2 追記）: base / index / HEAD の 3-way。
+  conflict は `--ours` / `--theirs`、base を証明できない v1 index は `--from <commit>`。
+  worktree は index と一致する path だけ更新し、unstaged edit は上書きしない。
+- `fsck --rebuild-index` は staged を破棄する最後の手段として残る。
 - 自動 rebuild は「index が無い」「index が壊れている」場合だけ。
 
 ## 変更履歴（追記）
 
 - 2026-11-24: v1.1 §2.2 に非破壊の復旧（`RebaseRequired`）を追記。M-17 / M-27。
+- 2026-11-26: v1.2 §2.2 に `metro index rebase` と `--from` / `--ours` / `--theirs` を追記。
 
 ---
 

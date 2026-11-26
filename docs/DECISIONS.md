@@ -550,7 +550,26 @@
 
 ---
 
+### O-1. push 受信の lock / transaction 境界（決定済み 2026-11-26）
+
+- 背景: `push` 受信は line lock を取らず ref の CAS のみだった。受信 repo が同時に
+  ローカル commit される運用（local remote）では、M-15 と同じ「ref 読み → 検証 →
+  ref 書き」の窓が残る。また、受信した object は ref 更新まで到達不能なため、
+  同時 `gc` が先に削除し得る。
+- 決定: **(a) + (c)**。受信側は ref の読み取りから fast-forward / 署名 / 到達性の
+  検証、ref 更新までを **repo lock + line lock** の内側で行う。CAS は最終防波堤
+  として残す。object の受信（ingest）は lock の外で行い、検証と ref 更新だけを
+  lock する。
+- 実装: `remote::serve_push` が `with_repo_line_tx_for(line)` を使う。repo lock は
+  `gc` の root 収集と直列化し、受信 object の削除競合を防ぐ。
+- 影響: push 中は同一 repo の他 line の書き込みも待つ。push は低頻度なので
+  正しさを優先する。CLI の remote コマンドは `REMOTE_CLI_ENABLED = false` の間は
+  無効で、`METRO_REMOTE=1` の spec 実行時に検証する。
+
+---
+
 ## 5. 決議の期限
+
 
 | 期限 | 決議 |
 |---|---|
@@ -575,3 +594,6 @@
 
 - 2026-11-04: 初版。A1–A7（VM のみ / ARM64 対象外 / WSL のみ）と D1–D12 を整理。
 - 2026-11-04: D1–D4 を推奨案で決定。D3（staged checkout 拒否）と D2（`/mnt/*` 警告）を実装。
+- 2026-11-26: O-1（push 受信の repo lock + line lock、CAS は最終防波堤）を決定。
+- 2026-11-26: `metro index rebase` の実装に伴い、`RebaseRequired` の復帰手順を
+  `index rebase` / `fsck --rebuild-index` の二択として明記。

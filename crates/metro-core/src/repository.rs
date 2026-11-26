@@ -23,6 +23,7 @@ use crate::config::RepoConfig;
 use crate::error::CoreError;
 use crate::index::{validate_index_path, Index, IndexEntry};
 use crate::line::{self, LineMeta, LineStore};
+use crate::merge::merge_value;
 use crate::recovery::{self, IndexRecovery, IndexState, RefState};
 use crate::refs::{Ref, RefStore};
 use crate::sideline::{self, PackMeta, SidelineEntry, Sidelines};
@@ -179,6 +180,56 @@ pub struct IndexMigration {
     pub entries: usize,
     /// The input was a v1 index whose base could not be proven.
     pub base_assumed: bool,
+}
+
+/// How `metro index rebase` resolves paths changed on both sides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndexRebaseStrategy {
+    /// Report the conflicts and leave the index untouched (default).
+    #[default]
+    Abort,
+    /// Keep the staged (index) side for conflicting paths.
+    Ours,
+    /// Take the new HEAD side for conflicting paths.
+    Theirs,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IndexRebaseOptions {
+    /// Explicit base commit. Required when the index base cannot be proven
+    /// (v1 `base_assumed`).
+    pub from: Option<String>,
+    pub strategy: IndexRebaseStrategy,
+    /// Drop staged changes and rebuild the index from HEAD (worktree is kept).
+    pub discard_staged: bool,
+}
+
+/// Result of `metro index rebase`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexRebaseReport {
+    pub base: ObjectId,
+    pub head: ObjectId,
+    pub entries: usize,
+    /// Entries carried over from the staged side (differ from the new base).
+    pub staged: usize,
+    /// Paths changed on both sides (empty on success unless resolved).
+    pub conflicts: Vec<String>,
+    pub resolution: Option<IndexRebaseStrategy>,
+    pub discarded: bool,
+}
+
+/// Content identity used by `index rebase`: stat fields are ignored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RebaseKey {
+    mode: FileMode,
+    id: ObjectId,
+}
+
+fn rebase_key(entry: &IndexEntry) -> RebaseKey {
+    RebaseKey {
+        mode: entry.mode,
+        id: entry.blob_id,
+    }
 }
 
 #[derive(Debug)]
@@ -1292,7 +1343,7 @@ impl Repository {
             Ok((ref_state, index))
         } else {
             Err(CoreError::Config(
-                "index is not synchronized with the ref; run `metro fsck --rebuild-index`"
+                "index is not synchronized with the ref; run `metro index rebase` or `metro fsck --rebuild-index`"
                     .to_owned(),
             ))
         }
@@ -1888,15 +1939,28 @@ impl Repository {
         &self,
         f: impl FnOnce(&metro_vrw::Tx<'_>) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
+        self.with_repo_line_tx_for(self.line_id, f)
+    }
+
+    /// Same as `with_repo_line_tx` for an explicitly selected line.
+    ///
+    /// `remote::serve` receives a line name per request, which need not be the
+    /// line this `Repository` was opened with.
+    pub(crate) fn with_repo_line_tx_for<T>(
+        &self,
+        line_id: LineId,
+        f: impl FnOnce(&metro_vrw::Tx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
         let mut outcome = None;
-        self.vrw
-            .transaction_repo_line(self.line_id, Actor::Core, |tx| {
-                outcome = Some((|| {
-                    self.ensure_apply_ready()?;
-                    f(tx)
-                })());
-                Ok(())
-            })?;
+        self.vrw.transaction_repo_line(line_id, Actor::Core, |tx| {
+            outcome = Some(
+                (|| match crate::addon_apply::incomplete_apply(&self.metro_dir, line_id)? {
+                    Some(txid) => Err(CoreError::ApplyIncomplete(txid)),
+                    None => f(tx),
+                })(),
+            );
+            Ok(())
+        })?;
         outcome.unwrap_or_else(|| {
             Err(CoreError::Config(
                 "transaction ended without a result".to_owned(),
@@ -3449,6 +3513,37 @@ impl Repository {
         )
     }
 
+    /// True when the worktree file still has the content and mode of `entry`.
+    fn worktree_matches_entry(
+        &self,
+        full: &Path,
+        metadata: &fs::Metadata,
+        entry: &IndexEntry,
+    ) -> Result<bool, CoreError> {
+        if !metadata.is_file() || file_mode(metadata) != entry.mode {
+            return Ok(false);
+        }
+        Ok(self.hash_worktree_entry(full, entry.is_chunked())? == entry.blob_id)
+    }
+
+    /// Build an index entry from the worktree metadata for a known object.
+    fn entry_from_worktree(
+        &self,
+        entry: &IndexEntry,
+        metadata: &fs::Metadata,
+    ) -> Result<IndexEntry, CoreError> {
+        IndexEntry::new(
+            entry.path.clone(),
+            file_mode(metadata),
+            entry.blob_id,
+            metadata.len(),
+            metadata.modified().map(system_time_ns).unwrap_or(0),
+            metadata.created().map(system_time_ns).unwrap_or(0),
+            [0; 24],
+            entry.flags,
+        )
+    }
+
     /// Workers for checkout writes. `METRO_CHECKOUT_WORKERS` overrides the add
     /// setting so checkout can be tuned separately from `add`.
     fn checkout_workers(&self) -> usize {
@@ -4537,6 +4632,298 @@ impl Repository {
         })
     }
 
+    /// Rebase the index onto the current ref head (non-destructive).
+    ///
+    /// Three-way merge of `base` (`index.head`), `ours` (index entries) and
+    /// `theirs` (ref head tree). Paths changed on both sides are conflicts;
+    /// by default nothing is written. `--ours` / `--theirs` resolve them.
+    ///
+    /// The worktree is updated only where the file still matches the old index
+    /// (no unstaged edits), so local edits and untracked files are never
+    /// overwritten. Sparse views are respected.
+    pub fn rebase_index(
+        &self,
+        options: IndexRebaseOptions,
+    ) -> Result<IndexRebaseReport, CoreError> {
+        self.with_line_tx(|tx| self.rebase_index_tx(tx, &options))
+    }
+
+    fn rebase_index_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        options: &IndexRebaseOptions,
+    ) -> Result<IndexRebaseReport, CoreError> {
+        self.ensure_line_open()?;
+        // `RebaseRequired` is the expected precondition. A pending `index.next`
+        // or a missing index is recovered by `recover_locked` first.
+        match self.recover_locked(tx) {
+            Ok(()) | Err(CoreError::RebaseRequired(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let ref_state = self.ref_state()?;
+        let index = self.read_index()?;
+
+        if options.discard_staged {
+            if options.from.is_some() || options.strategy != IndexRebaseStrategy::Abort {
+                return Err(CoreError::Config(
+                    "`--discard-staged` cannot be combined with `--from` or `--ours`/`--theirs`"
+                        .to_owned(),
+                ));
+            }
+            let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
+            self.write_index_file_tx(tx, &rebuilt, &self.index_path())?;
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "index.rebase.discard",
+                ref_state.head,
+                self.durability(),
+            );
+            return Ok(IndexRebaseReport {
+                base: index.head,
+                head: ref_state.head,
+                entries: rebuilt.entries().len(),
+                staged: 0,
+                conflicts: Vec::new(),
+                resolution: None,
+                discarded: true,
+            });
+        }
+
+        if index.head == ref_state.head && index.index_generation == ref_state.generation {
+            return Ok(IndexRebaseReport {
+                base: index.head,
+                head: ref_state.head,
+                entries: index.entries().len(),
+                staged: 0,
+                conflicts: Vec::new(),
+                resolution: None,
+                discarded: false,
+            });
+        }
+
+        let base_head = match options.from.as_deref() {
+            Some(revision) => {
+                let id = self.resolve_revision(revision)?;
+                match self.store.read(id)? {
+                    Object::Commit(_) => id,
+                    other => {
+                        return Err(CoreError::InvalidRevision(format!(
+                            "{revision} is a {:?}, not a commit",
+                            other.object_type()
+                        )))
+                    }
+                }
+            }
+            None if index.base_assumed => {
+                return Err(CoreError::RecoveryRequired(
+                    "the index base cannot be proven (v1); pass `--from <commit>` or `--discard-staged`"
+                        .to_owned(),
+                ))
+            }
+            None => index.head,
+        };
+
+        let (base_entries, base_mounts) = self.tree_entries_and_mounts_at(base_head)?;
+        let (head_entries, head_mounts) = self.tree_entries_and_mounts_at(ref_state.head)?;
+        if base_mounts != head_mounts {
+            return Err(CoreError::Config(
+                "mounts differ between the index base and HEAD; use `metro checkout <rev>` or `line sideline restore` instead"
+                    .to_owned(),
+            ));
+        }
+
+        let base_map: BTreeMap<&str, RebaseKey> = base_entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), rebase_key(entry)))
+            .collect();
+        let ours_map: BTreeMap<&str, &IndexEntry> = index
+            .entries()
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
+        let theirs_map: BTreeMap<&str, &IndexEntry> = head_entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
+
+        let mut paths: BTreeSet<&str> = BTreeSet::new();
+        paths.extend(base_map.keys().copied());
+        paths.extend(ours_map.keys().copied());
+        paths.extend(theirs_map.keys().copied());
+
+        let mut merged: Vec<IndexEntry> = Vec::with_capacity(paths.len());
+        let mut conflicts: Vec<String> = Vec::new();
+        let mut staged = 0usize;
+        for path in paths {
+            let ours = ours_map.get(path).copied();
+            let theirs = theirs_map.get(path).copied();
+            let ours_key = ours.map(rebase_key);
+            let theirs_key = theirs.map(rebase_key);
+            let selected =
+                match merge_value(base_map.get(path), ours_key.as_ref(), theirs_key.as_ref()) {
+                    Some(Some(value)) => {
+                        if ours_key == Some(value) {
+                            ours
+                        } else {
+                            theirs
+                        }
+                    }
+                    Some(None) => None,
+                    None => {
+                        conflicts.push(path.to_owned());
+                        match options.strategy {
+                            IndexRebaseStrategy::Abort => None,
+                            IndexRebaseStrategy::Ours => ours,
+                            IndexRebaseStrategy::Theirs => theirs,
+                        }
+                    }
+                };
+            if selected.map(rebase_key) != theirs_key {
+                staged += 1;
+            }
+            if let Some(entry) = selected {
+                merged.push(entry.clone());
+            }
+        }
+        if !conflicts.is_empty() && options.strategy == IndexRebaseStrategy::Abort {
+            return Err(CoreError::IndexRebaseConflict(conflicts));
+        }
+        // Validate the merged path set (duplicates, case collisions, prefix
+        // conflicts) before touching the worktree so a bad merge cannot leave
+        // files written under an index that was never updated.
+        Index::new(
+            self.line_id,
+            ref_state.head,
+            ref_state.generation,
+            now_ns(),
+            merged.clone(),
+        )?;
+
+        let view = self.active_view()?;
+        let in_view =
+            |path: &str| -> bool { view.as_ref().map(|view| view.matches(path)).unwrap_or(true) };
+        let merged_paths: BTreeSet<String> =
+            merged.iter().map(|entry| entry.path.clone()).collect();
+        let mut final_entries: Vec<IndexEntry> = Vec::with_capacity(merged.len());
+        let mut pending_writes: Vec<(IndexEntry, PathBuf)> = Vec::new();
+        let mut deletes: Vec<PathBuf> = Vec::new();
+        let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+
+        // Classify every merged entry before mutating anything.
+        for entry in merged {
+            let ours = ours_map.get(entry.path.as_str()).copied();
+            if ours.is_some_and(|ours| rebase_key(ours) == rebase_key(&entry)) {
+                final_entries.push(ours.expect("checked above").clone());
+                continue;
+            }
+            if !in_view(&entry.path) {
+                final_entries.push(entry);
+                continue;
+            }
+            let full = worktree::safe_worktree_path(&self.root, &entry.path)?;
+            match fs::symlink_metadata(&full) {
+                Err(error) if worktree::is_missing(&error) => {
+                    if ours.is_some() {
+                        // The file disappeared after its staged content was
+                        // recorded; writing would resurrect a deleted file.
+                        return Err(CoreError::DirtyWorktree(entry.path.clone()));
+                    }
+                    pending_writes.push((entry, full));
+                }
+                Ok(metadata)
+                    if metadata.file_type().is_symlink()
+                        || worktree::is_reparse_point(&metadata) =>
+                {
+                    return Err(CoreError::SymlinkUnsupported(entry.path.clone()));
+                }
+                Ok(metadata) if metadata.is_file() => {
+                    if self.worktree_matches_entry(&full, &metadata, &entry)? {
+                        final_entries.push(self.entry_from_worktree(&entry, &metadata)?);
+                    } else if let Some(ours) = ours {
+                        if self.worktree_matches_entry(&full, &metadata, ours)? {
+                            pending_writes.push((entry, full));
+                        } else {
+                            return Err(CoreError::DirtyWorktree(entry.path.clone()));
+                        }
+                    } else {
+                        // A path new in HEAD already exists as an untracked file.
+                        return Err(CoreError::UntrackedConflict(entry.path.clone()));
+                    }
+                }
+                Ok(_) => return Err(CoreError::UntrackedConflict(entry.path.clone())),
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        // Paths removed by the merge may only be deleted when the file still
+        // matches the index; otherwise the local edit is kept and this aborts.
+        for (path, ours) in &ours_map {
+            if merged_paths.contains(*path) || !in_view(path) {
+                continue;
+            }
+            let full = worktree::safe_worktree_path(&self.root, path)?;
+            match fs::symlink_metadata(&full) {
+                Err(error) if worktree::is_missing(&error) => {}
+                Ok(metadata)
+                    if metadata.file_type().is_symlink()
+                        || worktree::is_reparse_point(&metadata) =>
+                {
+                    return Err(CoreError::SymlinkUnsupported((*path).to_owned()));
+                }
+                Ok(metadata) if metadata.is_file() => {
+                    if !self.worktree_matches_entry(&full, &metadata, ours)? {
+                        return Err(CoreError::DirtyWorktree((*path).to_owned()));
+                    }
+                    deletes.push(full);
+                }
+                Ok(_) => return Err(CoreError::UntrackedConflict((*path).to_owned())),
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        for full in deletes {
+            metro_vrw::remove_file(&full)?;
+            if let Some(parent) = full.parent() {
+                touched.insert(parent.to_path_buf());
+                prune_empty_dirs(&self.root, parent)?;
+            }
+        }
+        for (entry, full) in pending_writes {
+            let updated = self.write_checkout_entry(&entry, &full, &mut touched)?;
+            final_entries.push(updated);
+        }
+        for dir in touched {
+            if dir.is_dir() {
+                metro_vrw::fsync_directory_with(&dir, self.durability())?;
+            }
+        }
+
+        let next = Index::new(
+            self.line_id,
+            ref_state.head,
+            ref_state.generation,
+            now_ns(),
+            final_entries,
+        )?;
+        self.write_index_file_tx(tx, &next, &self.index_path())?;
+        let _ = crate::audit::record_with(
+            &self.metro_dir,
+            "index.rebase",
+            ref_state.head,
+            self.durability(),
+        );
+        let resolved = !conflicts.is_empty();
+        Ok(IndexRebaseReport {
+            base: base_head,
+            head: ref_state.head,
+            entries: next.entries().len(),
+            staged,
+            conflicts,
+            resolution: resolved.then_some(options.strategy),
+            discarded: false,
+        })
+    }
+
     /// Delete leftover temp files. Returns how many were removed.
     pub fn prune_temp_files(&self) -> Result<usize, CoreError> {
         let _lock = self.lock()?;
@@ -5114,6 +5501,58 @@ mod tests {
     fn commit_files(repo: &Repository, message: &str) -> ObjectId {
         repo.add_paths(&[".".to_owned()]).unwrap();
         repo.commit(message).unwrap()
+    }
+
+    /// Simulate another process pushing a commit: build a tree from `parent`
+    /// plus `files`, then advance the ref without touching the local index.
+    fn external_commit(
+        repo: &Repository,
+        parent: ObjectId,
+        files: &[(&str, &str)],
+        message: &str,
+    ) -> ObjectId {
+        let mut entries = repo.tree_entries_at_commit(parent).unwrap();
+        for (path, contents) in files {
+            let blob = repo
+                .store()
+                .write(&Object::Blob(Blob::new(contents.as_bytes().to_vec())))
+                .unwrap();
+            match entries.iter_mut().find(|entry| entry.path == *path) {
+                Some(entry) => {
+                    entry.blob_id = blob;
+                    entry.size = contents.len() as u64;
+                    entry.flags = 0;
+                }
+                None => entries.push(
+                    IndexEntry::new(
+                        *path,
+                        FileMode::Regular,
+                        blob,
+                        contents.len() as u64,
+                        0,
+                        0,
+                        [0; 24],
+                        0,
+                    )
+                    .unwrap(),
+                ),
+            }
+        }
+        let tree = write_tree_from_index(&TestWriter(repo.store()), &entries).unwrap();
+        let identity = Identity::new("Other", "other@example.com", 0, 0);
+        let commit = Commit::new(
+            vec![parent],
+            tree,
+            identity.clone(),
+            identity,
+            message,
+            repo.line_id(),
+        )
+        .unwrap();
+        let id = repo.store().write(&Object::Commit(commit)).unwrap();
+        let current = repo.ref_state().unwrap();
+        repo.refs().update(current.generation, id.into()).unwrap();
+        id
     }
 
     #[test]
@@ -8092,6 +8531,252 @@ mod tests {
         let rebuilt = repo.read_index().unwrap();
         assert_eq!(rebuilt.head, external_id);
         assert!(!rebuilt.entries().iter().any(|entry| entry.path == "b.txt"));
+    }
+
+    #[test]
+    fn index_rebase_carries_staged_changes_onto_an_external_head() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "local.txt", "base\n");
+        commit_files(&repo, "first");
+        let old_head = repo.head().unwrap();
+
+        write(&dir, "local.txt", "local\n");
+        repo.stage_file("local.txt").unwrap();
+
+        let external = external_commit(
+            &repo,
+            old_head,
+            &[("a.txt", "remote\n"), ("remote.txt", "new\n")],
+            "external\n",
+        );
+        assert_eq!(repo.head().unwrap(), external);
+
+        let report = repo.rebase_index(IndexRebaseOptions::default()).unwrap();
+        assert_eq!(report.base, old_head);
+        assert_eq!(report.head, external);
+        assert_eq!(report.staged, 1);
+        assert!(report.conflicts.is_empty());
+        assert!(!report.discarded);
+
+        let index = repo.read_index().unwrap();
+        assert_eq!(index.head, external);
+        assert_eq!(index.index_generation, repo.ref_state().unwrap().generation);
+        assert!(!index.base_assumed);
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "remote\n");
+        assert_eq!(
+            fs::read_to_string(dir.0.join("remote.txt")).unwrap(),
+            "new\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("local.txt")).unwrap(),
+            "local\n"
+        );
+
+        let status = repo.status().unwrap();
+        assert!(!status.base_mismatch);
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.staged[0].path, "local.txt");
+        assert!(status.unstaged.is_empty());
+
+        let second = repo.commit("second").unwrap();
+        let files = repo.tree_entries_at_commit(second).unwrap();
+        let a = files.iter().find(|entry| entry.path == "a.txt").unwrap();
+        assert_eq!(repo.blob_bytes(a.blob_id).unwrap(), b"remote\n");
+        let local = files
+            .iter()
+            .find(|entry| entry.path == "local.txt")
+            .unwrap();
+        assert_eq!(repo.blob_bytes(local.blob_id).unwrap(), b"local\n");
+        assert!(files.iter().any(|entry| entry.path == "remote.txt"));
+    }
+
+    #[test]
+    fn index_rebase_reports_conflicts_and_ours_keeps_the_staged_side() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let old_head = repo.head().unwrap();
+
+        write(&dir, "a.txt", "local\n");
+        repo.stage_file("a.txt").unwrap();
+        let external = external_commit(&repo, old_head, &[("a.txt", "remote\n")], "external\n");
+
+        let error = repo
+            .rebase_index(IndexRebaseOptions::default())
+            .unwrap_err();
+        match error {
+            CoreError::IndexRebaseConflict(paths) => assert_eq!(paths, vec!["a.txt".to_owned()]),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        // Nothing was written.
+        assert_eq!(repo.read_index().unwrap().head, old_head);
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "local\n");
+
+        let report = repo
+            .rebase_index(IndexRebaseOptions {
+                strategy: IndexRebaseStrategy::Ours,
+                ..IndexRebaseOptions::default()
+            })
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["a.txt".to_owned()]);
+        assert_eq!(report.resolution, Some(IndexRebaseStrategy::Ours));
+        assert_eq!(repo.read_index().unwrap().head, external);
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "local\n");
+        repo.commit("second").unwrap();
+        let head = repo.head_tree_entries().unwrap();
+        let a = head.iter().find(|entry| entry.path == "a.txt").unwrap();
+        assert_eq!(repo.blob_bytes(a.blob_id).unwrap(), b"local\n");
+    }
+
+    #[test]
+    fn index_rebase_theirs_takes_the_external_side() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let old_head = repo.head().unwrap();
+
+        write(&dir, "a.txt", "local\n");
+        repo.stage_file("a.txt").unwrap();
+        let external = external_commit(&repo, old_head, &[("a.txt", "remote\n")], "external\n");
+
+        let report = repo
+            .rebase_index(IndexRebaseOptions {
+                strategy: IndexRebaseStrategy::Theirs,
+                ..IndexRebaseOptions::default()
+            })
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["a.txt".to_owned()]);
+        assert_eq!(report.resolution, Some(IndexRebaseStrategy::Theirs));
+        assert_eq!(report.head, external);
+        assert_eq!(report.staged, 0);
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "remote\n");
+        let index = repo.read_index().unwrap();
+        let a = index
+            .entries()
+            .iter()
+            .find(|entry| entry.path == "a.txt")
+            .unwrap();
+        assert_eq!(repo.blob_bytes(a.blob_id).unwrap(), b"remote\n");
+    }
+
+    #[test]
+    fn index_rebase_refuses_to_overwrite_unstaged_edits() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let old_head = repo.head().unwrap();
+
+        let external = external_commit(
+            &repo,
+            old_head,
+            &[("a.txt", "remote\n"), ("remote.txt", "new\n")],
+            "external\n",
+        );
+        write(&dir, "a.txt", "dirty\n");
+
+        let error = repo
+            .rebase_index(IndexRebaseOptions::default())
+            .unwrap_err();
+        assert!(matches!(error, CoreError::DirtyWorktree(path) if path == "a.txt"));
+        assert_eq!(repo.head().unwrap(), external);
+        assert_eq!(repo.read_index().unwrap().head, old_head);
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "dirty\n");
+        // Preflight runs before any write, so the new path was not created.
+        assert!(!dir.0.join("remote.txt").exists());
+    }
+
+    #[test]
+    fn index_rebase_requires_from_for_an_assumed_base() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let old_head = repo.head().unwrap();
+
+        let external = external_commit(&repo, old_head, &[("a.txt", "remote\n")], "external\n");
+        let mut index = repo.read_index().unwrap();
+        index.base_assumed = true;
+        index.write(&repo.index_path()).unwrap();
+
+        let error = repo
+            .rebase_index(IndexRebaseOptions::default())
+            .unwrap_err();
+        assert!(matches!(error, CoreError::RecoveryRequired(_)), "{error:?}");
+
+        let report = repo
+            .rebase_index(IndexRebaseOptions {
+                from: Some(old_head.to_hex()),
+                ..IndexRebaseOptions::default()
+            })
+            .unwrap();
+        assert_eq!(report.head, external);
+        assert!(!repo.read_index().unwrap().base_assumed);
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "remote\n");
+    }
+
+    #[test]
+    fn index_rebase_discard_staged_rebuilds_from_head_and_keeps_the_worktree() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "local.txt", "base\n");
+        commit_files(&repo, "first");
+        let old_head = repo.head().unwrap();
+
+        write(&dir, "local.txt", "local\n");
+        repo.stage_file("local.txt").unwrap();
+        external_commit(&repo, old_head, &[("a.txt", "remote\n")], "external\n");
+
+        let report = repo
+            .rebase_index(IndexRebaseOptions {
+                discard_staged: true,
+                ..IndexRebaseOptions::default()
+            })
+            .unwrap();
+        assert!(report.discarded);
+        assert_eq!(repo.read_index().unwrap().head, repo.head().unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.0.join("local.txt")).unwrap(),
+            "local\n"
+        );
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty());
+        assert!(status
+            .unstaged
+            .iter()
+            .any(|entry| entry.path == "local.txt"));
+    }
+
+    #[test]
+    fn index_rebase_carries_a_staged_deletion() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "two\n");
+        commit_files(&repo, "first");
+        let old_head = repo.head().unwrap();
+
+        fs::remove_file(dir.0.join("b.txt")).unwrap();
+        repo.add_all_tracked().unwrap();
+        external_commit(&repo, old_head, &[("a.txt", "remote\n")], "external\n");
+
+        let report = repo.rebase_index(IndexRebaseOptions::default()).unwrap();
+        assert_eq!(report.staged, 1);
+        assert!(!dir.0.join("b.txt").exists());
+        let status = repo.status().unwrap();
+        assert!(status
+            .staged
+            .iter()
+            .any(|entry| entry.path == "b.txt" && entry.kind == ChangeKind::Deleted));
+        assert!(status.unstaged.is_empty());
+        let second = repo.commit("second").unwrap();
+        let files = repo.tree_entries_at_commit(second).unwrap();
+        assert!(!files.iter().any(|entry| entry.path == "b.txt"));
     }
 
     #[test]

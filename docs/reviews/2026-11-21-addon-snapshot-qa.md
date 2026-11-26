@@ -577,6 +577,10 @@ Base ---------------------(total)---------------> Worktree
 - 案: (a) push も `Scope::Line` を取る、(b) 受信側 repo への commit を禁止、
   (c) CAS のみのまま index 側で検出する
 - 推奨: (a) + (c)。lock で順序を固定し、CAS を最後の防波堤として残す
+- **2026-11-26 決定・実装**: (a) + (c) を採用。`remote::serve_push` は
+  repo lock + line lock の内側で ref 読み → 検証 → ref 更新を行う。
+  併せて `metro index rebase`（3-way、`--from` / `--ours` / `--theirs` /
+  `--discard-staged`）を実装した（`docs/SPEC.md` §8.1.2、`docs/RECOVERY.md` §2.2）。
 
 ## 11. 設計レビュー Q6: Index の排他制御とトランザクション境界
 

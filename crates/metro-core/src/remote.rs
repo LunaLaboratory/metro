@@ -700,88 +700,96 @@ fn serve_push(
     }
     let line_id = repo.resolve_line(line)?;
     let store = RefStore::new(repo.metro_dir(), line_id);
-    let old = store.read()?;
-    let old_head = old
-        .as_ref()
-        .map(|reference| reference.head)
-        .unwrap_or(ObjectId::ZERO);
-    if !old_head.is_zero() && !repo.is_ancestor(old_head, new)? {
-        return Err(CoreError::Config(
-            "non-fast-forward push rejected".to_owned(),
-        ));
-    }
-    match repo.read_object(new)? {
-        Object::Commit(_) => {}
-        other => {
-            return Err(CoreError::Config(format!(
-                "push target {new} is {:?}, expected a commit",
-                other.object_type()
-            )))
+    // O-1: take the repo lock and the line lock for the read -> verify -> ref
+    // update sequence. Local commits hold the same line lock, so the CAS can no
+    // longer be raced by a concurrent commit between our ref read and write.
+    // The repo lock keeps `gc` from pruning the freshly received, not yet
+    // referenced objects before the ref update lands.
+    repo.with_repo_line_tx_for(line_id, |_tx| {
+        let old = store.read()?;
+        let old_head = old
+            .as_ref()
+            .map(|reference| reference.head)
+            .unwrap_or(ObjectId::ZERO);
+        if !old_head.is_zero() && !repo.is_ancestor(old_head, new)? {
+            return Err(CoreError::Config(
+                "non-fast-forward push rejected".to_owned(),
+            ));
         }
-    }
-    let mut roots = Roots::default();
-    roots.entries.push(Root {
-        id: new,
-        kind: RootKind::LineRef,
-        source: "push".to_owned(),
-    });
-    let analysis = reachability::walk(repo.store(), &roots, repo.config().max_path_bytes);
-    if !analysis.ok() {
-        let first = analysis
-            .errors
-            .first()
-            .map(|issue| issue.message.clone())
-            .unwrap_or_default();
-        return Err(CoreError::Config(format!(
-            "pushed objects are incomplete: {first}"
-        )));
-    }
-    let policy = repo.policy()?;
-    let mut pending = vec![new];
-    let mut visited = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if id.is_zero() || id == old_head || !visited.insert(id) {
-            continue;
-        }
-        let verdict = repo.verify_commit(&id.to_string())?;
-        if !verdict.signed {
-            return Err(CoreError::Config(format!(
-                "push rejected: {id} is unsigned"
-            )));
-        }
-        if let Some(error) = &verdict.error {
-            return Err(CoreError::Config(format!("push rejected: {id}: {error}")));
-        }
-        if verdict.unknown_key {
-            return Err(CoreError::Config(format!(
-                "push rejected: {id}: signature key is not known to the remote"
-            )));
-        }
-        if policy.is_strict() && !verdict.violations.is_empty() {
-            return Err(CoreError::Config(format!(
-                "push rejected: {id}: {}",
-                verdict.violations.join("; ")
-            )));
-        }
-        if let Object::Commit(commit) = repo.read_object(id)? {
-            for parent in commit.parents() {
-                pending.push(*parent);
+        match repo.read_object(new)? {
+            Object::Commit(_) => {}
+            other => {
+                return Err(CoreError::Config(format!(
+                    "push target {new} is {:?}, expected a commit",
+                    other.object_type()
+                )))
             }
         }
-    }
-    let generation = old
-        .as_ref()
-        .map(|reference| reference.generation)
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
-    store.write(
-        old,
-        Ref {
-            head: new,
-            generation,
-        },
-    )?;
+        let mut roots = Roots::default();
+        roots.entries.push(Root {
+            id: new,
+            kind: RootKind::LineRef,
+            source: "push".to_owned(),
+        });
+        let analysis = reachability::walk(repo.store(), &roots, repo.config().max_path_bytes);
+        if !analysis.ok() {
+            let first = analysis
+                .errors
+                .first()
+                .map(|issue| issue.message.clone())
+                .unwrap_or_default();
+            return Err(CoreError::Config(format!(
+                "pushed objects are incomplete: {first}"
+            )));
+        }
+        let policy = repo.policy()?;
+        let mut pending = vec![new];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if id.is_zero() || id == old_head || !visited.insert(id) {
+                continue;
+            }
+            let verdict = repo.verify_commit(&id.to_string())?;
+            if !verdict.signed {
+                return Err(CoreError::Config(format!(
+                    "push rejected: {id} is unsigned"
+                )));
+            }
+            if let Some(error) = &verdict.error {
+                return Err(CoreError::Config(format!("push rejected: {id}: {error}")));
+            }
+            if verdict.unknown_key {
+                return Err(CoreError::Config(format!(
+                    "push rejected: {id}: signature key is not known to the remote"
+                )));
+            }
+            if policy.is_strict() && !verdict.violations.is_empty() {
+                return Err(CoreError::Config(format!(
+                    "push rejected: {id}: {}",
+                    verdict.violations.join("; ")
+                )));
+            }
+            if let Object::Commit(commit) = repo.read_object(id)? {
+                for parent in commit.parents() {
+                    pending.push(*parent);
+                }
+            }
+        }
+        let generation = old
+            .as_ref()
+            .map(|reference| reference.generation)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
+        store.write(
+            old,
+            Ref {
+                head: new,
+                generation,
+            },
+        )?;
+        Ok(())
+    })?;
     let _ = crate::audit::record(repo.metro_dir(), "push", new);
     write_response(
         writer,

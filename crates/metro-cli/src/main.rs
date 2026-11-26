@@ -18,9 +18,9 @@ use metro_core::official::{official_allowlist, official_keys, verify_official, O
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
     unified_diff, AddonCache, CacheMetadata, CachedAddonView, ChangeKind, CoreError, DeviceConfig,
-    DiffOutput, Durability, FsckReport, IndexEntry, InstallOptions, InstallOutcome,
-    InstalledPackageRecord, KeyRecord, LineMeta, LogEntry, MergeOutcome, PackageVerification,
-    Repository, Status, StatusEntry,
+    DiffOutput, Durability, FsckReport, IndexEntry, IndexRebaseOptions, IndexRebaseStrategy,
+    InstallOptions, InstallOutcome, InstalledPackageRecord, KeyRecord, LineMeta, LogEntry,
+    MergeOutcome, PackageVerification, Repository, Status, StatusEntry,
 };
 use metro_domain::{Commit, LineId, Object, ObjectId};
 
@@ -62,6 +62,7 @@ commands:
   reset --soft|--mixed|--hard <rev>
   fsck [--rebuild-index] [--prune-temp] [--orphans]
   index migrate [--force] [--json]
+  index rebase [--from <rev>] [--ours|--theirs] [--discard-staged] [--json]
   recover
   line add <name> [--from <rev>]
   line list [--all]
@@ -5263,7 +5264,7 @@ fn print_status_long(status: &Status, durability: Durability) {
             short_id(status.base_head),
             short_id(status.head)
         );
-        println!("  run `metro fsck --rebuild-index` to rebuild it\n");
+        println!("  run `metro index rebase` to carry changes, or `metro fsck --rebuild-index` to discard them\n");
     }
     if status.head.is_zero() {
         println!("No commits yet\n");
@@ -5831,10 +5832,11 @@ fn matches_filter(path: &str, filter: &str) -> bool {
 
 fn cmd_index(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let Some(sub) = args.first() else {
-        return Err(usage("index requires migrate"));
+        return Err(usage("index requires migrate or rebase"));
     };
     match sub.as_str() {
         "migrate" => cmd_index_migrate(global, &args[1..]),
+        "rebase" => cmd_index_rebase(global, &args[1..]),
         other => Err(usage(format!("unknown index action: {other}"))),
     }
 }
@@ -5861,6 +5863,98 @@ fn cmd_index_migrate(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "index migrated: {} entries (backup: {}, base assumed: {})",
             report.entries, report.backed_up, report.base_assumed
         );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_index_rebase(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut from: Option<String> = None;
+    let mut strategy = IndexRebaseStrategy::Abort;
+    let mut seen_ours = false;
+    let mut seen_theirs = false;
+    let mut discard = false;
+    let mut json = global.json;
+    let mut position = 0;
+    while position < args.len() {
+        match args[position].as_str() {
+            "--from" => {
+                position += 1;
+                let value = args
+                    .get(position)
+                    .ok_or_else(|| usage("--from requires a revision"))?;
+                from = Some(value.clone());
+            }
+            "--ours" => {
+                seen_ours = true;
+                strategy = IndexRebaseStrategy::Ours;
+            }
+            "--theirs" => {
+                seen_theirs = true;
+                strategy = IndexRebaseStrategy::Theirs;
+            }
+            "--discard-staged" => discard = true,
+            "--json" => json = true,
+            value => return Err(usage(format!("unknown index rebase option: {value}"))),
+        }
+        position += 1;
+    }
+    if seen_ours && seen_theirs {
+        return Err(usage("--ours and --theirs are mutually exclusive"));
+    }
+    let repo = global.open()?;
+    let report = repo.rebase_index(IndexRebaseOptions {
+        from,
+        strategy,
+        discard_staged: discard,
+    })?;
+    if json {
+        let conflicts = report
+            .conflicts
+            .iter()
+            .map(|path| json_string(path))
+            .collect::<Vec<_>>()
+            .join(",");
+        let resolution = match report.resolution {
+            Some(IndexRebaseStrategy::Ours) => "\"ours\"",
+            Some(IndexRebaseStrategy::Theirs) => "\"theirs\"",
+            Some(IndexRebaseStrategy::Abort) | None => "null",
+        };
+        println!(
+            "{{\"index\":{{\"base\":\"{}\",\"head\":\"{}\",\"entries\":{},\"staged\":{},\"discarded\":{},\"resolution\":{},\"conflicts\":[{}]}}}}",
+            report.base.to_hex(),
+            report.head.to_hex(),
+            report.entries,
+            report.staged,
+            report.discarded,
+            resolution,
+            conflicts
+        );
+    } else if report.discarded {
+        println!(
+            "index rebuilt from HEAD: {} entries (staged changes were not applied)",
+            report.entries
+        );
+    } else if report.base == report.head && report.staged == 0 {
+        println!("index is already up to date ({} entries)", report.entries);
+    } else {
+        println!(
+            "index rebased onto {}: {} entries, {} staged changes carried",
+            short_id(report.head),
+            report.entries,
+            report.staged
+        );
+        if let Some(resolution) = report.resolution {
+            let name = match resolution {
+                IndexRebaseStrategy::Ours => "--ours",
+                IndexRebaseStrategy::Theirs => "--theirs",
+                IndexRebaseStrategy::Abort => "abort",
+            };
+            println!(
+                "  resolved {} conflicts with {}",
+                report.conflicts.len(),
+                name
+            );
+        }
     }
     Ok(EXIT_OK)
 }
@@ -6095,5 +6189,30 @@ mod tests {
         assert!(matches_filter("a/b.txt", "a"));
         assert!(!matches_filter("ab/b.txt", "a"));
         assert!(matches_filter("a/b.txt", "a/b.txt"));
+    }
+
+    #[test]
+    fn index_rebase_rejects_conflicting_or_incomplete_options() {
+        let repo = std::env::temp_dir().to_string_lossy().into_owned();
+        let error = run(vec![
+            "--repo".to_owned(),
+            repo.clone(),
+            "index".to_owned(),
+            "rebase".to_owned(),
+            "--ours".to_owned(),
+            "--theirs".to_owned(),
+        ])
+        .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)));
+
+        let error = run(vec![
+            "--repo".to_owned(),
+            repo,
+            "index".to_owned(),
+            "rebase".to_owned(),
+            "--from".to_owned(),
+        ])
+        .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)));
     }
 }

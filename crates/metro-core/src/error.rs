@@ -23,8 +23,13 @@ pub enum CoreError {
     /// The index was staged against a different head than the ref.
     ///
     /// Committing would silently revert the commits that moved the ref, so the
-    /// operation stops until the user rebuilds the index explicitly.
+    /// operation stops until the user rebases or rebuilds the index explicitly.
     RebaseRequired(String),
+    /// `metro index rebase` found paths changed on both sides.
+    ///
+    /// Nothing was written; the paths must be resolved with `--ours` /
+    /// `--theirs` or by choosing another base.
+    IndexRebaseConflict(Vec<String>),
     /// An addon apply left an `applying` marker (crash or kill).
     ///
     /// Mutating operations on the same line are refused until the user rolls
@@ -118,7 +123,12 @@ impl std::fmt::Display for CoreError {
             Self::CorruptIndex(message) => write!(f, "corrupt index: {message}"),
             Self::RebaseRequired(message) => write!(
                 f,
-                "index is out of date ({message}); run `metro fsck --rebuild-index` to discard staged changes and rebuild it"
+                "index is out of date ({message}); run `metro index rebase` to carry staged changes forward, or `metro fsck --rebuild-index` to discard them"
+            ),
+            Self::IndexRebaseConflict(paths) => write!(
+                f,
+                "index rebase conflicts ({}); choose `--ours` or `--theirs`, or pass `--from <commit>`",
+                paths.join(", ")
             ),
             Self::ApplyIncomplete(txid) => write!(
                 f,
