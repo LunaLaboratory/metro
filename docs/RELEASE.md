@@ -129,6 +129,14 @@ npm publish --access public
     クライアントメソッドを追加。
   - `npm test` 51 tests / `npm pack --dry-run`（`0.3.0`、18.4 kB）を確認。
   - 公開は npm 認証 + OTP を伴うため人間が実行する。
+- **2026-11-26 `0.3.0` 公開完了**:
+  - `latest` は `0.3.0`（`npm view @neko-makura/metro-addon-sdk version` で確認）。
+  - `dist.shasum` は `614a08e82a64254f10e64b4535f16d6e1f27b930`、
+    `dist.integrity` は `sha512-u03Ofy9/rF7q5fjFjpDh+WI2gl6+iRuQmBKpfMIRK/SwUHQ/U+rN2bRNsTHspgvHDLgOYExbpsEeKtIuPa4ZRw==`。
+    いずれも `npm pack --dry-run` の値と一致し、`engines` は `>=22 <27`。
+  - 初回 publish は E404（トークン失効による未認証 PUT）で失敗。`npm login` し直した後に
+    `npm publish --access public` で完了した。E404 はスコープ package への権限なし PUT の
+    npm 仕様であり、package 不在を意味しない。
 - **staged publishing は毎回必須ではない**。`npm stage publish` を選んだ場合だけ、
   各バージョンに maintainer の approve（2FA）が必要。通常の `npm publish` は OTP で直接公開できる。
 
