@@ -1,6 +1,6 @@
 {
   "name": "@neko-makura/metro-addon-sdk",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Types and runtime for Metro addons (Timetable v0.1 / MetroAPI v1-v2)",
   "type": "module",
   "engines": {

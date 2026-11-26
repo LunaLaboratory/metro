@@ -124,6 +124,11 @@ npm publish --access public
   - MetroAPI v2 の `repo.apply` / `repo.stage` / `repo.commit` と capability / staging 型、
     `METRO_API_VERSION_MAX` を含む。`api = 2` の context テストを追加。
   - `npm test` 49 tests / `npm pack --dry-run`（`0.2.1`、17.7 kB）を確認。
+- **2026-11-26 `0.3.0`（ローカル準備完了、公開は未）**:
+  - `repo.blob` / `repo.diff_page` / `repo.diff { target: "commit", to }` の型と
+    クライアントメソッドを追加。
+  - `npm test` 51 tests / `npm pack --dry-run`（`0.3.0`、18.4 kB）を確認。
+  - 公開は npm 認証 + OTP を伴うため人間が実行する。
 - **staged publishing は毎回必須ではない**。`npm stage publish` を選んだ場合だけ、
   各バージョンに maintainer の approve（2FA）が必要。通常の `npm publish` は OTP で直接公開できる。
 

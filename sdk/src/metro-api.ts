@@ -69,11 +69,13 @@ export interface RepoStatusResult extends Page<StatusEntry> {
   readonly clean: boolean;
 }
 
-export type RepoDiffTarget = "index" | "worktree";
+export type RepoDiffTarget = "index" | "worktree" | "commit";
 
 export interface RepoDiffParams {
   readonly base?: string;
   readonly target?: RepoDiffTarget;
+  /** Required when `target` is "commit" (v2). */
+  readonly to?: string;
   readonly path?: string;
   /** 0..20, default 3. */
   readonly context?: number;
@@ -82,6 +84,46 @@ export interface RepoDiffParams {
 export interface RepoDiffResult {
   readonly format: string;
   readonly diff: string;
+}
+
+export interface RepoDiffPageParams {
+  readonly base?: string;
+  readonly target?: RepoDiffTarget;
+  /** Required when `target` is "commit" (v2). */
+  readonly to?: string;
+  readonly path?: string;
+  /** 0..20, default 3. */
+  readonly context?: number;
+  /** 1..524288, default 65536. */
+  readonly max_bytes?: number;
+  readonly cursor?: string | null;
+}
+
+export interface RepoDiffPageResult {
+  readonly format: string;
+  readonly diff: string;
+  readonly bytes: number;
+  readonly truncated: boolean;
+  readonly next_cursor: string | null;
+}
+
+export interface RepoBlobParams {
+  readonly revision: string;
+  readonly path: string;
+  readonly offset?: number;
+  /** 1..716800, default 65536. */
+  readonly max_bytes?: number;
+}
+
+export interface RepoBlobResult {
+  readonly revision: string;
+  readonly path: string;
+  readonly blob: string;
+  readonly offset: number;
+  readonly data: string;
+  readonly bytes_read: number;
+  readonly total_bytes: number;
+  readonly truncated: boolean;
 }
 
 export interface TagEntry {
@@ -123,6 +165,10 @@ export interface RepoApi {
   show(params: RepoShowParams): Promise<RepoShowResult>;
   status(params?: PageParams): Promise<RepoStatusResult>;
   diff(params?: RepoDiffParams): Promise<RepoDiffResult>;
+  /** MetroAPI v2 only. */
+  diffPage(params?: RepoDiffPageParams): Promise<RepoDiffPageResult>;
+  /** MetroAPI v2 only. Reads a path at a specific commit. */
+  blob(params: RepoBlobParams): Promise<RepoBlobResult>;
   tags(params?: PageParams): Promise<RepoTagsResult>;
   lines(params?: PageParams): Promise<RepoLinesResult>;
   /** MetroAPI v2 only. Requires a granted write capability. */
@@ -292,6 +338,25 @@ function checkDiff(result: JsonObject, method: string): void {
   requireString(result, "diff", method);
 }
 
+function checkDiffPage(result: JsonObject, method: string): void {
+  requireString(result, "format", method);
+  requireString(result, "diff", method);
+  requireInteger(result, "bytes", method);
+  requireBoolean(result, "truncated", method);
+  requireNullableString(result, "next_cursor", method);
+}
+
+function checkBlob(result: JsonObject, method: string): void {
+  requireString(result, "revision", method);
+  requireString(result, "path", method);
+  requireString(result, "blob", method);
+  requireInteger(result, "offset", method);
+  requireString(result, "data", method);
+  requireInteger(result, "bytes_read", method);
+  requireInteger(result, "total_bytes", method);
+  requireBoolean(result, "truncated", method);
+}
+
 function checkTags(result: JsonObject, method: string): void {
   requirePage(result, method, checkTagEntry);
 }
@@ -369,16 +434,60 @@ export class RepoClient extends ClientBase implements RepoApi {
   }
 
   diff(params: RepoDiffParams = {}): Promise<RepoDiffResult> {
+    this.checkDiffParams(params);
     return this.call(
       "repo.diff",
       compactParams({
         base: params.base,
         target: params.target,
+        to: params.to,
         path: params.path,
         context: params.context,
       }),
       checkDiff,
     );
+  }
+
+  diffPage(params: RepoDiffPageParams = {}): Promise<RepoDiffPageResult> {
+    this.checkDiffParams(params);
+    return this.call(
+      "repo.diff_page",
+      compactParams({
+        base: params.base,
+        target: params.target,
+        to: params.to,
+        path: params.path,
+        context: params.context,
+        max_bytes: params.max_bytes,
+        cursor: params.cursor,
+      }),
+      checkDiffPage,
+    );
+  }
+
+  blob(params: RepoBlobParams): Promise<RepoBlobResult> {
+    if (typeof params?.revision !== "string" || typeof params?.path !== "string") {
+      throw new RpcError("INVALID_PARAMS", "repo.blob requires revision and path");
+    }
+    return this.call(
+      "repo.blob",
+      compactParams({
+        revision: params.revision,
+        path: params.path,
+        offset: params.offset,
+        max_bytes: params.max_bytes,
+      }),
+      checkBlob,
+    );
+  }
+
+  private checkDiffParams(params: RepoDiffParams | RepoDiffPageParams): void {
+    if (params.target === "commit" && typeof params.to !== "string") {
+      throw new RpcError("INVALID_PARAMS", 'repo.diff target "commit" requires to');
+    }
+    if (params.target !== "commit" && params.to !== undefined) {
+      throw new RpcError("INVALID_PARAMS", 'repo.diff to is only valid with target "commit"');
+    }
   }
 
   tags(params: PageParams = {}): Promise<RepoTagsResult> {

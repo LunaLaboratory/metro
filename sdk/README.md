@@ -62,7 +62,7 @@ Identity helper for type inference. Currently the definition is
 | Member | Type | Notes |
 |---|---|---|
 | `args` | `readonly string[]` | `metro addon run <name> -- ...` arguments |
-| `repo` | `RepoApi` | `repo.head/log/show/status/diff/tags/lines` |
+| `repo` | `RepoApi` | `repo.head/log/show/status/diff/diffPage/blob/tags/lines` |
 | `worktree` | `WorktreeApi` | `worktree.read` |
 | `log` | `Logger` | `debug/info/warn/error`, stderr only |
 | `progress(value)` | `(number) => void` | Sends `addon.progress phase:"running"`; 0..100; at most 10/second (excess notifications are dropped) |
@@ -102,6 +102,24 @@ const result = await ctx.repo.apply({
 `repo.apply` requires a granted write capability; `repo.commit` is only granted
 for official native addons. The SDK does not write files itself: use
 `ctx.staging` with your own runtime filesystem calls.
+
+v2 also adds snapshot reads and paged diffs:
+
+```ts
+// Read a path at a pinned commit (not the live worktree).
+const file = await ctx.repo.blob({ revision: head.head!, path: "src/a.txt" });
+
+// Diff two commits without being affected by worktree edits.
+const snapshot = await ctx.repo.diff({ base: previous, target: "commit", to: head.head! });
+
+// Page a large diff.
+const page = await ctx.repo.diffPage({ max_bytes: 65536 });
+// page.next_cursor is null when complete.
+```
+
+`worktree.read`, `repo.status`, and `repo.diff` with `target` `index` /
+`worktree` stay **live**; capture `repo.head()` first and use `blob` /
+`diff(target: "commit")` when a stable snapshot is required.
 
 ## MetroAPI v1All methods return Promises. Result fields documented in
 `docs/METRO-API.md` are typed; unknown fields returned by a newer Metro are

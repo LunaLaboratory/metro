@@ -80,8 +80,9 @@ test("npm pack output installs into a temporary project and the example runs", {
   );
 
   const packaged = JSON.parse(readTarEntry(tar, "package/package.json").toString("utf8"));
+  const source = JSON.parse(fs.readFileSync(path.join(sdkRoot, "package.json"), "utf8"));
   assert.equal(packaged.name, "@neko-makura/metro-addon-sdk");
-  assert.equal(packaged.version, "0.2.1");
+  assert.equal(packaged.version, source.version);
   assert.equal(packaged.type, "module");
   assert.equal(packaged.engines.node, ">=22 <27");
   assert.equal(packaged.dependencies, undefined);

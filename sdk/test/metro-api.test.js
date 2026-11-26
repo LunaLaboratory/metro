@@ -130,6 +130,83 @@ test("repo.diff preserves falsy params and parses unified diffs", async () => {
     method: "repo.diff",
     params: { base: "HEAD", target: "index", path: "src/a.ts", context: 0 },
   });
+
+  await repo.diff({ base: "c1", target: "commit", to: "c2" });
+  assert.deepEqual(transport.calls[2], {
+    method: "repo.diff",
+    params: { base: "c1", target: "commit", to: "c2" },
+  });
+  assert.throws(
+    () => repo.diff({ target: "commit" }),
+    (error) => error instanceof RpcError && error.code === "INVALID_PARAMS",
+  );
+  assert.throws(
+    () => repo.diff({ target: "index", to: "c2" }),
+    (error) => error instanceof RpcError && error.code === "INVALID_PARAMS",
+  );
+});
+
+test("repo.blob reads a commit path with paging", async () => {
+  const result = {
+    revision: "b3:c1",
+    path: "src/a.ts",
+    blob: "b3:b1",
+    offset: 3,
+    data: "SGVsbG8=",
+    bytes_read: 5,
+    total_bytes: 8,
+    truncated: true,
+  };
+  const transport = mockTransport(() => result);
+  const repo = new RepoClient(transport);
+
+  const value = await repo.blob({ revision: "HEAD", path: "src/a.ts" });
+  assert.equal(value.blob, "b3:b1");
+  assert.deepEqual(transport.calls[0], {
+    method: "repo.blob",
+    params: { revision: "HEAD", path: "src/a.ts" },
+  });
+
+  await repo.blob({ revision: "HEAD", path: "src/a.ts", offset: 3, max_bytes: 5 });
+  assert.deepEqual(transport.calls[1], {
+    method: "repo.blob",
+    params: { revision: "HEAD", path: "src/a.ts", offset: 3, max_bytes: 5 },
+  });
+
+  assert.throws(
+    () => repo.blob({ revision: "HEAD" }),
+    (error) => error instanceof RpcError && error.code === "INVALID_PARAMS",
+  );
+});
+
+test("repo.diffPage forwards paging and cursor", async () => {
+  const result = {
+    format: "unified",
+    diff: "diff --git a b",
+    bytes: 16,
+    truncated: true,
+    next_cursor: "m1.diff.abc.16",
+  };
+  const transport = mockTransport(() => result);
+  const repo = new RepoClient(transport);
+
+  const first = await repo.diffPage({ max_bytes: 16 });
+  assert.equal(first.next_cursor, "m1.diff.abc.16");
+  assert.deepEqual(transport.calls[0], {
+    method: "repo.diff_page",
+    params: { max_bytes: 16 },
+  });
+
+  await repo.diffPage({
+    base: "c1",
+    target: "commit",
+    to: "c2",
+    cursor: "m1.diff.abc.16",
+  });
+  assert.deepEqual(transport.calls[1], {
+    method: "repo.diff_page",
+    params: { base: "c1", target: "commit", to: "c2", cursor: "m1.diff.abc.16" },
+  });
 });
 
 test("worktree.read forwards offset and max_bytes and parses Base64 metadata", async () => {
