@@ -137,6 +137,10 @@ npm publish --access public
   - 初回 publish は E404（トークン失効による未認証 PUT）で失敗。`npm login` し直した後に
     `npm publish --access public` で完了した。E404 はスコープ package への権限なし PUT の
     npm 仕様であり、package 不在を意味しない。
+  - registry から `npm pack @neko-makura/metro-addon-sdk@0.3.0` で取得した tarball を検査し、
+    23 files / `dist/metro-api.js` に `repo.blob` と `repo.diff_page` / `dist/metro-api.d.ts` に
+    `RepoBlobParams`・`RepoDiffPageResult`・`RepoDiffTarget` の `"commit"` を含むことを確認。
+    `src/` / `test/` は含まれない。
 - **staged publishing は毎回必須ではない**。`npm stage publish` を選んだ場合だけ、
   各バージョンに maintainer の approve（2FA）が必要。通常の `npm publish` は OTP で直接公開できる。
 
