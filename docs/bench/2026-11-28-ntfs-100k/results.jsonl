@@ -1,0 +1,66 @@
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "add_initial", "argv": ["add", "."], "wall_s": 372.9658, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "commit_initial", "argv": ["commit", "-m", "v1"], "wall_s": 2.8353, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "status", "argv": ["status", "--short"], "wall_s": 0.6103, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "diff", "argv": ["diff"], "wall_s": 1.1492, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "fsck", "argv": ["fsck"], "wall_s": 11.2785, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "add_modified", "argv": ["add", "."], "wall_s": 353.0014, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "commit_modified", "argv": ["commit", "-m", "v2"], "wall_s": 3.2067, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "checkout", "argv": ["checkout", "--force", "b3:eb6e114036c5f632128b35f47f6ce360a9e576b59a746dcd7cbf3629365a1a4b"], "wall_s": 106.7103, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "checkout_back", "argv": ["checkout", "--force", "b3:4918a9faac4337c4a2e5f4822c1e83dd6dc331a5ce5afdc6e285f8bd586abfa6"], "wall_s": 102.8955, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "gc_pack", "argv": ["gc", "--pack"], "wall_s": 72.6759, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 0, "op": "gc_prune_packed", "argv": ["gc", "--prune-packed"], "wall_s": 13.2132, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "add_initial", "argv": ["add", "."], "wall_s": 189.3624, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "commit_initial", "argv": ["commit", "-m", "v1"], "wall_s": 2.2796, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "status", "argv": ["status", "--short"], "wall_s": 0.3797, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "diff", "argv": ["diff"], "wall_s": 0.7824, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "fsck", "argv": ["fsck"], "wall_s": 9.3442, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "add_modified", "argv": ["add", "."], "wall_s": 195.3314, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "commit_modified", "argv": ["commit", "-m", "v2"], "wall_s": 2.086, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "checkout", "argv": ["checkout", "--force", "b3:e72ba76bd26f8ca61578efd6d6d68defb55c43a10852b988b4abea91c66e351c"], "wall_s": 91.6846, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "checkout_back", "argv": ["checkout", "--force", "b3:95d680439c4b7d4f28553a61849db1ff49f42b11817e3e4c5d8de6fba30d92e4"], "wall_s": 91.3832, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "gc_pack", "argv": ["gc", "--pack"], "wall_s": 13.8894, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 0, "op": "gc_prune_packed", "argv": ["gc", "--prune-packed"], "wall_s": 13.0637, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "add_initial", "argv": ["add", "."], "wall_s": 186.5059, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "commit_initial", "argv": ["commit", "-m", "v1"], "wall_s": 2.2967, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "status", "argv": ["status", "--short"], "wall_s": 0.4343, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "diff", "argv": ["diff"], "wall_s": 0.8356, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "fsck", "argv": ["fsck"], "wall_s": 9.3976, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "add_modified", "argv": ["add", "."], "wall_s": 205.9585, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "commit_modified", "argv": ["commit", "-m", "v2"], "wall_s": 2.4385, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "checkout", "argv": ["checkout", "--force", "b3:ea0051513850c92ad56285304484da2733dc359b414963d14298ba83c50e68c9"], "wall_s": 89.6086, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "checkout_back", "argv": ["checkout", "--force", "b3:837c1500a5887691891b9985f7ec05e65475073ab3b412294fb273644475db68"], "wall_s": 91.6502, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "gc_pack", "argv": ["gc", "--pack"], "wall_s": 15.5866, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 1, "op": "gc_prune_packed", "argv": ["gc", "--prune-packed"], "wall_s": 13.454, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "add_initial", "argv": ["add", "."], "wall_s": 322.8818, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "commit_initial", "argv": ["commit", "-m", "v1"], "wall_s": 2.1023, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "status", "argv": ["status", "--short"], "wall_s": 0.4345, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "diff", "argv": ["diff"], "wall_s": 0.9351, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "fsck", "argv": ["fsck"], "wall_s": 9.7862, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "add_modified", "argv": ["add", "."], "wall_s": 295.9069, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "commit_modified", "argv": ["commit", "-m", "v2"], "wall_s": 2.2368, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "checkout", "argv": ["checkout", "--force", "b3:69ad1b9269b53989b3efcbb4c638fdf91f97d194341a9dc08a55bf5a60a0b478"], "wall_s": 84.5706, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "checkout_back", "argv": ["checkout", "--force", "b3:f0fae8eb32e74feaf88418d879d4c0858b14a4a2e46535802cc2a224acf616e1"], "wall_s": 87.718, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "gc_pack", "argv": ["gc", "--pack"], "wall_s": 12.2583, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 1, "op": "gc_prune_packed", "argv": ["gc", "--prune-packed"], "wall_s": 11.6331, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "add_initial", "argv": ["add", "."], "wall_s": 263.441, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "commit_initial", "argv": ["commit", "-m", "v1"], "wall_s": 2.2419, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "status", "argv": ["status", "--short"], "wall_s": 0.3881, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "diff", "argv": ["diff"], "wall_s": 0.7242, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "fsck", "argv": ["fsck"], "wall_s": 8.7853, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "add_modified", "argv": ["add", "."], "wall_s": 280.7044, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "commit_modified", "argv": ["commit", "-m", "v2"], "wall_s": 2.0924, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "checkout", "argv": ["checkout", "--force", "b3:93ab3c410f140e7d801929dacd4b77c33d38deed0ca2868df7f73f014ec5b821"], "wall_s": 87.7187, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "checkout_back", "argv": ["checkout", "--force", "b3:50ce3292655cf38b6c5d8d80c46487ede5d90f9647915d17012015514fd5e234"], "wall_s": 87.8132, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "gc_pack", "argv": ["gc", "--pack"], "wall_s": 10.7607, "temp": "warm"}
+{"vcs": "metro", "mode": "critical", "n": 100000, "repeat": 2, "op": "gc_prune_packed", "argv": ["gc", "--prune-packed"], "wall_s": 10.3813, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "add_initial", "argv": ["add", "."], "wall_s": 176.8458, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "commit_initial", "argv": ["commit", "-m", "v1"], "wall_s": 2.1154, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "status", "argv": ["status", "--short"], "wall_s": 0.3499, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "diff", "argv": ["diff"], "wall_s": 0.7176, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "fsck", "argv": ["fsck"], "wall_s": 8.5435, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "add_modified", "argv": ["add", "."], "wall_s": 181.385, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "commit_modified", "argv": ["commit", "-m", "v2"], "wall_s": 2.081, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "checkout", "argv": ["checkout", "--force", "b3:4ce0953f3257f4a576274c5f56836a072760950809a4ea85b034cf12cfc58e6b"], "wall_s": 85.228, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "checkout_back", "argv": ["checkout", "--force", "b3:03d376aef3af938159147ac8d532e334e901cfc9b991795da376c3ead4373473"], "wall_s": 86.9511, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "gc_pack", "argv": ["gc", "--pack"], "wall_s": 11.7345, "temp": "warm"}
+{"vcs": "metro", "mode": "unsafe", "n": 100000, "repeat": 2, "op": "gc_prune_packed", "argv": ["gc", "--prune-packed"], "wall_s": 11.3115, "temp": "warm"}

@@ -1,10 +1,13 @@
 # Durability unsafe 仕様（D30）
 
-- 版: 1.3
+- 版: 1.4
 
 - 状態: **実装済み（CLI / audit。2026-11-21）。100k 正式値と電源断 VM は残り**
 - 関連: `VRW.md` §6、`VRW-API.md`、`BENCHMARK.md`
 - 目的: `durability.mode = "unsafe"` の設定・CLI・警告・不変条件を固定する。
+
+> **2026-11-28 更新**: Windows NTFS 100k の正式比較を完了（§11）。
+> 残りは unsafe × 電源断 VM マトリクスのみ。
 
 ---
 
@@ -268,6 +271,31 @@ cold（`wsl -u root` で `drop_caches`、3 反復中央値）:
 10k add の参考値（W5 再測）: critical 2.571 s / unsafe 0.433 s（約 5.9 倍）。
 旧 U0 時点の値（2.457 / 0.648）は `docs/bench/2026-11-20-unsafe-u0.md`。
 
+## 11. Windows NTFS 100k 正式比較（2026-11-28 追記）
+
+`scripts/durability-bench.py --interleave` で、Windows NTFS（F:）の 100k を
+critical / unsafe 各 3 反復（warm、順序反転）で測定した。詳細と生データは
+`docs/bench/2026-11-28-ntfs-100k.md`。
+
+| 操作 | critical（中央値） | unsafe（中央値） | crit/unsafe |
+|---|---:|---:|---:|
+| add（初回） | 322.88 s | 186.51 s | 1.73× |
+| commit（初回） | 2.24 s | 2.28 s | 0.98× |
+| status | 0.43 s | 0.38 s | 1.14× |
+| diff | 0.94 s | 0.78 s | 1.20× |
+| fsck | 9.79 s | 9.34 s | 1.05× |
+| add（全変更） | 295.91 s | 195.33 s | 1.51× |
+| commit（変更後） | 2.24 s | 2.09 s | 1.07× |
+| checkout | 87.72 s | 89.61 s | 0.98× |
+| `gc --pack` | 12.26 s | 13.89 s | 0.88× |
+| `gc --prune-packed` | 11.63 s | 13.06 s | 0.89× |
+
+- unsafe の効果は **add に集中**（1.5〜1.7×）。commit はほぼ同じで、
+  読み取り / checkout / gc はノイズ範囲。gc の 33× 差は再現しなかった。
+- add の critical は 263〜373 s と分散が大きい（r0 が最高）。中央値と生データを
+  併記し、初回効果を除く補正はしていない。
+- これで §9.8 の Windows NTFS 100k は完了。残りは unsafe × 電源断 VM のみ。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -276,3 +304,4 @@ cold（`wsl -u root` で `drop_caches`、3 反復中央値）:
   100k 正式値・電源断 VM は残りと明記。
 - 2026-11-21: v1.3 WSL2/ext4 100k × 3 反復（warm / cold）を完了し、§10 に中央値を追記。
   Windows 正式値・電源断 VM は残り。
+- 2026-11-28: v1.4 §11 に Windows NTFS 100k の正式比較を追記。残りは unsafe × 電源断 VM のみ。
