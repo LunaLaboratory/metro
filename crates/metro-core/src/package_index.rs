@@ -14,10 +14,12 @@
 //! ```text
 //! windows-x86_64/metro.exe
 //! linux-x86_64/metro
+//! linux-aarch64/metro
 //! ```
 //!
-//! Extra files (LICENSE, README) may be added; the two entries above are the
-//! contract. `<tag>` uses the same encoding as addon archive tags
+//! Extra files (LICENSE, README) may be added; the entries above are the
+//! contract. `linux-aarch64` was added in 0.3.1 (the 0.3.0 archive had only
+//! the two x86_64 entries). `<tag>` uses the same encoding as addon archive tags
 //! (`version_tag`): `0.3.0` -> `v0-3-0`. `latest` resolution lives in the index,
 //! so there is no `latest` alias file.
 //!
@@ -62,6 +64,7 @@ fn invalid(message: impl Into<String>) -> PackageIndexError {
 pub enum PackagePlatform {
     Windows,
     Unix,
+    LinuxAarch64,
 }
 
 impl PackagePlatform {
@@ -69,6 +72,7 @@ impl PackagePlatform {
         match self {
             Self::Windows => "windows",
             Self::Unix => "unix",
+            Self::LinuxAarch64 => "linux-aarch64",
         }
     }
 
@@ -77,6 +81,7 @@ impl PackagePlatform {
         match self {
             Self::Windows => "windows-x86_64/metro.exe",
             Self::Unix => "linux-x86_64/metro",
+            Self::LinuxAarch64 => "linux-aarch64/metro",
         }
     }
 }
@@ -233,6 +238,10 @@ mod tests {
             "windows-x86_64/metro.exe"
         );
         assert_eq!(PackagePlatform::Unix.archive_entry(), "linux-x86_64/metro");
+        assert_eq!(
+            PackagePlatform::LinuxAarch64.archive_entry(),
+            "linux-aarch64/metro"
+        );
     }
 
     #[test]

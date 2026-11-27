@@ -231,3 +231,22 @@ b3sum v0-3-0.tar.gz
   - 結果: **ARM64 release gate green**。配布 `.tar.gz` は x86_64 のみ同梱。
 - 詳細: `docs/V0.3-RELEASE.md`。
 
+
+## 0.3.1 リリース記録（2026-11-28）
+
+- 版: `0.3.1`（ARM64 配布の追加。0.3.0 の成果物・tag は変更しない）。
+- tag: `releases/metro/v0.3.1`。
+- 成果物: `release/metro/v0.3.1/v0-3-1.tar.gz`（7,077,658 bytes）
+  - `windows-x86_64/metro.exe` 6,153,216 bytes
+  - `linux-x86_64/metro` 5,877,600 bytes / 0755
+  - `linux-aarch64/metro` 6,235,136 bytes / 0755（RPi4 ネイティブ、ビルド 7m30s）
+  - BLAKE3 `d11671de57a8ca740ed450dfda08c31eb9a60136a670d7cdfa515654bd47b83b`
+  - SHA256 `9ba3c269a342308ce54381d717ff05099ecec323c3b24dfe5b0fa10f43b93753`
+- 作成: `tar --sort=name --mtime="UTC 2026-11-27" --owner=0 --group=0 --numeric-owner`。
+- 確認:
+  - 3 バイナリの `--version` が `metro 0.3.1`。
+  - Linux x86_64 で init / add / commit / fsck、aarch64 で init / add / commit /
+    status --json / fsck が成功。
+  - 転送後の tar SHA256 がローカルと一致。
+- 契約: `OFFICIAL-SITE.md` §13（v1.4）で `linux-aarch64/metro` を追加。
+- 詳細: `docs/V0.3-RELEASE.md` の 0.3.1 節。

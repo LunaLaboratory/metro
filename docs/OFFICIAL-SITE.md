@@ -1,6 +1,6 @@
 # metro.nekomakura.space 公式サイト構成（実装引継ぎ）
 
-- 版: 1.3
+- 版: 1.4
 - 状態: **起案（2026-11-22）**。クライアント側の契約は実装済み、サイト側の実装・配信基盤は未決
 - 目的: `metro.nekomakura.space` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 関連: `docs/PACKAGE.md` §11.6、`docs/OFFICIAL-TRUST.md`、`docs/ADDON-V2.md`、`crates/metro-core/src/addon_index.rs`、`crates/metro-core/src/package_index.rs`
@@ -583,6 +583,29 @@ b3sum v0-3-0.tar.gz
   `.tar.gz` の BLAKE3 と一致する。
 - 旧 `/<tag>.exe` と `/<tag>` は 404。
 
+## 13. ARM64 配布の追加（v1.4 / 2026-11-28）
+
+0.3.1 から、単一 `.tar.gz` に `linux-aarch64/metro` を含める。§12.5 の
+2 エントリ契約を、次の 3 エントリに置き換える。
+
+```text
+v0-3-1.tar.gz
+├── windows-x86_64/metro.exe
+├── linux-x86_64/metro      # 0755
+└── linux-aarch64/metro     # 0755
+```
+
+- `linux-aarch64/metro` は RPi4（Ubuntu 26.04.1 / rustc 1.80）の
+  ネイティブビルド。
+- x86_64 利用者への影響はない。未知の追加エントリは無視できる。
+- クライアントの `PackagePlatform` に `LinuxAarch64` を追加した
+  （`archive_entry = "linux-aarch64/metro"`）。ただし現在の fetcher は無効。
+- 受け入れ条件:
+  - `tar -tzf v0-3-1.tar.gz` に 3 エントリが含まれる。
+  - `linux-x86_64/metro` と `linux-aarch64/metro` のモードが `-rwxr-xr-x`。
+  - `linux-aarch64/metro --version` が `metro 0.3.1`。
+  - index の `checksum` が `.tar.gz` 全体の BLAKE3 と一致する。
+
 ## 変更履歴
 
 - 2026-11-22: v1.0 初版。クライアント側の固定契約、サイト配置案、公開手順、未決事項を整理。
@@ -591,3 +614,4 @@ b3sum v0-3-0.tar.gz
 - 2026-11-23: v1.2 §11 に空の package index（`latest: null`）の規則を追記。
 - 2026-11-24: v1.3 §12 に単一 `.tar.gz` 配布（windows-x86_64 / linux-x86_64 同梱）と
   index schema の変更を追記。
+- 2026-11-28: v1.4 §13 に `linux-aarch64` の同梱と受け入れ条件を追記。

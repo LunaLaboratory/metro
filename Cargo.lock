@@ -279,7 +279,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "metro-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "metro-core",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "metro-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "metro-domain",
@@ -309,11 +309,11 @@ dependencies = [
 
 [[package]]
 name = "metro-domain"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "metro-format"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "metro-domain",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "metro-fuzz"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "metro-core",
  "metro-domain",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "metro-package"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "semver",
  "serde",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "metro-sign"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64ct",
  "blake3",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "metro-storage"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "fs4",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "metro-test-support"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "metro-domain",
  "metro-storage",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "metro-vrw"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "fs4",
