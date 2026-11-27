@@ -54,9 +54,8 @@
 - v0.1.x / v0.2 / v0.3 の機能実装は完了。`metro 0.3.0` の配布物を
   `release/metro/v0.3.0/` に作成した（公開は公式サイト運用待ち）。
 - 2026-11-21 レビューの M-1〜M-27、O-1（push 側 lock）、`metro index rebase` まで対応済み。
-- 未完了: ARM64 / RPi4 release gate の再実行、公式サイトの公開と未決 4 件、
-  v0.4 daemon / addon 自動実行、`metro-sync`、pack delta、unsafe 電源断 VM マトリクス、
-  Windows NTFS 100k の正式比較。
+- 未完了: 公式サイトの公開と未決 4 件、v0.4 daemon / addon 自動実行、`metro-sync`、
+  pack delta、unsafe 電源断 VM マトリクス、Windows NTFS 100k の正式比較。
 - 詳細: `docs/V0.3-RELEASE.md`、`docs/HANDOVER.md` §12。
 
 ---
@@ -382,7 +381,7 @@ v0.2.0 line 基本
 9. line 基本（tag / line add/change/end）の設計確定 — 完了（`V0.2-LINE.md`）
 10. branchline / sideline の最小 e2e — 完了（v0.2.1 / v0.2.2）
 11. v0.3 性能ワークストリーム（D13 / D14 決議後、`PERF-ADVISORY-2026-11-08.md`）
-12. v0.3.0 リリース整備 — 成果物作成済み（`release/metro/v0.3.0/`）。ARM64 gate 再実行と公開が残り
+12. v0.3.0 リリース整備 — 成果物作成・ARM64 gate 完了（2026-11-27）。公開が残り
 
 ---
 

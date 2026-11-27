@@ -185,4 +185,4 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
   （`windows-x86_64/metro.exe` と `linux-x86_64/metro`）。
 - checksum と公開手順: `docs/V0.3-RELEASE.md` / `docs/OFFICIAL-SITE.md` §12。
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0（npm 公開済み）。
-- ARM64 / RPi4 の release gate は公開前に再実行する（`docs/RELEASE.md` §2–§3）。
+- ARM64 / RPi4 の release gate は 2026-11-27 に green（`docs/RELEASE.md`）。残るのは公開のみ。

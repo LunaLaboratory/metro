@@ -280,6 +280,7 @@ Start-VM -Name metro-test
 - 最新の計画: `docs/ROADMAP.md`、決定: `docs/DECISIONS.md`、リリース: `docs/V0.3-RELEASE.md`
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0 を npm 公開済み
 - 配布物: `release/metro/v0.3.0/v0-3-0.tar.gz`（Windows / Linux 同梱、BLAKE3 付き）
+- 公開ゲート: ARM64 / RPi4 は 2026-11-27 に green（`RELEASE.md`）。残るのはサイト配置のみ
 
 ### v0.1 以降の主な追加
 
@@ -299,7 +300,7 @@ Start-VM -Name metro-test
 
 ### 次にやる候補
 
-1. ARM64 / RPi4 release gate の再実行（公開前の必須条件）
+1. ARM64 / RPi4 gate は 2026-11-27 に完了（`RELEASE.md`）。次は公式サイト公開
 2. 公式サイトの未決 4 件（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
 3. v0.4 daemon / addon 自動実行（D25）
 4. `metro index rebase` の mount 対応、`metro-sync`、delta pack（M-6）

@@ -216,6 +216,18 @@ b3sum v0-3-0.tar.gz
   - 両バイナリの `--version` が `metro 0.3.0`。
   - Linux 成果物で `init` / `add` / `commit` / `status --json` / `fsck` の smoke 成功。
   - WSL full CI（10 spec 100%、perf gate、fuzz 1M、deny / audit）green。
-- **未完了**: ARM64 / RPi4 の release gate 再実行。公開前に §2–§3 を実施する。
+- **ARM64 / RPi4 gate（2026-11-27、完了）**:
+  - 実機: RPi4 4GB / Ubuntu 26.04.1 LTS / kernel `7.0.0-1023-raspi` / aarch64 /
+    rustc 1.80.0 / Node 22.22.1 / 4 cores。
+  - ソース: v0.3.0 の `Cargo.toml` + `Cargo.lock` + `crates/`（tar の SHA256
+    `b10a2c1fc852cd9a519ad009c3e65716e097c091e24f7b3802b7cda927e96e1f`）を
+    `~/metro-build` に展開。旧ツリーは `metro-build.backup-20261127214746` に退避。
+  - ビルド: `CARGO_BUILD_JOBS=3 cargo build --release -p metro-cli --locked` が
+    3m54s で成功。`target/release/metro` は 6,235,088 bytes、`metro 0.3.0`。
+  - smoke: `init` / `add` / `commit` / `status --json` / `fsck` / `tag` / `log` 成功。
+  - addon: `key generate` / `key trust` / `addon build` / `addon install` /
+    `addon list` / `addon verify` / `addon run` / `addon remove` 成功
+    （Node 22、read-only addon、digest / signature / trust / compat すべて ok）。
+  - 結果: **ARM64 release gate green**。配布 `.tar.gz` は x86_64 のみ同梱。
 - 詳細: `docs/V0.3-RELEASE.md`。
 
