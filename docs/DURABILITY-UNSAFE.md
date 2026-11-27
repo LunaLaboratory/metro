@@ -1,13 +1,13 @@
 # Durability unsafe 仕様（D30）
 
-- 版: 1.4
+- 版: 1.5
 
-- 状態: **実装済み（CLI / audit。2026-11-21）。100k 正式値と電源断 VM は残り**
+- 状態: **実装済み（CLI / audit。2026-11-21）。100k 正式値・電源断 VM は完了（2026-11-28）。unsafe は電源断非対応**
 - 関連: `VRW.md` §6、`VRW-API.md`、`BENCHMARK.md`
 - 目的: `durability.mode = "unsafe"` の設定・CLI・警告・不変条件を固定する。
 
-> **2026-11-28 更新**: Windows NTFS 100k の正式比較を完了（§11）。
-> 残りは unsafe × 電源断 VM マトリクスのみ。
+> **2026-11-28 更新**: Windows NTFS 100k（§11）と unsafe × 電源断 VM（§12）を完了。
+> unsafe は電源断耐性を持たないことを確認した（critical baseline は生存、unsafe 側は喪失）。
 
 ---
 
@@ -296,6 +296,32 @@ critical / unsafe 各 3 反復（warm、順序反転）で測定した。詳細�
   併記し、初回効果を除く補正はしていない。
 - これで §9.8 の Windows NTFS 100k は完了。残りは unsafe × 電源断 VM のみ。
 
+## 12. unsafe × 電源断 VM マトリクス（2026-11-28 追記）
+
+QEMU 11.1.0（WHPX）/ Ubuntu 24.04 / 2 GiB ext4 `cache=unsafe` で、
+**critical で作った 100 ファイルの baseline** を固定し、config を unsafe に
+切り替えて add / commit ループを 35〜55 秒で電源断、check ブートで
+`recover` → `fsck` → baseline / HEAD 読み取りを行った。10 ラウンド。
+
+| 結果 | 値 |
+|---|---:|
+| critical baseline の生存 | 10 / 10 |
+| HEAD の読み取り成功 | 0 / 10 |
+| `fsck` が欠落を検出 | 10 / 10（exit 3） |
+| `fsck` error 数 | 852〜4,975（中央値 2,808.5） |
+| untracked sentinel の生存 | 10 / 10 |
+| kill 前 commit 数 | 343〜1,431（中央値 798.5） |
+
+- **critical 部分は電源断に耐える。** baseline は全ラウンドで読めた。
+- **unsafe の commit は失われる。** ref が失われた commit を指し、HEAD が
+  読めなくなる。`recover` は自動で baseline に戻らず、`fsck` は検出のみ。
+  `reset --hard <baseline>` も `recover_locked` で失敗するため、現状の CLI では
+  **ref の手動修復**が必要になる。
+- したがって unsafe は「直近の write が消える」だけでなく、
+  電源断後に repo がそのままでは使えなくなり得る。既定は critical を維持し、
+  unsafe はベンチ・デモに限定する（D30 の警告どおり）。
+- 詳細・生データ: `docs/bench/2026-11-28-unsafe-powerloss.md`。
+
 ## 変更履歴
 
 - 2026-11-20: v1.0 初版。
@@ -305,3 +331,4 @@ critical / unsafe 各 3 反復（warm、順序反転）で測定した。詳細�
 - 2026-11-21: v1.3 WSL2/ext4 100k × 3 反復（warm / cold）を完了し、§10 に中央値を追記。
   Windows 正式値・電源断 VM は残り。
 - 2026-11-28: v1.4 §11 に Windows NTFS 100k の正式比較を追記。残りは unsafe × 電源断 VM のみ。
+- 2026-11-28: v1.5 §12 に unsafe × 電源断 VM マトリクス（10 ラウンド）を追記。critical baseline 10/10、unsafe HEAD 0/10、fsck 検出 10/10。

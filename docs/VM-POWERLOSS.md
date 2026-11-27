@@ -132,3 +132,20 @@ QEMU で代替可能なため、Hyper-V は必須ではない。
 - `F:\metro\metro-sauce` / `F:\metro\metro-test` は消さない。
 - `~/metro-vm/repo` は証跡として残す。
 - WSL の repo root は ext4 側（`/home/...`）。`/mnt/*` は 9p のため対象外。
+
+## 5. unsafe × 電源断マトリクス（2026-11-28 追記）
+
+critical で baseline を作成し、config を unsafe に切り替えて crash ループを
+35〜55 秒で電源断する 10 ラウンドを実施した。
+
+- 構成: QEMU 11.1.0 / Ubuntu 24.04 / 2 GiB ext4 `cache=unsafe`、
+  ラウンドごとの qcow2 overlay で baseline を共有。
+- 結果: critical baseline 10/10 生存、unsafe HEAD 0/10、
+  `fsck` 10/10 が欠落を検出（exit 3、errors 852〜4,975）、
+  untracked sentinel 10/10 生存。
+- 結論: unsafe は電源断耐性を持たない。既定の critical を維持し、
+  unsafe はベンチ・デモに限定する。
+- 詳細: `docs/bench/2026-11-28-unsafe-powerloss.md`。
+- 実行スクリプト（リポジトリ外、`F:\metro\vm`）:
+  - `build_images_unsafe.sh`（critical baseline + unsafe config の data.img）
+  - `qemu_powerloss_unsafe.ps1`（overlay 付き 10 ラウンド）
