@@ -115,6 +115,11 @@ def main() -> int:
         action="store_true",
         help="drop the page cache before add (needs root or passwordless sudo)",
     )
+    parser.add_argument(
+        "--interleave",
+        action="store_true",
+        help="alternate modes per repeat (avoids host drift on NTFS)",
+    )
     parser.add_argument("--timeout", type=float, default=3600)
     args = parser.parse_args()
 
@@ -129,6 +134,8 @@ def main() -> int:
 
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=True)
+    results_path = root / "results.jsonl"
+    results_path.write_text("", encoding="utf-8")
     rows: list[dict] = []
 
     cold = args.cold and can_drop_caches()
@@ -157,53 +164,65 @@ def main() -> int:
                 temp="cold" if cold else "warm",
             )
         )
+        with results_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(rows[-1]) + "\n")
         print(f"  {op}: {wall:.3f}s", flush=True)
 
-    for mode in modes:
+    def run_one(mode: str, n: int, repeat: int) -> None:
+        label = f"{mode}-n{n}-r{repeat}"
+        repo = root / label
+        print(f"run {label}")
+        shutil.rmtree(repo, ignore_errors=True)
+        repo.mkdir(parents=True)
+        run(binary, repo, ["init", "--durability", mode], args.timeout)
+        reported = subprocess.run(
+            [binary, "config", "get", "durability.mode"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if reported != mode:
+            raise SystemExit(
+                f"durability mismatch: init {mode}, config get {reported!r}"
+            )
+
+        write_dataset(repo, n, 1)
+        if cold:
+            drop_caches()
+        measure(repo, mode, n, repeat, "add_initial", ["add", "."])
+        measure(repo, mode, n, repeat, "commit_initial", ["commit", "-m", "v1"])
+        measure(repo, mode, n, repeat, "status", ["status", "--short"])
+        measure(repo, mode, n, repeat, "diff", ["diff"])
+        measure(repo, mode, n, repeat, "fsck", ["fsck"])
+
+        write_dataset(repo, n, 2)
+        measure(repo, mode, n, repeat, "add_modified", ["add", "."])
+        measure(repo, mode, n, repeat, "commit_modified", ["commit", "-m", "v2"])
+
+        # `log --json` lists newest first: v2 then v1.
+        result = subprocess.run(
+            [binary, "log", "--json"], cwd=repo, capture_output=True, text=True
+        )
+        commits = json.loads(result.stdout)["commits"]
+        v2_id, v1_id = commits[0]["id"], commits[1]["id"]
+        measure(repo, mode, n, repeat, "checkout", ["checkout", "--force", v1_id])
+        measure(repo, mode, n, repeat, "checkout_back", ["checkout", "--force", v2_id])
+
+        # gc / pack / prune stay critical in both modes.
+        measure(repo, mode, n, repeat, "gc_pack", ["gc", "--pack"])
+        measure(repo, mode, n, repeat, "gc_prune_packed", ["gc", "--prune-packed"])
+
+    if args.interleave:
         for n in sizes:
             for repeat in range(args.repeats):
-                label = f"{mode}-n{n}-r{repeat}"
-                repo = root / label
-                print(f"run {label}")
-                shutil.rmtree(repo, ignore_errors=True)
-                repo.mkdir(parents=True)
-                run(binary, repo, ["init", "--durability", mode], args.timeout)
-                reported = subprocess.run(
-                    [binary, "config", "get", "durability.mode"],
-                    cwd=repo,
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip()
-                if reported != mode:
-                    raise SystemExit(
-                        f"durability mismatch: init {mode}, config get {reported!r}"
-                    )
-
-                write_dataset(repo, n, 1)
-                if cold:
-                    drop_caches()
-                measure(repo, mode, n, repeat, "add_initial", ["add", "."])
-                measure(repo, mode, n, repeat, "commit_initial", ["commit", "-m", "v1"])
-                measure(repo, mode, n, repeat, "status", ["status", "--short"])
-                measure(repo, mode, n, repeat, "diff", ["diff"])
-                measure(repo, mode, n, repeat, "fsck", ["fsck"])
-
-                write_dataset(repo, n, 2)
-                measure(repo, mode, n, repeat, "add_modified", ["add", "."])
-                measure(repo, mode, n, repeat, "commit_modified", ["commit", "-m", "v2"])
-
-                # `log --json` lists newest first: v2 then v1.
-                result = subprocess.run(
-                    [binary, "log", "--json"], cwd=repo, capture_output=True, text=True
-                )
-                commits = json.loads(result.stdout)["commits"]
-                v2_id, v1_id = commits[0]["id"], commits[1]["id"]
-                measure(repo, mode, n, repeat, "checkout", ["checkout", "--force", v1_id])
-                measure(repo, mode, n, repeat, "checkout_back", ["checkout", "--force", v2_id])
-
-                # gc / pack / prune stay critical in both modes.
-                measure(repo, mode, n, repeat, "gc_pack", ["gc", "--pack"])
-                measure(repo, mode, n, repeat, "gc_prune_packed", ["gc", "--prune-packed"])
+                order = modes if repeat % 2 == 0 else list(reversed(modes))
+                for mode in order:
+                    run_one(mode, n, repeat)
+    else:
+        for mode in modes:
+            for n in sizes:
+                for repeat in range(args.repeats):
+                    run_one(mode, n, repeat)
 
     (root / "results.jsonl").write_text(
         "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
