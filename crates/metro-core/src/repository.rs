@@ -488,6 +488,11 @@ impl Repository {
         self.line_id
     }
 
+    /// Name of the selected line (used for user-facing output).
+    pub fn current_line_name(&self) -> Result<String, CoreError> {
+        Ok(self.line_meta(&self.line_id.to_hex())?.name)
+    }
+
     pub fn sideline_id(&self) -> Option<String> {
         self.config.sideline_id.clone()
     }
@@ -3979,14 +3984,25 @@ impl Repository {
                 }
             };
             let entries = self.tree_entries_typed(commit.tree_id())?;
-            let ref_state = self.ref_state()?;
-            let next_generation = ref_state
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
+            // The ref itself may be truncated or missing after a power loss.
+            // Recovery is explicit and holds the repo + line locks, so write the
+            // repaired ref directly instead of CAS-ing against an unreadable one.
+            let previous_generation = match self.refs.read() {
+                Ok(Some(reference)) => reference.generation,
+                Ok(None) | Err(CoreError::CorruptRef(_)) => 0,
+                Err(error) => return Err(error),
+            };
+            let next_generation = previous_generation.checked_add(1).unwrap_or(1).max(1);
             let next_index = Index::new(self.line_id, target, next_generation, now_ns(), entries)?;
             self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
-            self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target.into())?;
+            self.write_ref_record_tx(
+                tx,
+                &self.refs,
+                Ref {
+                    head: target,
+                    generation: next_generation,
+                },
+            )?;
             self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
             let _ =
                 crate::audit::record_with(&self.metro_dir, "recover.to", target, self.durability());
@@ -8086,6 +8102,26 @@ mod tests {
         let tree = repo.read_commit(second).unwrap().tree();
         let error = repo.recover_to(&tree.to_hex()).unwrap_err();
         assert!(matches!(error, CoreError::InvalidRevision(_)), "{error:?}");
+    }
+
+    #[test]
+    fn recover_to_repairs_a_truncated_ref_file() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+
+        fs::write(repo.refs().path(), b"broken").unwrap();
+        assert!(matches!(repo.head(), Err(CoreError::CorruptRef(_))));
+
+        let restored = repo.recover_to(&first.to_hex()).unwrap();
+        assert_eq!(restored, first);
+        assert_eq!(repo.head().unwrap(), first);
+        assert_eq!(repo.read_index().unwrap().head, first);
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty(), "{:?}", status.staged);
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+        assert!(repo.fsck().unwrap().ok());
     }
 
     #[test]

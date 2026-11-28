@@ -458,6 +458,9 @@ impl WalkState {
         let object_type = match source.object_type(root.id) {
             Ok(object_type) => object_type,
             Err(error) => {
+                // The root is still referenced even when its header is corrupt.
+                // Never let it look unreachable to gc / prune.
+                self.reachable.insert(root.id);
                 self.error("object", format!("{}: {error}", root.source));
                 return;
             }
@@ -467,6 +470,7 @@ impl WalkState {
         // are followed by their actual type so that a corrupt ref can never
         // make a reachable object look deletable.
         if root.kind == RootKind::LineRef && object_type != ObjectType::Commit {
+            self.reachable.insert(root.id);
             self.error(
                 "ref_not_commit",
                 format!("{} is {object_type:?}, expected commit", root.id),
@@ -504,11 +508,17 @@ impl WalkState {
                         }
                     }
                 }
-                Ok(other) => self.error(
-                    "ref_not_commit",
-                    format!("{id} is {:?}, expected commit", other.object_type()),
-                ),
-                Err(error) => self.error("object", format!("{id}: {error}")),
+                Ok(other) => {
+                    self.reachable.insert(id);
+                    self.error(
+                        "ref_not_commit",
+                        format!("{id} is {:?}, expected commit", other.object_type()),
+                    )
+                }
+                Err(error) => {
+                    self.reachable.insert(id);
+                    self.error("object", format!("{id}: {error}"))
+                }
             }
         }
     }
@@ -551,7 +561,10 @@ impl WalkState {
                                     "tree_entry_type",
                                     format!("{path}: expected blob, got {other:?}"),
                                 ),
-                                Err(error) => self.error("object", format!("{path}: {error}")),
+                                Err(error) => {
+                                    self.reachable.insert(entry.id);
+                                    self.error("object", format!("{path}: {error}"))
+                                }
                             }
                         }
                         TreeEntryKind::ChunkList => match source.read(entry.id) {
@@ -561,14 +574,20 @@ impl WalkState {
                                 }
                                 self.walk_chunks(source, &list, &path);
                             }
-                            Ok(other) => self.error(
-                                "tree_entry_type",
-                                format!(
-                                    "{path}: expected chunk list, got {:?}",
-                                    other.object_type()
-                                ),
-                            ),
-                            Err(error) => self.error("object", format!("{path}: {error}")),
+                            Ok(other) => {
+                                self.reachable.insert(entry.id);
+                                self.error(
+                                    "tree_entry_type",
+                                    format!(
+                                        "{path}: expected chunk list, got {:?}",
+                                        other.object_type()
+                                    ),
+                                )
+                            }
+                            Err(error) => {
+                                self.reachable.insert(entry.id);
+                                self.error("object", format!("{path}: {error}"))
+                            }
                         },
                         TreeEntryKind::Mount => {
                             // A Mount points into a sideline's own object store.
@@ -579,11 +598,17 @@ impl WalkState {
                     }
                 }
             }
-            Ok(other) => self.error(
-                "expected_tree",
-                format!("{id} is {:?}, expected tree", other.object_type()),
-            ),
-            Err(error) => self.error("object", format!("{id}: {error}")),
+            Ok(other) => {
+                self.reachable.insert(id);
+                self.error(
+                    "expected_tree",
+                    format!("{id} is {:?}, expected tree", other.object_type()),
+                )
+            }
+            Err(error) => {
+                self.reachable.insert(id);
+                self.error("object", format!("{id}: {error}"))
+            }
         }
     }
 
@@ -595,11 +620,17 @@ impl WalkState {
                 }
                 self.walk_chunks(source, &list, "");
             }
-            Ok(other) => self.error(
-                "root_type",
-                format!("{id} is {:?}, expected chunk list", other.object_type()),
-            ),
-            Err(error) => self.error("object", format!("{id}: {error}")),
+            Ok(other) => {
+                self.reachable.insert(id);
+                self.error(
+                    "root_type",
+                    format!("{id} is {:?}, expected chunk list", other.object_type()),
+                )
+            }
+            Err(error) => {
+                self.reachable.insert(id);
+                self.error("object", format!("{id}: {error}"))
+            }
         }
     }
 
@@ -622,6 +653,7 @@ impl WalkState {
                     }
                 }
                 Err(error) => {
+                    self.reachable.insert(chunk.id);
                     self.error("chunk_type", format!("{path}: chunk {}: {error}", chunk.id))
                 }
             }

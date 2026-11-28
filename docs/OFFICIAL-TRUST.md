@@ -2,7 +2,9 @@
 
 - 版: 1.1
 
-- 状態: **仕様決定済み（2026-11-19）。実装前**
+- 状態: **実装済み（仕様 2026-11-19 / 現状 2026-11-29）**。
+  ただし `OFFICIAL_KEYS` は空で、official native addon は鍵が投入されるまで fail closed。
+  `addon cache reflash` のネットワーク fetch も `DisabledFetcher` で無効。
 - 関連: `VRW.md` §8、`ADDON-V2.md`、`DECISIONS.md` D31
 - 目的: official native addon の鍵・digest allowlist・更新・失効を固定する。
 

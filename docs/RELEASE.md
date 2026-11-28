@@ -56,6 +56,13 @@ cargo check --target aarch64-unknown-linux-gnu --workspace --all-targets --locke
 - 通常 CI には入れない。`METRO_CROSS=1 sh scripts/ci.sh` で CI の一部としても実行できる。
 - どちらの方法でも ARM64 のビルド確認が通らないリリースは行わない。
 
+## 2.3 glibc baseline（0.3.5 以降）
+
+Linux x86_64 / aarch64 は **glibc 2.17** を下限にする。Zig の wrapper で
+`-target x86_64-linux-gnu.2.17` / `-target aarch64-linux-gnu.2.17` を明示する。
+`objdump -T metro | grep GLIBC_ | sort -uV | tail` が 2.17 以下であることを確認する。
+これにより Ubuntu 22.04（2.35）/ Debian 12（2.36）でも起動できる。
+
 ## 3. RPI4 実機 smoke（D27）
 
 共用機の空き時間に、リリース候補のバイナリで最小確認を行う。

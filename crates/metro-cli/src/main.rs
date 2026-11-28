@@ -5181,6 +5181,9 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
         repo.commit(&message)?
     };
     let subject = message.lines().next().unwrap_or("").trim();
+    let line_name = repo
+        .current_line_name()
+        .unwrap_or_else(|_| "central".to_owned());
     if json {
         let signed = match &signed_by {
             Some(key) => format!("true,\"key\":{}", json_string(key)),
@@ -5197,7 +5200,7 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
             Some(key) => format!(" (signed {key})"),
             None => String::new(),
         };
-        println!("[central {}] {subject}{suffix}", short_id(id));
+        println!("[{line_name} {}] {subject}{suffix}", short_id(id));
     }
     Ok(EXIT_OK)
 }
@@ -5215,24 +5218,28 @@ fn cmd_status(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let repo = global.open()?;
     let status = repo.status()?;
     let durability = repo.durability();
+    let line_name = repo
+        .current_line_name()
+        .unwrap_or_else(|_| "central".to_owned());
     if json {
-        print_status_json(&status, durability);
+        print_status_json(&status, durability, &line_name);
     } else if short {
         print_status_short(&status);
     } else {
-        print_status_long(&status, durability);
+        print_status_long(&status, durability, &line_name);
     }
     Ok(EXIT_OK)
 }
 
-fn print_status_json(status: &Status, durability: Durability) {
+fn print_status_json(status: &Status, durability: Durability, line: &str) {
     let head = if status.head.is_zero() {
         "null".to_owned()
     } else {
         json_string(&status.head.to_string())
     };
     println!(
-        "{{\"line\":\"central\",\"head\":{},\"durability\":\"{}\",\"staged\":{},\"unstaged\":{},\"untracked\":{},\"mounts\":{},\"base_mismatch\":{},\"base_head\":{}}}",
+        "{{\"line\":{},\"head\":{},\"durability\":\"{}\",\"staged\":{},\"unstaged\":{},\"untracked\":{},\"mounts\":{},\"base_mismatch\":{},\"base_head\":{}}}",
+        json_string(line),
         head,
         durability_name(durability),
         json_entries(&status.staged),
@@ -5289,8 +5296,8 @@ fn kind_name(kind: ChangeKind) -> &'static str {
     }
 }
 
-fn print_status_long(status: &Status, durability: Durability) {
-    println!("On line central\n");
+fn print_status_long(status: &Status, durability: Durability, line: &str) {
+    println!("On line {line}\n");
     if durability == Durability::Unsafe {
         println!("durability: unsafe (fsync disabled)\n");
     }
@@ -6056,7 +6063,7 @@ fn cmd_recover(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 println!(
                     "{} {} {:<12} {}",
                     summary.id.to_hex(),
-                    format_time(summary.timestamp_ns / 1_000_000_000, summary.tz_offset_min),
+                    format_time(summary.timestamp_ns, summary.tz_offset_min),
                     summary.author,
                     summary.message
                 );

@@ -576,6 +576,21 @@ fn branchline_commands_run_from_the_external_checkout() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("On line feat"),
+        "{}",
+        stdout(&output)
+    );
+    let json = Command::new(env!("CARGO_BIN_EXE_metro"))
+        .args(["status", "--json"])
+        .current_dir(&branch)
+        .output()
+        .unwrap();
+    assert!(
+        stdout(&json).contains("\"line\":\"feat\""),
+        "{}",
+        stdout(&json)
+    );
 
     fs::write(branch.join("b.txt"), b"two\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_metro"))
@@ -590,6 +605,7 @@ fn branchline_commands_run_from_the_external_checkout() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("[feat "), "{}", stdout(&output));
 
     let output = Command::new(env!("CARGO_BIN_EXE_metro"))
         .args(["log", "--oneline"])
@@ -1075,6 +1091,21 @@ fn package_install_verify_and_remove() {
     assert!(removed.status.success(), "{}", stderr(&removed));
     let list = metro(&dir, &["addon", "list", "--json"]);
     assert!(stdout(&list).contains("\"addons\":[]"));
+}
+
+#[test]
+fn recover_list_prints_commit_timestamp_not_epoch() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    assert!(metro(&dir, &["add", "a.txt"]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "first"]).status.success());
+
+    let output = metro(&dir, &["recover", "--list"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("first"), "{text}");
+    assert!(!text.contains("1970-01-01"), "{text}");
 }
 
 #[test]

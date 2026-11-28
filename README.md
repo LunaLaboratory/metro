@@ -105,6 +105,7 @@ v0.1 の規範:
 - remote: `remote add|list` / `fetch` / `push` / `pull` / `clone` / `serve`（SSH / `file://`、署名必須・fast-forward のみ）
 - addon / package: `.maps` の build / install / verify / grant / apply / run、official trust、MetroAPI v2
 - durability: `critical`（既定） / `unsafe`（fsync のみ省略。gc / pack / prune は critical 固定）
+- 配布: Windows 11 / Linux x86_64（glibc 2.17 以上）/ Linux aarch64（glibc 2.17 以上）
 - ignore: `.gitignore` / `.metroignore`（各ディレクトリ、`add --force`、`status` は ignored untracked を非表示）
 - symlink: 保存しない。`add` は警告して skip。Windows の case-only rename は `add -A` で commit 可能
 - index: v2（`base_head` / `base_assumed`）、`metro index migrate`、`metro index rebase`
@@ -170,6 +171,14 @@ cargo run --release -p metro-fuzz -- 1000000
 
 WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + deny/audit を実行する。
 リリース手順は `docs/RELEASE.md`、v0.3.4 の成果物は `docs/V0.3-RELEASE.md`。
+
+## セキュリティと暗号化
+
+- object store は**暗号化しない**。BLAKE3 による完全性検証と Ed25519 commit 署名のみを提供する。
+- addon は **OS sandbox で実行されない**。capability は Metro API の write を制限するが、
+  addon プロセスはユーザー権限でファイルシステムやプロセスにアクセスできる。
+  信頼できる addon だけを実行すること。
+- 秘密情報を repo に置く場合は、OS のディスク暗号化など別層の保護を使う。
 
 ## 設計の要点
 

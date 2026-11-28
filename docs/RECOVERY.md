@@ -85,27 +85,37 @@ rebuild すると staged 変更が無言で消えるため（push 着地後の `
 
 ### 2.3 HEAD が壊れた場合（unsafe 電源断、v1.3 追記）
 
-unsafe の電源断では、ref が存在しない commit を指すことがある。`recover_locked` は
-HEAD を読めないと `CorruptRef` で止まるため、通常の `recover` / `reset --hard` では
-復旧できない。明示的な復旧コマンドを使う。
+unsafe の電源断では、ref が存在しない commit を指すこと、または ref ファイル自体が
+切り詰められることがある。`recover_locked` は HEAD を読めないと `CorruptRef` で止まるため、
+通常の `recover` / `reset --hard` では復旧できない。明示的な復旧コマンドを使う。
 
 - `metro recover --list [--limit N] [--json]`:
   store 内の commit を時刻の新しい順に列挙する（現在の line のみ）。
   壊れた object は読み飛ばす。既定の表示数は 20。
 - `metro recover --to <commit>`:
   指定 commit に ref と index を合わせる。**worktree は書き換えない**。
+  ref ファイルが欠損・切り詰め・checksum 破損でも動作する（recovery は repo + line
+  lock を保持するため、CAS ではなく ref を直接置換する）。
   差分は untracked / modified として残るので、`status` で確認し、必要なら
-  `checkout --force` で同期する。
+  `checkout --force` で同期する。引数なしの `recover` は ref を読むため、
+  ref 破損時は `--to <commit>` を使う。
 - 対象は commit のみ。tree などを指定すると `InvalidRevision`。
 - 成功時は ref の generation を進め、index の base を target にする。
   監査ログ `recover.to` を残す。
 - `recover --list` は全 object を走査するため、通常運用ではなく復旧専用。
 
-> この節の実装は 0.3.1 後の未リリース変更。次のパッチ（0.3.2 予定）に含める。
+> `recover --list` の時刻表示は 0.3.5 で修正済み（以前は 1970 年になっていた）。
 
 `recover --to` の後も、失われた tail の壊れた object が store に残るため、
 `fsck` は error を返すことがある。これは HEAD から到達不能な object の破損であり、
 復旧自体は完了している。`metro fsck --prune-corrupt` で削除できる（2/2 検証）。
+
+- HEAD の tree から到達可能な object が壊れている場合、`fsck` は `corrupt_object` を
+  報告するが、**unreachable には分類しない**（0.3.5 で修正）。`gc` / `prune` は削除しない。
+  worktree が無事なら `checkout --force HEAD` で store を再構築できる。worktree も
+  壊れている場合はバックアップや別 commit から復元する。
+- `status` は worktree と index の比較であり、object store の全数検証はしない。
+  ストアの破損検出は `fsck` の役割。
 
 ## 変更履歴（追記）
 

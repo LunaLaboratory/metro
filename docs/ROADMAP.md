@@ -58,6 +58,9 @@
   ignore / `.git` 除外、symlink skip、Windows case-only rename、
   remote CLI の有効化（clone / push / pull / fetch、`v0.3-remote` 29 checks）、
   branchline の相対パス化（コピーした repo が元 repo を書き換えない）を追加した。
+- 2026-11-29: P1-1 / P1-2 / P1-5 / P1-7 を修正（未リリース）。
+  `recover --to` の ref 破損対応と時刻表示、line 名表示、到達可能 corrupt object の
+  fsck 分類、glibc 2.17 固定。P1-3 / P1-6 は docs / サイト表記を実装状態に合わせた。
 - 未完了: 公式サイトの公開と未決 4 件、v0.4 daemon / addon 自動実行、`metro-sync`、
   pack delta。
 - 実装済み（未リリース）: unsafe 電源断後の `recover --list` / `recover --to` と

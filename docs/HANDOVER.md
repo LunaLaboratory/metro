@@ -305,11 +305,11 @@ Start-VM -Name metro-test
 
 1. 実用性レビューの P0-1〜P0-5 は 2026-11-29 に対応（未リリース）。
    remote CLI は有効化し、`v0.3-remote` を CI の必須 spec に戻した
-2. 公式サイトの未決 4 件（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
-3. v0.4 daemon / addon 自動実行（D25）
-4. `metro index rebase` の mount 対応、`metro-sync`、delta pack（M-6）
-5. `recover --list` / `--to` と `fsck --prune-corrupt` を次のパッチでリリース
-   （実装済み・未リリース）
+2. P1-1 / P1-2 / P1-5 / P1-7 を 2026-11-29 に修正（未リリース）。
+   P1-3 の addon fetch / official key 投入と P1-6 の暗号化は設計判断待ち
+3. 公式サイトの未決 4 件（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
+4. v0.4 daemon / addon 自動実行（D25）
+5. `metro index rebase` の mount 対応、`metro-sync`、delta pack（M-6）
 
 ### 触る前に読むもの
 

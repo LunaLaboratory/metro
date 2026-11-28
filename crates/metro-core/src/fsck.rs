@@ -386,6 +386,13 @@ mod tests {
             .errors
             .iter()
             .any(|issue| issue.code == "corrupt_object"));
+        // A corrupt blob that HEAD's tree still references is reachable; gc /
+        // prune must not treat it as deletable garbage.
+        assert!(
+            !report.unreachable.contains(&blob),
+            "{:?}",
+            report.unreachable
+        );
     }
 
     #[test]
