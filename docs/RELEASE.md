@@ -266,6 +266,8 @@ b3sum v0-3-0.tar.gz
 - 確認:
   - Windows / Linux x86_64 の `--version` は `metro 0.3.2`。
   - Linux x86_64 で init / add / commit / fsck 成功。
-- **未実施**: 0.3.2 aarch64 の RPi4 実機 smoke（リリース時に電源 off）。
-  `file` で ARM aarch64 を確認済み。復帰後に smoke し、必要なら 0.3.3 で差し替える。
+- aarch64: Zig 0.17.1 cross-build。2026-11-28 に RPi4（kernel `7.0.0-1024-raspi`）で
+  配布 tar の `linux-aarch64/metro` を実行し、`metro 0.3.2`、
+  init / add / commit / status --json / fsck、`recover --list`、
+  `fsck --prune-corrupt --dry-run` が成功。SHA256 も一致。
 - 詳細: `docs/V0.3-RELEASE.md` の 0.3.2 節。

@@ -425,7 +425,7 @@ v0.2.0 line 基本
 | 100k durability 比較（WSL / NTFS） | 完了 | WSL 3 反復、NTFS 3 反復 interleaved |
 | unsafe × 電源断 VM | 完了（危険性を確認） | 10 ラウンド、critical baseline 10/10、unsafe HEAD 0/10 |
 | 壊れた HEAD の復旧 | 実装済み（未リリース） | `recover --list` / `--to` / `fsck --prune-corrupt` |
-| 配布（x86_64 / ARM64） | 0.3.2 まで完了 | `v0-3-2.tar.gz`、ARM64 は cross-build |
+| 配布（x86_64 / ARM64） | 0.3.2 まで完了 | `v0-3-2.tar.gz`、ARM64 は cross-build + RPi4 smoke 済み |
 | 公式サイト公開 | 未着手 | index の 4 未決 + 配信基盤 |
 | v1.0 format freeze | 未着手 | 前提タスクが残る |
 
@@ -438,7 +438,7 @@ v0.2.0 line 基本
 2. **0.3.2 リリース（完了）**
    - `recover --list` / `--to` / `fsck --prune-corrupt` を含む
    - version bump、Windows / Linux x86_64 / Linux aarch64 の再ビルド、tag
-   - aarch64 は Zig cross-build。RPi4 実機 smoke は復帰後に実施
+   - aarch64 は Zig cross-build。2026-11-28 に RPi4 実機 smoke 済み
    - Cargo パッケージ `metro-vcs` 0.1.0 を crates.io に公開（名前確保）
 
 **P1: v0.4（協調・自動化）**
