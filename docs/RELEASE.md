@@ -258,6 +258,26 @@ b3sum v0-3-0.tar.gz
 - 契約: `OFFICIAL-SITE.md` §13（v1.4）で `linux-aarch64/metro` を追加。
 - 詳細: `docs/V0.3-RELEASE.md` の 0.3.1 節。
 
+## 0.3.5 リリース記録（2026-11-29）
+
+- 版: `0.3.5`（P1 修正。0.3.4 の成果物・tag は変更しない）。
+- tag: `releases/metro/v0.3.5`。
+- 成果物: `release/metro/v0.3.5/v0-3-5.tar.gz`（6,754,364 bytes）
+  - `windows-x86_64/metro.exe` 6,232,064 bytes
+  - `linux-x86_64/metro` 5,988,888 bytes / glibc 2.17 / 0755
+  - `linux-aarch64/metro` 4,774,248 bytes / glibc 2.17 / 0755
+  - BLAKE3 `a9f053184b8c770f977c60dcf3223285ea5b02deab6f07657374905183df5f7a`
+  - SHA256 `c2d6e3db70f633c8a90a8bce9252595d7f9a7753ef010f67f3e2e743b3bac1c3`
+- 内容: recover の ref 破損 / 時刻、line 名表示、fsck の到達可能 corrupt object、
+  glibc 2.17。P1-3 / P1-6 は docs / サイト表記を実装状態に合わせた。
+- 確認: Windows / Linux の `--version` は `metro 0.3.5`。Windows file:// clone、
+  Linux init/add/commit/status/fsck 成功。WSL full CI（11 spec、remote 29/29）green。
+- 公開: `https://nekomakura.space/metro/v1/package/v0-3-5.tar.gz`。index `latest` 0.3.5、
+  checksum `blake3:409ec7ff4668220104aa8896a3e0773897e530386ea51785eb227ffc33cec009`。
+- aarch64: 公開 tar を RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で smoke。
+  `metro 0.3.5`、ignore skip、init/add/commit/status/fsck、`recover --list`、
+  `--line feat` 表示、`fsck --prune-corrupt --dry-run` 成功。SHA256 一致。
+
 ## 0.3.4 リリース記録（2026-11-29）
 
 - 版: `0.3.4`（実用性 P0-1〜P0-5。0.3.3 の成果物・tag は変更しない）。

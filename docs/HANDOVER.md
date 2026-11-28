@@ -275,15 +275,15 @@ Start-VM -Name metro-test
 
 ### 状態
 
-- 版: **v0.3.4**（tag `releases/metro/v0.3.0` / `v0.3.1` / `v0.3.2` / `v0.3.3` / `v0.3.4`、`metro --version` = `metro 0.3.4`）
+- 版: **v0.3.5**（tag `releases/metro/v0.3.0`〜`v0.3.5`、`metro --version` = `metro 0.3.5`）
 - branch: `metro`（upstream なし。push はまだ）
 - 最新の計画: `docs/ROADMAP.md`、決定: `docs/DECISIONS.md`、リリース: `docs/V0.3-RELEASE.md`
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0 を npm 公開済み
-- 配布物: `release/metro/v0.3.4/v0-3-4.tar.gz`（Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
+- 配布物: `release/metro/v0.3.5/v0-3-5.tar.gz`（Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
-  0.3.4 の package を公開済み（index `latest` 0.3.4）。
-- 公開ゲート: 0.3.1 は native gate green。0.3.2〜0.3.4 の aarch64 は cross-build。
-  0.3.4 の公開 tar は 2026-11-29 に RPi4（<rpi-host>）で smoke 済み。
+  0.3.5 の package を公開済み（index `latest` 0.3.5）。
+- 公開ゲート: 0.3.1 は native gate green。0.3.2〜0.3.5 の aarch64 は cross-build。
+  0.3.5 の公開 tar は 2026-11-29 に RPi4（<rpi-host>）で smoke 済み。glibc 2.17。
 
 ### v0.1 以降の主な追加
 

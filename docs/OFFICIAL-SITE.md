@@ -1,6 +1,6 @@
 # nekomakura.space/metro 公式サイト構成（実装引継ぎ）
 
-- 版: 1.7
+- 版: 1.8
 - 状態: **起案（2026-11-22）**。package 配信は稼働中（2026-11-28）。addon の配信・公開運用は未決
 - 目的: `https://nekomakura.space/metro` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 旧ホスト: `https://metro.nekomakura.space`（301 で新 URL へ）
@@ -689,3 +689,19 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
   init / add / commit / status / fsck、`recover --list`、
   `fsck --prune-corrupt --dry-run` 成功。SHA256 も一致。
 - 2026-11-29: v1.7 §17 に 0.3.4 の公開情報を追記。
+
+## 18. 0.3.5 の公開（v1.8 / 2026-11-29）
+
+0.3.5 を公開した。クライアント定数は変更していない。
+
+- `/metro/v1/package/index`: `latest` 0.3.5、`file` `v0-3-5.tar.gz`、
+  `checksum` `blake3:409ec7ff4668220104aa8896a3e0773897e530386ea51785eb227ffc33cec009`。
+- `/metro/v1/package/v0-3-5.tar.gz`: 6,673,288 bytes、3 エントリ。
+  0.3.2〜0.3.4 も `versions` に残る。
+- x86_64 / aarch64 とも glibc 2.17 を下限にした。
+- 0.3.5 は recover の ref 破損 / 時刻、line 名表示、fsck の到達可能 corrupt object、
+  glibc 2.17 を含む。
+- RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar の aarch64 を smoke し、
+  `metro 0.3.5`、ignore skip、init/add/commit/status/fsck、`recover --list`、
+  `--line feat` の表示、`fsck --prune-corrupt --dry-run` 成功。SHA256 一致。
+- 2026-11-29: v1.8 §18 に 0.3.5 の公開情報を追記。
