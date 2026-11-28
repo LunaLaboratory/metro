@@ -168,7 +168,7 @@ impl std::fmt::Display for CoreError {
                 write!(f, "untracked file is in the way: {path}")
             }
             Self::SymlinkUnsupported(path) => {
-                write!(f, "symlinks are not supported in v0.1: {path}")
+                write!(f, "symlinks are not supported: {path}")
             }
             Self::EmptyCommitMessage => f.write_str("commit message is empty"),
             Self::LineNotFound(value) => write!(f, "line not found: {value}"),

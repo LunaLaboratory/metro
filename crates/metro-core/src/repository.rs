@@ -60,6 +60,14 @@ pub struct Status {
     pub base_head: ObjectId,
 }
 
+/// Result of staging paths with `add`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddReport {
+    pub staged: usize,
+    /// Symlinks skipped during directory expansion (they are not supported).
+    pub skipped_symlinks: Vec<String>,
+}
+
 /// Result of `fsck --prune-corrupt` (unsafe power-loss cleanup).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CorruptPruneReport {
@@ -1509,9 +1517,15 @@ impl Repository {
     pub fn worktree_diff_state(&self) -> Result<BTreeMap<String, Option<ObjectId>>, CoreError> {
         let index = self.read_index()?;
         let worktree::WorktreeScan {
-            files: scanned_files,
+            files: mut scanned_files,
             ignore,
         } = worktree::scan_worktree(&self.root)?;
+        let index_paths: BTreeSet<String> = index
+            .entries()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        worktree::adopt_index_case(&mut scanned_files, &index_paths);
         let mut state = BTreeMap::new();
         let mut files = scanned_files.into_iter().peekable();
         for entry in index.entries() {
@@ -1541,8 +1555,8 @@ impl Repository {
                 _ => {}
             }
         }
-        for (path, _) in files {
-            if !ignore.is_ignored(&path, false) {
+        for (path, worktree_file) in files {
+            if !worktree_file.is_symlink && !ignore.is_ignored(&path, false) {
                 state.insert(path, None);
             }
         }
@@ -1607,6 +1621,7 @@ impl Repository {
             self.ensure_line_open()?;
             self.recover_locked(tx)?;
             let mut index = self.read_index()?;
+            worktree::drop_case_variants(&mut index, std::slice::from_ref(&relative));
             let entry = self.stage_into_index(tx, &mut index, &relative)?;
             tx.flush_pending()?;
             self.write_index_tx(tx, &index)?;
@@ -1623,6 +1638,15 @@ impl Repository {
     /// Stage paths, optionally including files excluded by `.gitignore` /
     /// `.metroignore`. `.git` and `.metro` are never staged.
     pub fn add_paths_with_force(&self, paths: &[String], force: bool) -> Result<usize, CoreError> {
+        Ok(self.add_paths_with_report(paths, force)?.staged)
+    }
+
+    /// Stage paths and report symlinks skipped during directory expansion.
+    pub fn add_paths_with_report(
+        &self,
+        paths: &[String],
+        force: bool,
+    ) -> Result<AddReport, CoreError> {
         self.with_line_tx(|tx| {
             self.ensure_line_open()?;
             self.recover_locked(tx)?;
@@ -1633,8 +1657,15 @@ impl Repository {
                 .map(|entry| entry.path.clone())
                 .collect();
             let mut files = BTreeSet::new();
+            let mut skipped_symlinks = Vec::new();
+            let mut case_resolver =
+                worktree::case_insensitive_paths().then(|| worktree::CaseResolver::new(&self.root));
             for path in paths {
                 let relative = worktree::normalize_relative(path)?;
+                let relative = match case_resolver.as_mut() {
+                    Some(resolver) => resolver.resolve(&relative)?.unwrap_or(relative),
+                    None => relative,
+                };
                 let full = worktree::safe_worktree_path(&self.root, &relative)?;
                 let metadata = match fs::symlink_metadata(&full) {
                     Ok(metadata) => metadata,
@@ -1650,9 +1681,10 @@ impl Repository {
                     if !force && worktree::is_dir_ignored(&self.root, &relative, &tracked)? {
                         return Err(CoreError::IgnoredPath(relative));
                     }
-                    files.extend(worktree::list_files_for_add(
-                        &self.root, &relative, &tracked, force,
-                    )?);
+                    let scan =
+                        worktree::list_files_for_add(&self.root, &relative, &tracked, force)?;
+                    files.extend(scan.files);
+                    skipped_symlinks.extend(scan.skipped_symlinks);
                 } else if metadata.is_file() {
                     if !force
                         && !tracked.contains(&relative)
@@ -1669,7 +1701,10 @@ impl Repository {
             let count = self.stage_files(tx, &mut index, &files)?;
             tx.flush_pending()?;
             self.write_index_tx(tx, &index)?;
-            Ok(count)
+            Ok(AddReport {
+                staged: count,
+                skipped_symlinks,
+            })
         })
     }
 
@@ -1687,12 +1722,26 @@ impl Repository {
         let paths: Vec<String> = index.entries().iter().map(|e| e.path.clone()).collect();
         let mut to_stage = Vec::new();
         let mut count = 0;
+        let mut case_resolver =
+            worktree::case_insensitive_paths().then(|| worktree::CaseResolver::new(&self.root));
         for path in paths {
             if let Some(view) = &view {
                 if !view.matches(&path) {
                     // Not materialized in this view: never stage an implicit
                     // deletion just because the file is absent.
                     continue;
+                }
+            }
+            if let Some(resolver) = case_resolver.as_mut() {
+                if let Some(actual) = resolver.resolve(&path)? {
+                    if actual != path {
+                        // Case-only rename on a case-insensitive filesystem:
+                        // replace the index spelling with the on-disk one.
+                        index.remove(&path);
+                        count += 1;
+                        to_stage.push(actual);
+                        continue;
+                    }
                 }
             }
             let full = worktree::safe_worktree_path(&self.root, &path)?;
@@ -1753,6 +1802,9 @@ impl Repository {
         if files.is_empty() {
             return Ok(0);
         }
+        // On a case-insensitive filesystem a case-only rename is still the
+        // same path. Drop the old spelling before merging the new one.
+        worktree::drop_case_variants(index, files);
         let workers = self.worker_count().min(files.len());
         let snapshot: BTreeMap<String, IndexEntry> = index
             .entries()
@@ -2033,9 +2085,15 @@ impl Repository {
         let scan = worktree::scan_worktree(&self.root)?;
         profile::since(profile::STATUS_WALK, walk_start);
         let worktree::WorktreeScan {
-            files: scanned_files,
+            files: mut scanned_files,
             ignore,
         } = scan;
+        let index_paths: BTreeSet<String> = index
+            .entries()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        worktree::adopt_index_case(&mut scanned_files, &index_paths);
         let head_start = profile::stamp();
         let (head_entries, mounts) = self.tree_entries_and_mounts_at(head)?;
         profile::since(profile::STATUS_HEAD, head_start);
@@ -2091,8 +2149,8 @@ impl Repository {
                 if path.as_str() >= entry.path.as_str() {
                     break;
                 }
-                let (path, _) = files.next().expect("peeked");
-                if !path_under_mount(&path, &mounts) {
+                let (path, worktree_file) = files.next().expect("peeked");
+                if !worktree_file.is_symlink && !path_under_mount(&path, &mounts) {
                     untracked.push(path);
                 }
             }
@@ -2132,8 +2190,8 @@ impl Repository {
                 }),
             }
         }
-        for (path, _) in files {
-            if !path_under_mount(&path, &mounts) {
+        for (path, worktree_file) in files {
+            if !worktree_file.is_symlink && !path_under_mount(&path, &mounts) {
                 untracked.push(path);
             }
         }
@@ -6892,14 +6950,15 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.0.join("sub")).unwrap();
 
         // The walk never descends into a symlinked directory, so the tracked
-        // file is reported deleted and the link itself as untracked. `add` and
-        // `checkout` still reject symlinks.
+        // file is reported deleted. The link itself is not offered as an
+        // untracked candidate because metro cannot store symlinks; `add`
+        // warns and skips it instead.
         let status = repo.status().unwrap();
         assert!(status
             .unstaged
             .iter()
             .any(|entry| entry.path == "sub/a.txt" && entry.kind == ChangeKind::Deleted));
-        assert!(status.untracked.iter().any(|path| path == "sub"));
+        assert!(!status.untracked.iter().any(|path| path == "sub"));
         assert!(!outside.join("a.txt").exists());
         let _ = fs::remove_dir_all(outside);
     }
@@ -8241,14 +8300,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn add_rejects_case_collision_without_bricking_the_index() {
+    fn add_case_variant_targets_the_existing_file() {
         let dir = TestDir::new();
         let repo = init(&dir);
         write(&dir, "a.txt", "one\n");
         repo.add_paths(&["a.txt".to_owned()]).unwrap();
-        let result = repo.add_paths(&["A.txt".to_owned()]);
-        assert!(matches!(result, Err(CoreError::CorruptIndex(_))));
-        // The index file must still be readable and contain only a.txt.
+        let count = repo.add_paths(&["A.txt".to_owned()]).unwrap();
+        assert_eq!(count, 1);
+        // The index keeps the on-disk spelling and never gains a duplicate.
         let index = repo.read_index().unwrap();
         assert_eq!(index.entries().len(), 1);
         assert_eq!(index.entries()[0].path, "a.txt");
@@ -8442,6 +8501,67 @@ mod tests {
             index_paths(&repo),
             vec!["sub/.gitignore".to_owned(), "sub/b.txt".to_owned()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_directory_skips_symlinks_and_reports_them() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "a");
+        fs::create_dir_all(dir.0.join("sub")).unwrap();
+        symlink("a.txt", dir.0.join("link.txt")).unwrap();
+        symlink("../a.txt", dir.0.join("sub/link2.txt")).unwrap();
+
+        let report = repo
+            .add_paths_with_report(&[".".to_owned()], false)
+            .unwrap();
+        assert_eq!(report.staged, 1);
+        assert_eq!(
+            report.skipped_symlinks,
+            vec!["link.txt".to_owned(), "sub/link2.txt".to_owned()]
+        );
+        assert_eq!(index_paths(&repo), vec!["a.txt".to_owned()]);
+        let status = repo.status().unwrap();
+        assert!(status.untracked.is_empty(), "{:?}", status.untracked);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_only_rename_is_committable_on_windows() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "Case.txt", "hello\n");
+        repo.add_paths(&["Case.txt".to_owned()]).unwrap();
+        repo.commit("first").unwrap();
+
+        fs::rename(dir.0.join("Case.txt"), dir.0.join("case.txt")).unwrap();
+        let status = repo.status().unwrap();
+        assert!(status.untracked.is_empty(), "{:?}", status.untracked);
+
+        repo.add_all_tracked().unwrap();
+        assert_eq!(index_paths(&repo), vec!["case.txt".to_owned()]);
+        repo.commit("rename").unwrap();
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty(), "{:?}", status.staged);
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_add_adopts_the_on_disk_case() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "Case.txt", "hello\n");
+        repo.add_paths(&["Case.txt".to_owned()]).unwrap();
+        repo.commit("first").unwrap();
+
+        fs::rename(dir.0.join("Case.txt"), dir.0.join("case.txt")).unwrap();
+        repo.add_paths(&["case.txt".to_owned()]).unwrap();
+        assert_eq!(index_paths(&repo), vec!["case.txt".to_owned()]);
+        repo.commit("rename").unwrap();
     }
 
     #[test]

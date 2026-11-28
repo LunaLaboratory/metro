@@ -111,6 +111,10 @@ metro add -A
   明示的に file を指定した場合はエラーにし、`-f` / `--force` で追加できる。
 - 既に tracked の file は、後から ignore 規則に一致しても stage できる。
 - `.metroignore` 自身は `.metro*` 予約名のため commit できない（ローカル設定）。
+- symlink / junction / reparse point は保存しない。`add <dir>` では警告して skip し、
+  1 本の link でディレクトリ全体が失敗しない。明示指定した symlink はエラー。
+- case-insensitive FS（Windows / macOS）では実ファイルの case を index に採用する。
+  `add -A` は case-only rename を削除 + 追加として stage する。
 - untracked file を index に追加する。
 - tracked file の変更を stage する。
 - `-A` は tracked file の削除も stage する。untracked file は stage しない。

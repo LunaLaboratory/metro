@@ -106,6 +106,7 @@ v0.1 の規範:
 - addon / package: `.maps` の build / install / verify / grant / apply / run、official trust、MetroAPI v2
 - durability: `critical`（既定） / `unsafe`（fsync のみ省略。gc / pack / prune は critical 固定）
 - ignore: `.gitignore` / `.metroignore`（各ディレクトリ、`add --force`、`status` は ignored untracked を非表示）
+- symlink: 保存しない。`add` は警告して skip。Windows の case-only rename は `add -A` で commit 可能
 - index: v2（`base_head` / `base_assumed`）、`metro index migrate`、`metro index rebase`
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0
 

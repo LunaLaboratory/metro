@@ -304,8 +304,8 @@ Start-VM -Name metro-test
 
 ### 次にやる候補
 
-1. 実用性レビューの P0-1（ignore / `.git` 除外）は 2026-11-29 に対応（未リリース）。
-   残る P0: symlink、Windows case-only rename、branchline の絶対パス、remote CLI
+1. 実用性レビューの P0-1 / P0-2 / P0-3 は 2026-11-29 に対応（未リリース）。
+   残る P0: branchline の絶対パス、remote CLI
 2. 公式サイトの未決 4 件（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
 3. v0.4 daemon / addon 自動実行（D25）
 4. `metro index rebase` の mount 対応、`metro-sync`、delta pack（M-6）

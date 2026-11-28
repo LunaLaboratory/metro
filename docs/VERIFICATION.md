@@ -193,6 +193,8 @@
 | untracked を暗黙削除しない | OK | checkout / test | |
 | `.git` / `.metro` を entry にしない | OK | `is_ignored_name`、`add --force` テスト | |
 | `.gitignore` / `.metroignore` を適用 | OK | `ignore.rs`、add / status テスト | |
+| symlink で `add .` が失敗しない | OK | Unix テスト（警告付き skip） | |
+| Windows case-only rename | OK | Windows テスト（add -A / 明示 add） | |
 | `reset --hard` を提供しない | OK | usage error | |
 
 ---

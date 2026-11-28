@@ -20,6 +20,155 @@ pub fn is_ignored_name(name: &str) -> bool {
     name.starts_with(".metro") || name == ".git"
 }
 
+/// Whether the platform normally resolves paths without case sensitivity.
+///
+/// Windows and macOS default to case-insensitive filesystems. Linux is
+/// case-sensitive, and both names may legitimately coexist there.
+pub fn case_insensitive_paths() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+}
+
+/// Resolve a relative path to the case actually stored on disk.
+///
+/// Directory listings are cached per directory, so `add -A` over a large
+/// repository costs one `read_dir` per directory rather than one per file.
+pub struct CaseResolver<'a> {
+    root: &'a Path,
+    dirs: std::collections::HashMap<String, Vec<(String, String)>>,
+}
+
+impl<'a> CaseResolver<'a> {
+    pub fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            dirs: std::collections::HashMap::new(),
+        }
+    }
+
+    fn entries(&mut self, dir: &str) -> Result<&[(String, String)], CoreError> {
+        if !self.dirs.contains_key(dir) {
+            let path = if dir.is_empty() {
+                self.root.to_path_buf()
+            } else {
+                self.root.join(dir)
+            };
+            let mut names = Vec::new();
+            match fs::read_dir(&path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry?;
+                        let name = entry.file_name().into_string().map_err(|name| {
+                            CoreError::UnsupportedPathEncoding(name.to_string_lossy().into_owned())
+                        })?;
+                        names.push((name.clone(), name.to_lowercase()));
+                    }
+                }
+                // A parent component was replaced by a file (or removed):
+                // there is no on-disk spelling to resolve.
+                Err(error) if is_missing(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.dirs.insert(dir.to_owned(), names);
+        }
+        Ok(self.dirs.get(dir).expect("inserted").as_slice())
+    }
+
+    /// `None` when a component does not exist (exact or case-variant).
+    pub fn resolve(&mut self, relative: &str) -> Result<Option<String>, CoreError> {
+        let mut actual = String::new();
+        let mut parent = String::new();
+        for component in relative.split('/').filter(|part| !part.is_empty()) {
+            let folded = component.to_lowercase();
+            let entries = self.entries(&parent)?;
+            let Some((name, _)) =
+                entries
+                    .iter()
+                    .find(|(name, _)| name == component)
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .find(|(_, folded_name)| *folded_name == folded)
+                    })
+            else {
+                return Ok(None);
+            };
+            if actual.is_empty() {
+                actual.push_str(name);
+            } else {
+                actual.push('/');
+                actual.push_str(name);
+            }
+            if parent.is_empty() {
+                parent.push_str(name);
+            } else {
+                parent.push('/');
+                parent.push_str(name);
+            }
+        }
+        Ok(if actual.is_empty() {
+            None
+        } else {
+            Some(actual)
+        })
+    }
+}
+
+/// Rewrite scanned paths to the index's spelling when they differ only by case.
+///
+/// On a case-insensitive filesystem `Case.txt` and `case.txt` are the same
+/// file, so `status` must not report a deletion plus an untracked file.
+pub fn adopt_index_case(files: &mut [(String, WorktreeFile)], index_paths: &BTreeSet<String>) {
+    if !case_insensitive_paths() {
+        return;
+    }
+    let exact: BTreeSet<&str> = index_paths.iter().map(String::as_str).collect();
+    let folded: std::collections::HashMap<String, &str> = index_paths
+        .iter()
+        .map(|path| (path.to_lowercase(), path.as_str()))
+        .collect();
+    let mut used = BTreeSet::new();
+    let mut changed = false;
+    for (path, _) in files.iter_mut() {
+        if exact.contains(path.as_str()) {
+            used.insert(path.clone());
+            continue;
+        }
+        if let Some(index_path) = folded.get(&path.to_lowercase()) {
+            if used.insert((*index_path).to_owned()) {
+                *path = (*index_path).to_owned();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+}
+
+/// Drop index entries that are the same file under a different case.
+///
+/// `add` on a case-insensitive filesystem stages the on-disk spelling; the old
+/// spelling must not survive as a second entry (which would trip the case
+/// collision check and make the rename uncommittable).
+pub fn drop_case_variants(index: &mut crate::index::Index, files: &[String]) {
+    if !case_insensitive_paths() {
+        return;
+    }
+    let exact: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+    let folded: BTreeSet<String> = files.iter().map(|path| path.to_lowercase()).collect();
+    let stale: Vec<String> = index
+        .entries()
+        .iter()
+        .filter(|entry| {
+            !exact.contains(entry.path.as_str()) && folded.contains(&entry.path.to_lowercase())
+        })
+        .map(|entry| entry.path.clone())
+        .collect();
+    for path in stale {
+        index.remove(&path);
+    }
+}
+
 /// The few metadata fields `status` needs. Keeping this compact instead of
 /// `fs::Metadata` avoids copying ~144 bytes per file into the scan vector.
 #[derive(Clone, Copy, Debug)]
@@ -29,16 +178,19 @@ pub struct WorktreeFile {
     pub ctime_ns: i64,
     pub mode: FileMode,
     pub is_file: bool,
+    pub is_symlink: bool,
 }
 
 impl WorktreeFile {
     fn from_metadata(metadata: &fs::Metadata) -> Self {
+        let file_type = metadata.file_type();
         Self {
             size: metadata.len(),
             mtime_ns: metadata.modified().map(system_time_ns).unwrap_or(-1),
             ctime_ns: metadata.created().map(system_time_ns).unwrap_or(-1),
             mode: file_mode(metadata),
             is_file: metadata.is_file(),
+            is_symlink: file_type.is_symlink() || is_reparse_point(metadata),
         }
     }
 }
@@ -114,26 +266,48 @@ pub fn list_files_under(root: &Path, relative: &str) -> Result<Vec<String>, Core
         .collect())
 }
 
+/// Result of expanding `add` paths.
+pub struct AddScan {
+    pub files: Vec<String>,
+    /// Symlinks and reparse points that were skipped because metro cannot
+    /// represent them yet.
+    pub skipped_symlinks: Vec<String>,
+}
+
 /// List files below `root/relative` for `add`, applying `.gitignore` and
 /// `.metroignore`.
 ///
 /// Ignored files are skipped unless they are already tracked, matching Git's
 /// rule that ignore patterns do not hide tracked content. `force` includes
 /// ignored untracked files as well, but `.git` and `.metro` are always skipped.
+/// Symlinks are skipped and reported; one link must not make the whole
+/// directory unaddable.
 pub fn list_files_for_add(
     root: &Path,
     relative: &str,
     tracked: &BTreeSet<String>,
     force: bool,
-) -> Result<Vec<String>, CoreError> {
+) -> Result<AddScan, CoreError> {
     let mut scan = WorktreeScan {
         files: Vec::new(),
         ignore: IgnoreRules::default(),
     };
+    let mut skipped_symlinks = Vec::new();
     load_ancestor_levels(root, relative, true, &mut scan.ignore)?;
-    walk_add(root, relative, tracked, force, &mut scan)?;
+    walk_add(
+        root,
+        relative,
+        tracked,
+        force,
+        &mut scan,
+        &mut skipped_symlinks,
+    )?;
     scan.files.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(scan.files.into_iter().map(|(path, _)| path).collect())
+    skipped_symlinks.sort();
+    Ok(AddScan {
+        files: scan.files.into_iter().map(|(path, _)| path).collect(),
+        skipped_symlinks,
+    })
 }
 
 /// Whether an explicitly named path is excluded by an ignore file.
@@ -183,6 +357,7 @@ fn walk_add(
     tracked: &BTreeSet<String>,
     force: bool,
     scan: &mut WorktreeScan,
+    skipped_symlinks: &mut Vec<String>,
 ) -> Result<(), CoreError> {
     scan.ignore.load_level(root, prefix)?;
     let directory = if prefix.is_empty() {
@@ -201,12 +376,8 @@ fn walk_add(
         let relative = join_relative(prefix, &name);
         let metadata = entry.metadata()?;
         metro_storage::profile::counters::inc(metro_storage::profile::counters::WORKTREE_STATS);
-        if is_reparse_point(&metadata) {
-            if !force && !tracked.contains(&relative) && scan.ignore.is_ignored(&relative, false) {
-                continue;
-            }
-            scan.files
-                .push((relative, WorktreeFile::from_metadata(&metadata)));
+        if is_reparse_point(&metadata) || metadata.file_type().is_symlink() {
+            skipped_symlinks.push(relative);
             continue;
         }
         let file_type = metadata.file_type();
@@ -217,8 +388,8 @@ fn walk_add(
             {
                 continue;
             }
-            walk_add(root, &relative, tracked, force, scan)?;
-        } else if file_type.is_file() || file_type.is_symlink() {
+            walk_add(root, &relative, tracked, force, scan, skipped_symlinks)?;
+        } else if file_type.is_file() {
             if !force && !tracked.contains(&relative) && scan.ignore.is_ignored(&relative, false) {
                 continue;
             }

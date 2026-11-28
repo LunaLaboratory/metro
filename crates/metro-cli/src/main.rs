@@ -5096,7 +5096,17 @@ fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .iter()
         .map(|arg| repo_relative(&repo, arg))
         .collect::<Result<_, _>>()?;
-    let count = repo.add_paths_with_force(&paths, force)?;
+    let report = repo.add_paths_with_report(&paths, force)?;
+    for path in report.skipped_symlinks.iter().take(10) {
+        eprintln!("warning: symlink is not supported and was skipped: {path}");
+    }
+    if report.skipped_symlinks.len() > 10 {
+        eprintln!(
+            "warning: {} more symlinks were skipped",
+            report.skipped_symlinks.len() - 10
+        );
+    }
+    let count = report.staged;
     if global.json {
         println!("{{\"staged\":{count}}}");
     } else if !global.quiet {
