@@ -42,8 +42,8 @@ nightly（任意）: WSL cron / Windows タスク
 7. release バイナリに fault hook がないこと（`check-no-fault.sh`）
 8. decode fuzz 1,000,000 回
 9. performance gate（2,000 files、構造カウンタ込み）
-10. 10 spec strict（v0.1 / v0.2 / extreme / signing / storage / merge / reset / view / package / addon）
-    - `v0.3-remote` は remote / origin CLI の無効化中は実行しない（`METRO_REMOTE=1` で任意実行）
+10. 11 spec strict（v0.1 / v0.2 / extreme / signing / storage / merge / reset / view / remote / package / addon）
+    - `v0.3-remote` は remote CLI 有効化に伴い必須（29 checks）
 11. `v0.3-official`（debug binary + `METRO_OFFICIAL_KEYS` / `METRO_OFFICIAL_ALLOWLIST`）
 12. Headshot-Exam（`verify/headshot.py --root`）
 13. verification selftest（`scripts/verify-selftest.sh`）
@@ -62,10 +62,9 @@ nightly（任意）: WSL cron / Windows タスク
 - 実行環境は WSL2 + ext4 を前提とする。`/mnt/*`（9p）は対象外。
 - ARM64 のビルド確認はリリースゲート（D27）。通常 CI には含めず、RPi4 ネイティブまたは
   `METRO_CROSS=1 sh scripts/ci.sh`（cross gcc 必要）で実行する。手順は `docs/RELEASE.md`。
-- 検証実績（2026-11-21）: WSL Ubuntu 26.04 + Zig `zig cc` で `scripts/ci.sh` が rc=0。
-  10 spec + `v0.3-official`、Headshot-Exam / selftest / deny / audit すべて green。
-  spec の passed 数は strace / root の有無で変わるため固定値にしない。
-  `v0.3-remote` は CLI 無効化中で対象外。
+- 検証実績（2026-11-29）: WSL Ubuntu 26.04 + Zig `zig cc` で `scripts/ci.sh` が rc=0。
+  11 spec（`v0.3-remote` を含む）+ `v0.3-official`、Headshot-Exam / selftest / deny / audit
+  すべて green。spec の passed 数は strace / root の有無で変わるため固定値にしない。
 - nightly の smoke（2,000 files / 1 run）も `nightly-bench.sh` で完走を確認。
 
 ### 依存監査ツールの導入

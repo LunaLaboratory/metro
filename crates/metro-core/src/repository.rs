@@ -699,17 +699,47 @@ impl Repository {
     }
 
     /// Open an external checkout created by `add_branchline`.
+    ///
+    /// The central repository is derived from the checkout location
+    /// (`<central>/.metro/branches/<name>`), not from the stored path. This
+    /// keeps copied repositories self-contained and prevents a copied checkout
+    /// from writing into the repository it was copied from.
     pub fn open_branchline(branch_dir: &Path) -> Result<Self, CoreError> {
         let branch_dir = branch_dir.to_path_buf();
         let config =
             BranchlineConfig::read(&branch_dir)?.ok_or_else(|| CoreError::NotInitialized)?;
-        let metro_dir = PathBuf::from(&config.repo);
-        let central_root = metro_dir
+        let expected_metro = branch_dir.join("..").join("..");
+        let expected_metro = fs::canonicalize(&expected_metro).unwrap_or(expected_metro);
+        let configured = PathBuf::from(&config.repo);
+        let configured = if configured.is_absolute() {
+            configured
+        } else {
+            branch_dir.join(configured)
+        };
+        let configured = fs::canonicalize(&configured).unwrap_or(configured);
+        if configured != expected_metro {
+            return Err(CoreError::Config(format!(
+                "branchline {} points to {} instead of {}; refusing to use it",
+                branch_dir.display(),
+                configured.display(),
+                expected_metro.display()
+            )));
+        }
+        let central_root = expected_metro
             .parent()
             .ok_or_else(|| CoreError::Config("branchline repo path has no parent".to_owned()))?;
+        let central = Repository::open(central_root)?;
+        if let Some(expected) = &config.central_id {
+            if central.central_line_id().to_hex() != *expected {
+                return Err(CoreError::Config(format!(
+                    "branchline {} belongs to a different repository; refusing to write to {}",
+                    branch_dir.display(),
+                    central_root.display()
+                )));
+            }
+        }
         let line_id = LineId::from_hex(&config.line_id).map_err(|_| CoreError::InvalidLineId)?;
-        let repo = Repository::open(central_root)?.select_line(line_id)?;
-        Ok(repo.with_root(branch_dir))
+        Ok(central.select_line(line_id)?.with_root(branch_dir))
     }
 
     /// Create an external checkout for a new line under `.metro/branches/<name>`.
@@ -734,9 +764,10 @@ impl Repository {
             let branch_dir = self.metro_dir.join("branches").join(name);
             fs::create_dir_all(&branch_dir)?;
             let config = BranchlineConfig {
-                repo: self.metro_dir.display().to_string(),
+                repo: "../..".to_owned(),
                 line_id: meta.id.clone(),
                 name: name.to_owned(),
+                central_id: Some(self.central_line_id().to_hex()),
             };
             config.write(&branch_dir)?;
 
@@ -794,9 +825,21 @@ impl Repository {
     }
 
     pub fn list_branchlines(&self) -> Result<Vec<BranchlineEntry>, CoreError> {
-        Ok(Branchlines::read(&self.metro_dir)?
+        let registry = Branchlines::read(&self.metro_dir)?;
+        Ok(registry
             .branches
             .into_values()
+            .map(|mut entry| {
+                // The registry stores a path for display only. Derive it from
+                // the central repository so a copied repo lists its own copy.
+                entry.path = self
+                    .metro_dir
+                    .join("branches")
+                    .join(&entry.name)
+                    .display()
+                    .to_string();
+                entry
+            })
             .collect())
     }
 
@@ -813,14 +856,14 @@ impl Repository {
         let line_id = LineId::from_hex(&entry.line_id).map_err(|_| CoreError::InvalidLineId)?;
         let _line_lock = self.vrw.lock(Scope::Line(line_id))?;
 
-        let expected = self.metro_dir.join("branches").join(name);
-        let branch_dir = PathBuf::from(&entry.path);
+        let branches_root = self.metro_dir.join("branches");
+        let branch_dir = branches_root.join(name);
         if branch_dir.exists() {
+            let canonical_root = fs::canonicalize(&branches_root)?;
             let canonical = fs::canonicalize(&branch_dir)?;
-            let expected_canonical = fs::canonicalize(&expected).unwrap_or(expected.clone());
-            if canonical != expected_canonical {
+            if canonical == canonical_root || !canonical.starts_with(&canonical_root) {
                 return Err(CoreError::Config(format!(
-                    "branchline {name} points outside .metro/branches; refusing to delete {}",
+                    "branchline {name} resolves outside .metro/branches; refusing to delete {}",
                     canonical.display()
                 )));
             }
@@ -3218,7 +3261,19 @@ impl Repository {
         revision: &str,
         force: bool,
     ) -> Result<(), CoreError> {
-        self.recover_locked(tx)?;
+        match self.recover_locked(tx) {
+            Ok(()) => {}
+            Err(CoreError::RebaseRequired(_)) if force => {
+                // `checkout --force` discards staged changes. A ref moved by an
+                // external push leaves the index based on the old head; rebuild
+                // it from the current ref instead of refusing until the user
+                // runs `fsck --rebuild-index`.
+                let ref_state = self.ref_state()?;
+                let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
+                self.write_index_file_tx(tx, &rebuilt, &self.index_path())?;
+            }
+            Err(error) => return Err(error),
+        }
         let index_start = profile::stamp();
         let target = self.resolve_revision(revision)?;
         let (target_entries, target_mounts) = match self.store.read(target)? {
@@ -7681,7 +7736,34 @@ mod tests {
     }
 
     #[test]
-    fn remove_branchline_refuses_a_path_outside_branches() {
+    fn copied_repository_branchline_writes_to_the_copy() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let entry = repo.add_branchline("feat", None).unwrap();
+        let feat_id = LineId::from_hex(&entry.line_id).unwrap();
+        let before = repo.line_head(feat_id).unwrap();
+
+        let copy = TestDir::new();
+        copy_dir_all(&dir.0, &copy.0).unwrap();
+        let copy_repo = Repository::open(&copy.0).unwrap();
+        let copy_branch_dir = copy.0.join(".metro").join("branches").join("feat");
+        let branch = Repository::open_branchline(&copy_branch_dir).unwrap();
+        fs::write(copy_branch_dir.join("b.txt"), b"copy\n").unwrap();
+        branch.add_paths(&["b.txt".to_owned()]).unwrap();
+        let new_head = branch.commit("copy").unwrap();
+
+        // The copy advances its own line; the original is untouched.
+        assert_eq!(copy_repo.line_head(feat_id).unwrap(), new_head);
+        assert_eq!(repo.line_head(feat_id).unwrap(), before);
+        assert!(!dir.0.join(".metro/branches/feat/b.txt").exists());
+        assert!(repo.fsck_all_lines().unwrap().ok());
+        assert!(copy_repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn remove_branchline_ignores_a_stale_registry_path() {
         let dir = TestDir::new();
         let repo = init(&dir);
         write(&dir, "a.txt", "one\n");
@@ -7699,9 +7781,11 @@ mod tests {
             },
         );
         registry.write(repo.metro_dir()).unwrap();
-        let error = repo.remove_branchline("evil", true).unwrap_err();
-        assert!(format!("{error}").contains("outside .metro/branches"));
+
+        // The stored path is display-only; removal never follows it.
+        repo.remove_branchline("evil", true).unwrap();
         assert!(outside.join("keep.txt").is_file());
+        assert!(repo.list_branchlines().unwrap().is_empty());
     }
 
     #[test]
@@ -8151,6 +8235,28 @@ mod tests {
             "inside\n"
         );
         assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn checkout_force_discards_a_stale_index_after_external_push() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        let second = external_commit(&repo, first, &[("a.txt", "two\n")], "external");
+
+        // The index still points at `first`; plain checkout refuses.
+        assert!(matches!(
+            repo.checkout("HEAD"),
+            Err(CoreError::RebaseRequired(_))
+        ));
+        repo.checkout_force("HEAD").unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "two\n");
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty(), "{:?}", status.staged);
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+        assert!(status.untracked.is_empty(), "{:?}", status.untracked);
+        assert_eq!(repo.read_index().unwrap().head, second);
     }
 
     #[test]

@@ -32,9 +32,9 @@ const EXIT_RETRYABLE: u8 = 4;
 
 /// Remote / origin commands are disabled until an origin is actually used.
 /// The implementation and its tests remain; only the CLI entry points are off.
-const REMOTE_CLI_ENABLED: bool = false;
+const REMOTE_CLI_ENABLED: bool = true;
 
-// Remote / origin commands are omitted from usage while REMOTE_CLI_ENABLED is false.
+// Remote / origin commands are listed in usage when REMOTE_CLI_ENABLED is true.
 const USAGE: &str = "\
 usage: metro [options] <command> [args]
 
@@ -105,7 +105,13 @@ commands:
   official allowlist [--json]
   official verify <file.maps> [--json]
   official revoke <key_id> [--reason <text>] [--json]
-  migrate [--check] [--json]";
+  migrate [--check] [--json]
+  remote add <name> <url> | remote list
+  fetch [<remote>] [<line>]
+  push [<remote>] [<line>]
+  pull [<remote>] [<line>]
+  clone <url> <dir> [--line <name>]
+  serve --stdio <repo>";
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();

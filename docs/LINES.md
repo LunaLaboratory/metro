@@ -130,7 +130,8 @@ branchline 自体は central の tree に入らない。`branchlines.jsonc` で�
 1. `<branchline_root>/central/<name>/` を作成する。
 2. central の head tree を full checkout する。
 3. `.metro_branchline` を作成する。
-   - `repo = central/.metro`
+   - `repo = "../.."`（branchline から central `.metro` への相対パス）
+   - `central_id`（central repo の line id。移動・コピー時の照合）
    - `line_id`
    - `index`
    - `general.jsonc`（ローカル上書き）

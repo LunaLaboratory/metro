@@ -15,9 +15,15 @@ pub const BRANCHLINES_FILE: &str = "branchlines.toml";
 /// names the line this external checkout belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchlineConfig {
+    /// Path to the central `.metro`. New configs store this relative to the
+    /// branchline directory (`../..`) so a copied repository keeps working.
     pub repo: String,
     pub line_id: String,
     pub name: String,
+    /// Identity of the central repository (its central line id). Missing in
+    /// configs written before this field was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub central_id: Option<String>,
 }
 
 impl BranchlineConfig {

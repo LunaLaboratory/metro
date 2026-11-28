@@ -948,6 +948,10 @@ pub fn clone_into(
     let repo = Repository::init(target, "metro", "metro@localhost")?;
     let report = fetch_into(&repo, remote, line, reader, writer)?;
     repo.write_current_head(report.head, report.generation.max(1))?;
+    // The fresh repository's index is still based on the unborn head. Point it
+    // at the fetched commit before checking out, otherwise checkout refuses an
+    // index that predates the ref.
+    repo.rebuild_index_from_head()?;
     repo.checkout_force("HEAD")?;
     Ok((repo, report))
 }

@@ -110,8 +110,8 @@ if [ "${METRO_CROSS:-0}" = "1" ]; then
 fi
 
 step "verification specs"
-# v0.3-remote is paused while the remote/origin CLI is disabled
-# (REMOTE_CLI_ENABLED = false in metro-cli). Re-enable both together.
+# Remote is enabled in the CLI (REMOTE_CLI_ENABLED = true), so its spec runs
+# with the other v0.3 specs.
 VERIFY_ROOT=${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}}/verify-ci
 rm -rf "$VERIFY_ROOT"
 mkdir -p "$VERIFY_ROOT"
@@ -129,6 +129,7 @@ for spec in \
     v0.3-merge \
     v0.3-reset \
     v0.3-view \
+    v0.3-remote \
     v0.3-package \
     v0.3-addon
 do
@@ -140,11 +141,6 @@ step "official trust spec (debug override)"
 cargo build --locked -p metro-cli
 METRO_BIN="${CARGO_TARGET_DIR:-target}/debug/metro" VERIFY_STRICT=1 VERIFY_REQUIRE_L4=0 \
     sh scripts/verify.sh v0.3-official "$VERIFY_ROOT/verify-v0.3-official"
-
-if [ "${METRO_REMOTE:-0}" = "1" ]; then
-    step "remote spec (opt-in)"
-    VERIFY_STRICT=1 sh scripts/verify.sh v0.3-remote "$VERIFY_ROOT/verify-v0.3-remote"
-fi
 
 step "Headshot-Exam"
 python3 verify/headshot.py --self-test

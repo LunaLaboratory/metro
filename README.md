@@ -102,7 +102,7 @@ v0.1 の規範:
 - ストレージ: chunking（閾値は repo 単位） / pack / `gc --pack|--prune-packed|--compact` / 到達可能性 GC
 - 署名: `key generate|list|trust|revoke` / `verify` / commit v2 / owners / policy / audit hash chain
 - 協調: `merge`（3-way、`--abort`） / view（sparse） / pin（GC root）
-- remote: ライブラリ実装済み（SSH / `file://`、fetch / push / pull / clone）。CLI は `REMOTE_CLI_ENABLED = false` の間は利用者向けには未提供
+- remote: `remote add|list` / `fetch` / `push` / `pull` / `clone` / `serve`（SSH / `file://`、署名必須・fast-forward のみ）
 - addon / package: `.maps` の build / install / verify / grant / apply / run、official trust、MetroAPI v2
 - durability: `critical`（既定） / `unsafe`（fsync のみ省略。gc / pack / prune は critical 固定）
 - ignore: `.gitignore` / `.metroignore`（各ディレクトリ、`add --force`、`status` は ignored untracked を非表示）
