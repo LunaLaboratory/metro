@@ -51,9 +51,9 @@
 
 ### 2026-11-26 現在地（v0.3.0）
 
-- v0.1.x / v0.2 / v0.3 の機能実装は完了。`metro 0.3.5` の配布物を
-  `release/metro/v0.3.5/` に作成した（ARM64 同梱）。0.3.4 で P0-1〜P0-5、
-  0.3.5 で P1-1 / P1-2 / P1-5 / P1-7 を修正した。
+- v0.1.x / v0.2 / v0.3 の機能実装は完了。`metro 0.3.6` の配布物を
+  `release/metro/v0.3.6/` に作成した（ARM64 同梱）。0.3.4 で P0、
+  0.3.5 で P1-1/2/5/7、0.3.6 で P1-3/6 を反映した。
 - 2026-11-21 レビューの M-1〜M-27、O-1（push 側 lock）、`metro index rebase` まで対応済み。
 - 2026-11-29: 実用性レビューの P0-1〜P0-5 に対応（未リリース）。
   ignore / `.git` 除外、symlink skip、Windows case-only rename、
@@ -433,7 +433,7 @@ v0.2.0 line 基本
 | 100k durability 比較（WSL / NTFS） | 完了 | WSL 3 反復、NTFS 3 反復 interleaved |
 | unsafe × 電源断 VM | 完了（危険性を確認） | 10 ラウンド、critical baseline 10/10、unsafe HEAD 0/10 |
 | 壊れた HEAD の復旧 | 実装済み（未リリース） | `recover --list` / `--to` / `fsck --prune-corrupt` |
-| 配布（x86_64 / ARM64） | 0.3.5 まで完了 | `v0-3-5.tar.gz`、glibc 2.17、ARM64 は cross-build + RPi4 smoke 済み |
+| 配布（x86_64 / ARM64） | 0.3.6 まで完了 | `v0-3-6.tar.gz`、glibc 2.17、ARM64 は cross-build + RPi4 smoke 済み |
 | 公式サイト公開 | **package 配信開始（2026-11-28）** | `https://nekomakura.space/metro`、0.3.3 公開（クライアント URL も新ホスト）。addon index の 4 未決は残る |
 | v1.0 format freeze | 未着手 | 前提タスクが残る |
 
@@ -452,6 +452,7 @@ v0.2.0 line 基本
      Official 信頼は `nekomakura.space` の `/metro` 配下に限定。公開済み、RPi4 smoke 済み
    - **0.3.4（2026-11-29）**: 実用性 P0-1〜P0-5。公開済み
    - **0.3.5（2026-11-29）**: P1-1 / P1-2 / P1-5 / P1-7。公開済み
+   - **0.3.6（2026-11-29）**: official key、addon fetch --fetch、D34（非暗号化 / 非 sandbox）。公開済み
 
 **P1: v0.4（協調・自動化）**
 

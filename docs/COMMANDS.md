@@ -384,11 +384,12 @@ metro addon cache reflash <name[@version|@latest]> [--json]
   `name` だけならその addon の全 cache entry を削除する。
 - `addon cache prune` は `last_used_ns` → `cached_ns` → digest の順で LRU 削除する。
   既定上限は 256 MiB。
-- `addon cache reflash` は device cache (`global index` / `addons/<name>/index.json`) から
-  `name@version` を解決し、archive URL と checksum を確定する。この build では HTTP fetch を
-  無効化しており、`network addon fetch is disabled ...` を出して終了コード 1 になる。
-  index の解決・checksum 検証・cache 置換の配線は `metro-core::addon_index` に実装済みで、
-  fixture fetcher による検証と、実 fetcher 接続時の成功経路は用意している。
+- `addon cache reflash <name[@version|@latest]>` は device cache
+  (`global index` / `addons/<name>/index.json`) から archive URL と checksum を確定する。
+  既定は cache-only で、fetch は行わない。
+- `addon cache reflash --fetch` は公式 site から per-addon index を取得して cache に保存し、
+  archive を HTTPS で取得する。timeout 30s、redirect なし、64 MiB 上限。
+  取得 bytes は index の BLAKE3 と照合してから通常の検証に進む。
 - `addon run <name>` は installed を優先し、無ければ cache を解決する。
   `name@version` の exact 指定、`name@latest` の latest 指定に対応する。
   cache entry は実行前に digest / 署名 / trust / revoke / compat / 依存を再検証する。

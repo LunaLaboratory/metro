@@ -3,8 +3,9 @@
 - 版: 1.1
 
 - 状態: **実装済み（仕様 2026-11-19 / 現状 2026-11-29）**。
-  ただし `OFFICIAL_KEYS` は空で、official native addon は鍵が投入されるまで fail closed。
-  `addon cache reflash` のネットワーク fetch も `DisabledFetcher` で無効。
+  project official key `59ccea9c60e3811d` を builtin に投入済み（0.3.6）。
+  private key は repo 外（`.local/secrets/`）に置き、公開鍵だけを同梱する。
+  addon fetch は `addon cache reflash --fetch` で有効。既定は cache-only。
 - 関連: `VRW.md` §8、`ADDON-V2.md`、`DECISIONS.md` D31
 - 目的: official native addon の鍵・digest allowlist・更新・失効を固定する。
 
@@ -54,6 +55,7 @@ pub const OFFICIAL_KEYS: &[OfficialKey] = &[ ... ];
 
 ### 2.2 テスト用 override
 
+- 0.3.6 の builtin key set は project key 1 本。official allowlist は addon 公開時に追記する。
 - `METRO_OFFICIAL_KEYS` は **debug/test build のみ**許可する。
 - release build では無視する（または存在すれば起動エラー）。
 - これによりテスト fixture で official key を差し替えられる。

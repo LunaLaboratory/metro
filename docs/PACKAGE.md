@@ -504,9 +504,10 @@ reflash は「device の公式 index cache を読み、archive を取得し、�
   `nekomakura.space` の `/metro` 配下のみ。旧 `metro.nekomakura.space` も可）。
 - 取得した bytes は index の `blake3:` checksum と照合する。その後は通常の
   `addon cache load` と同じく署名・trust・digest・compat を検証して cache に入れる。
-- この build の `DisabledFetcher` は常に失敗するため、CLI は解決結果を添えて
-  `network addon fetch is disabled ...` を出し、終了コード 1 を返す。
-  index 解決と checksum 検証は fixture fetcher でテストする。
+- 既定は cache-only で、`DisabledFetcher` が失敗する。`addon cache reflash --fetch` は
+  `HttpFetcher` で per-addon index と archive を HTTPS 取得する（timeout 30s、
+  redirect なし、64 MiB 上限、`authorize_url` で host を制限）。
+  index は parse 後に device cache へ atomic write する。
 - 実 HTTP を有効化するときは `AddonFetcher` の実装だけを差し替える。
   呼び出し側の schema・cache 形式・検証順序は変えない。
 

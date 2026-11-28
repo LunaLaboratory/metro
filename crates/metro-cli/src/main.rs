@@ -12,7 +12,8 @@ use metro_core::addon_api::AddonApi;
 use metro_core::addon_apply::{self, ApplyContext};
 use metro_core::addon_grant::{self, Capability, GrantIdentity, GrantState, GrantStore};
 use metro_core::addon_index::{
-    device_official_cache_dir, fetch_reflash, plan_reflash_in, DisabledFetcher, FetchedAddon,
+    device_official_cache_dir, fetch_addon_index_in, fetch_reflash, plan_reflash_in, split_target,
+    DisabledFetcher, FetchedAddon, HttpFetcher,
 };
 use metro_core::official::{official_allowlist, official_keys, verify_official, OfficialStatus};
 use metro_core::remote::{self, RemoteTarget, Remotes};
@@ -100,7 +101,7 @@ commands:
   addon remove <name> [--force]
   addon run <name> [-- <args>...]
   addon cache list | load <file> | unload <name[@version]|digest> | prune [--max-mib N] | clear
-  addon cache reflash <name[@version|@latest]>
+  addon cache reflash [--fetch] <name[@version|@latest]>
   official list [--json]
   official allowlist [--json]
   official verify <file.maps> [--json]
@@ -2233,12 +2234,28 @@ fn cmd_addon_cache_clear(global: &Global, args: &[String]) -> Result<u8, CliErro
     Ok(EXIT_OK)
 }
 
+fn index_cli_error(error: metro_core::addon_index::IndexError) -> CliError {
+    CliError::Core(CoreError::Config(error.to_string()))
+}
+
+fn write_cache_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), CliError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(CoreError::from)?;
+    }
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, bytes).map_err(CoreError::from)?;
+    std::fs::rename(&temp, path).map_err(CoreError::from)?;
+    Ok(())
+}
+
 fn cmd_addon_cache_reflash(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut target: Option<String> = None;
     let mut json = global.json;
+    let mut fetch = false;
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            "--fetch" => fetch = true,
             value if value.starts_with('-') => {
                 return Err(usage(format!(
                     "unknown addon cache reflash option: {value}"
@@ -2254,34 +2271,66 @@ fn cmd_addon_cache_reflash(global: &Global, args: &[String]) -> Result<u8, CliEr
     }
     let target = target.ok_or_else(|| usage("addon cache reflash <name[@version|@latest]>"))?;
     let repo = global.open()?;
-    let resolved = device_official_cache_dir().and_then(|dir| plan_reflash_in(&dir, &target));
+    let cache_dir = device_official_cache_dir().map_err(index_cli_error)?;
+    let http = HttpFetcher::default();
+    let resolved = if fetch {
+        let (name, _) = split_target(&target).map_err(index_cli_error)?;
+        let fetched = fetch_addon_index_in(&cache_dir, &name, &http).map_err(index_cli_error)?;
+        write_cache_file(&fetched.path, &fetched.bytes)?;
+        plan_reflash_in(&cache_dir, &target)
+    } else {
+        plan_reflash_in(&cache_dir, &target)
+    };
     let (status, message, plan) = match resolved {
-        Ok(plan) => match fetch_reflash(&DisabledFetcher, plan.clone()) {
-            Ok(fetched) => {
-                let cached = store_fetched_addon(&repo, fetched)?;
-                (
-                    "cached",
-                    format!(
-                        "cached {} {} from {} ({})",
-                        cached.entry.name, cached.entry.version, plan.url, plan.index_path.display()
-                    ),
+        Ok(plan) => {
+            let fetcher: &dyn metro_core::addon_index::AddonFetcher =
+                if fetch { &http } else { &DisabledFetcher };
+            match fetch_reflash(fetcher, plan.clone()) {
+                Ok(fetched) => {
+                    let cached = store_fetched_addon(&repo, fetched)?;
+                    (
+                        "cached",
+                        format!(
+                            "cached {} {} from {} ({})",
+                            cached.entry.name,
+                            cached.entry.version,
+                            plan.url,
+                            plan.index_path.display()
+                        ),
+                        Some(plan),
+                    )
+                }
+                Err(error) => (
+                    if fetch {
+                        "fetch-failed"
+                    } else {
+                        "network-disabled"
+                    },
+                    if fetch {
+                        format!("addon fetch failed: {error}")
+                    } else {
+                        format!(
+                            "network addon fetch is disabled (use --fetch): {error}; resolved {}@{} from {}",
+                            plan.name,
+                            plan.version,
+                            plan.index_path.display()
+                        )
+                    },
                     Some(plan),
-                )
-            }
-            Err(error) => (
-                "network-disabled",
-                format!(
-                    "network addon fetch is disabled in this build: {error}; resolved {}@{} from {}",
-                    plan.name,
-                    plan.version,
-                    plan.index_path.display()
                 ),
-                Some(plan),
-            ),
-        },
+            }
+        }
         Err(error) => (
-            "network-disabled",
-            format!("network addon fetch is disabled in this build: {error}"),
+            if fetch {
+                "fetch-failed"
+            } else {
+                "network-disabled"
+            },
+            if fetch {
+                format!("addon fetch failed: {error}")
+            } else {
+                format!("network addon fetch is disabled (use --fetch): {error}")
+            },
             None,
         ),
     };

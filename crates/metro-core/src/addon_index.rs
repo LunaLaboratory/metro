@@ -1,11 +1,12 @@
 //! Official addon index and reflash plumbing (D23 P3/P4).
 //!
-//! Network access is intentionally stubbed in this build. URL building,
-//! index parsing, checksum validation and host policy are implemented now so
-//! `reflash` can be wired to a fetcher later without changing the schema.
+//! URL building, index parsing, checksum validation, host policy and the HTTP
+//! fetcher are implemented. `addon cache reflash --fetch` uses the network;
+//! the default stays cache-only.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use metro_package::manifest::validate_name;
 use semver::{Version, VersionReq};
@@ -356,16 +357,56 @@ pub trait AddonFetcher {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, IndexError>;
 }
 
-/// Network-disabled fetcher used until the real HTTP client lands.
+/// Network-disabled fetcher used by the default cache-only reflash path.
 #[derive(Clone, Debug, Default)]
 pub struct DisabledFetcher;
 
 impl AddonFetcher for DisabledFetcher {
     fn fetch(&self, _url: &str) -> Result<Vec<u8>, IndexError> {
         Err(IndexError::Fetch(
-            "not implemented yet: network addon fetch (planned); current build stops here; cached index is used"
-                .to_owned(),
+            "network addon fetch is disabled (use `addon cache reflash --fetch`)".to_owned(),
         ))
+    }
+}
+
+/// Maximum archive / index size accepted from the network.
+pub const MAX_FETCH_BYTES: u64 = 64 * 1024 * 1024;
+
+/// HTTPS fetcher with a strict timeout, no redirects and a body size limit.
+#[derive(Clone, Debug)]
+pub struct HttpFetcher {
+    pub timeout: Duration,
+    pub max_bytes: u64,
+}
+
+impl Default for HttpFetcher {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(30),
+            max_bytes: MAX_FETCH_BYTES,
+        }
+    }
+}
+
+impl AddonFetcher for HttpFetcher {
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, IndexError> {
+        // Reject http://, userinfo, non-443 ports and unknown hosts.
+        let _ = authorize_url(url, false)?;
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(self.timeout))
+            .max_redirects(0)
+            .build()
+            .into();
+        let mut response = agent
+            .get(url)
+            .call()
+            .map_err(|error| IndexError::Fetch(format!("{url}: {error}")))?;
+        response
+            .body_mut()
+            .with_config()
+            .limit(self.max_bytes)
+            .read_to_vec()
+            .map_err(|error| IndexError::Fetch(format!("{url}: {error}")))
     }
 }
 
@@ -397,6 +438,40 @@ pub fn addon_index_cache_path(name: &str) -> Result<PathBuf, IndexError> {
         .join("addons")
         .join(name)
         .join("index.json"))
+}
+
+/// A fetched per-addon index, validated before the caller writes it.
+pub struct FetchedAddonIndex {
+    pub name: String,
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+/// Fetch a per-addon index from the official site and validate it.
+///
+/// The caller (CLI) owns the device-cache write; `metro-core` stays read-only
+/// for V4. The index is fully parsed before it is returned, so a malformed or
+/// wrong-name response never reaches the cache.
+pub fn fetch_addon_index_in(
+    cache_dir: &Path,
+    name: &str,
+    fetcher: &impl AddonFetcher,
+) -> Result<FetchedAddonIndex, IndexError> {
+    validate_name(name).map_err(|error| invalid(error.to_string()))?;
+    let url = official_addon_index_url(name)?;
+    let bytes = fetcher.fetch(&url)?;
+    let index = AddonIndex::parse(&bytes)?;
+    if index.addon != name {
+        return Err(invalid(format!(
+            "{url}: index is for {} but {name} was requested",
+            index.addon
+        )));
+    }
+    Ok(FetchedAddonIndex {
+        name: name.to_owned(),
+        path: cache_dir.join("addons").join(name).join("index.json"),
+        bytes,
+    })
 }
 
 /// A resolved reflash request: `name[@version|@latest]` against the cached index.
@@ -446,7 +521,7 @@ pub fn plan_reflash_in(cache_dir: &Path, target: &str) -> Result<ReflashPlan, In
     let index_path = cache_dir.join("addons").join(&name).join("index.json");
     let addon_bytes = read_index(&index_path)?.ok_or_else(|| {
         invalid(format!(
-            "cached addon index is missing: {}; network fetch is disabled in this build",
+            "cached addon index is missing: {}; run `addon cache reflash --fetch`",
             index_path.display()
         ))
     })?;
@@ -464,9 +539,10 @@ pub fn plan_reflash_in(cache_dir: &Path, target: &str) -> Result<ReflashPlan, In
             match read_index(&global_path)? {
                 Some(bytes) => {
                     let global = GlobalIndex::parse(&bytes)?;
-                    global.latest(&name).map(str::to_owned).ok_or_else(|| {
-                        invalid(format!("{name} is missing from the cached global index"))
-                    })?
+                    global
+                        .latest(&name)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| addon.latest.clone())
                 }
                 None => addon.latest.clone(),
             }
@@ -498,7 +574,7 @@ pub struct FetchedAddon {
 }
 
 /// Fetch the archive behind a plan and verify it against the cached checksum.
-pub fn fetch_reflash<F: AddonFetcher>(
+pub fn fetch_reflash<F: AddonFetcher + ?Sized>(
     fetcher: &F,
     plan: ReflashPlan,
 ) -> Result<FetchedAddon, IndexError> {
@@ -618,11 +694,9 @@ mod tests {
     }
 
     #[test]
-    fn disabled_fetcher_reports_not_implemented() {
+    fn disabled_fetcher_reports_the_offline_path() {
         let error = DisabledFetcher.fetch("https://example.com").unwrap_err();
-        assert!(
-            matches!(error, IndexError::Fetch(message) if message.contains("not implemented yet"))
-        );
+        assert!(matches!(error, IndexError::Fetch(message) if message.contains("--fetch")));
     }
 
     #[test]
@@ -643,6 +717,39 @@ mod tests {
         assert!(split_target("../demo").is_err());
         assert!(split_target("demo@1.2").is_err());
         assert!(split_target("demo@..").is_err());
+    }
+
+    #[test]
+    fn http_fetcher_rejects_non_https_and_unknown_hosts() {
+        let fetcher = HttpFetcher::default();
+        assert!(matches!(
+            fetcher.fetch("http://nekomakura.space/metro/v1/addon/index"),
+            Err(IndexError::Invalid(_))
+        ));
+        assert!(matches!(
+            fetcher.fetch("https://nekomakura.space/terra/v1/addon/index"),
+            Err(IndexError::HostNotApproved(_))
+        ));
+    }
+
+    #[test]
+    fn fetch_addon_index_validates_before_returning_bytes() {
+        let cache = temp_cache_dir("fetch-index");
+        let body = br#"{"schema":1,"addon":"demo","latest":"1.2.3","versions":{"1.2.3":{"file":"demo_v1-2-3.maps","checksum":"blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","api":1}}}"#;
+        let fetcher = FixtureFetcher {
+            url: official_addon_index_url("demo").unwrap(),
+            body: body.to_vec(),
+        };
+        let fetched = fetch_addon_index_in(&cache, "demo", &fetcher).unwrap();
+        assert_eq!(fetched.name, "demo");
+        assert!(fetched.path.ends_with("addons/demo/index.json"));
+        assert_eq!(fetched.bytes, body);
+
+        let wrong = FixtureFetcher {
+            url: official_addon_index_url("demo").unwrap(),
+            body: br#"{"schema":1,"addon":"other","latest":"1.2.3","versions":{"1.2.3":{"file":"other_v1-2-3.maps","checksum":"blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","api":1}}}"#.to_vec(),
+        };
+        assert!(fetch_addon_index_in(&cache, "demo", &wrong).is_err());
     }
 
     struct FixtureFetcher {
@@ -727,7 +834,7 @@ mod tests {
         let cache = temp_cache_dir("missing");
         let error = plan_reflash_in(&cache, "demo").unwrap_err();
         assert!(
-            matches!(error, IndexError::Invalid(message) if message.contains("network fetch is disabled"))
+            matches!(error, IndexError::Invalid(message) if message.contains("addon cache reflash --fetch"))
         );
         std::fs::remove_dir_all(&cache).unwrap();
     }

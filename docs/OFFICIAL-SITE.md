@@ -1,6 +1,6 @@
 # nekomakura.space/metro 公式サイト構成（実装引継ぎ）
 
-- 版: 1.8
+- 版: 1.9
 - 状態: **起案（2026-11-22）**。package 配信は稼働中（2026-11-28）。addon の配信・公開運用は未決
 - 目的: `https://nekomakura.space/metro` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 旧ホスト: `https://metro.nekomakura.space`（301 で新 URL へ）
@@ -13,7 +13,7 @@
 - `https://nekomakura.space/metro` は **公式 addon index と `.maps` archive の読み取り専用配信元**。
 - クライアント側で **URL・JSON schema・checksum 形式・host 制約** は固定済み。サイト側はこの契約に合わせる。
 - サイト側で未決なのは **配信基盤（Cloudflare Tunnel / Pages / R2 など）、TLS、公開手順、保持・失効運用**。
-- 現在のビルドは HTTP 取得が `DisabledFetcher` で無効。サイトを作っても、fetcher 実装までは `addon cache reflash` は失敗する（設計どおり）。
+- `addon cache reflash --fetch` は `HttpFetcher` で HTTPS 取得する（timeout 30s、redirect なし、64 MiB 上限）。既定は cache-only。
 - したがって本作業の成果物は「サイトの実体」と「index 生成・公開手順」であり、クライアントの URL 契約は変更しない。
 
 ### 1.1 実装担当の成果物
@@ -273,7 +273,7 @@ www/
   - checksum 不一致の拒否
   - `http://` / port 443 以外 / userinfo / 別 host の拒否
   - 404 を「取得失敗」として扱う
-- 現 build では `DisabledFetcher` のため、実 HTTP のテストは行わない。
+- 既定の cache-only 経路は `DisabledFetcher`、`--fetch` は `HttpFetcher` を使う。
 
 ---
 
@@ -705,3 +705,19 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
   `metro 0.3.5`、ignore skip、init/add/commit/status/fsck、`recover --list`、
   `--line feat` の表示、`fsck --prune-corrupt --dry-run` 成功。SHA256 一致。
 - 2026-11-29: v1.8 §18 に 0.3.5 の公開情報を追記。
+
+## 19. 0.3.6 の公開（v1.9 / 2026-11-29）
+
+0.3.6 を公開した。クライアント定数は変更していない。
+
+- `/metro/v1/package/index`: `latest` 0.3.6、`file` `v0-3-6.tar.gz`、
+  `checksum` `blake3:a7ecf25702c9faaafd5b800543fb5c113817b97a1232282107c088182eae7d12`。
+- `/metro/v1/package/v0-3-6.tar.gz`: 9,573,643 bytes、3 エントリ。
+  0.3.2〜0.3.5 も `versions` に残る。
+- official project key `59ccea9c60e3811d` を builtin に投入。
+- `addon cache reflash --fetch` は `HttpFetcher`（HTTPS、timeout 30s、redirect なし、
+  64 MiB 上限）を使う。site の addon index はまだ空で、未公開 addon は 404。
+- RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar の aarch64 を smoke。
+  `metro 0.3.6`、official key、HTTPS fetch 404、ignore、recover 時刻、line 表示、
+  init/add/commit/status/fsck、prune dry-run 成功。SHA256 一致。
+- 2026-11-29: v1.9 §19 に 0.3.6 の公開情報を追記。

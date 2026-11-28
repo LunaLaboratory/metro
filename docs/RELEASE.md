@@ -258,6 +258,26 @@ b3sum v0-3-0.tar.gz
 - 契約: `OFFICIAL-SITE.md` §13（v1.4）で `linux-aarch64/metro` を追加。
 - 詳細: `docs/V0.3-RELEASE.md` の 0.3.1 節。
 
+## 0.3.6 リリース記録（2026-11-29）
+
+- 版: `0.3.6`（P1-3 / P1-6。0.3.5 の成果物・tag は変更しない）。
+- tag: `releases/metro/v0.3.6`。
+- 成果物: `release/metro/v0.3.6/v0-3-6.tar.gz`（9,671,345 bytes）
+  - `windows-x86_64/metro.exe` 8,355,840 bytes
+  - `linux-x86_64/metro` 8,128,712 bytes / glibc 2.17 / 0755
+  - `linux-aarch64/metro` 6,621,216 bytes / glibc 2.17 / 0755
+  - BLAKE3 `831f5bc120f433fe417175c2d180d8390bc0a74c0d5dd9a2bcb043be27659094`
+  - SHA256 `c12606e45bed24bb24f9b931b257741f968503c5a5711c0eabca899ff2441252`
+- 内容: official project key、`addon cache reflash --fetch`（ureq/rustls）、
+  D34（非暗号化 / 非 sandbox）とサイト表記。
+- 確認: Windows / Linux の `--version` は `metro 0.3.6`。Windows file:// clone、
+  Linux init/add/commit/status/fsck、`official list`、HTTPS fetch 404。
+  WSL full CI（11 spec、remote 29/29）green。
+- 公開: `https://nekomakura.space/metro/v1/package/v0-3-6.tar.gz`。index `latest` 0.3.6、
+  checksum `blake3:a7ecf25702c9faaafd5b800543fb5c113817b97a1232282107c088182eae7d12`。
+- aarch64: RPi4（<rpi-host>）で公開 tar を smoke。official key、HTTPS 404、
+  ignore、recover 時刻、line 表示、init/add/commit/status/fsck 成功。SHA256 一致。
+
 ## 0.3.5 リリース記録（2026-11-29）
 
 - 版: `0.3.5`（P1 修正。0.3.4 の成果物・tag は変更しない）。

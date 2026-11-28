@@ -404,6 +404,21 @@
     worktree → 境界チェックの順。境界チェックには負例テストを置く。
 - 詳細: `docs/VRW.md` §3–§11 / `docs/VRW-API.md`。
 
+### D34. encryption at rest / addon sandbox（決定済み 2026-11-29）
+
+- 背景: サイトの "Secure storage" が暗号化を連想させ、addon capability が
+  OS sandbox と誤解されていた。
+- **決定**:
+  - v0.3.x では object store を**暗号化しない**。BLAKE3 による完全性検証と
+    Ed25519 commit 署名のみを提供する。
+  - content-addressed object ID と remote protocol の互換を優先し、暗号化は
+    v1.0 以降に at-rest 層として別 format で設計する（既存 repo の migration を伴う）。
+  - addon は **OS sandbox で実行しない**。D32 の capability は Metro API の
+    write を制限する契約であり、直接の FS / プロセスアクセスは防がない。
+  - サイト / README の表現を "Secure storage" から "Verifiable storage" に改め、
+    非暗号化・非 sandbox を明記する。
+- 詳細: `docs/VRW.md` §7.9、README「セキュリティと暗号化」。
+
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
 - **決定**:

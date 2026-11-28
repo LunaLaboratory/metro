@@ -47,9 +47,21 @@ impl OfficialKey {
     }
 }
 
-/// Release key set. Empty until the first official release keys exist; fail
-/// closed means no addon is official until then.
-pub const OFFICIAL_KEYS: &[OfficialKey] = &[];
+/// Release key set. One project key is provisioned for official addons.
+/// The private half is kept outside the repository
+/// (`.local/secrets/metro-official-<key_id>.key`); rotate by adding a new key
+/// and retiring this one.
+pub const OFFICIAL_KEYS: &[OfficialKey] = &[OfficialKey {
+    key_id: [0x59, 0xcc, 0xea, 0x9c, 0x60, 0xe3, 0x81, 0x1d],
+    public_key: [
+        0x5a, 0xfb, 0xd6, 0x11, 0xa7, 0xbf, 0xbb, 0x6a, 0x07, 0x57, 0x6c, 0xef, 0x9e, 0xd5, 0x99,
+        0x31, 0x33, 0xf3, 0xd0, 0x97, 0x3b, 0x41, 0x79, 0x31, 0xe0, 0x40, 0xcf, 0xa5, 0x26, 0xa8,
+        0xe4, 0x0d,
+    ],
+    not_before: 1_795_824_000,
+    not_after: None,
+    status: OfficialKeyStatus::Active,
+}];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OfficialAddon {
@@ -342,7 +354,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_release_set_fails_closed() {
+    fn release_key_set_has_a_usable_key() {
+        assert_eq!(OFFICIAL_KEYS.len(), 1);
+        assert_eq!(
+            metro_sign::key_id(&OFFICIAL_KEYS[0].public_key),
+            OFFICIAL_KEYS[0].key_id_hex()
+        );
+        assert!(OFFICIAL_KEYS[0].usable_at(now_seconds()));
+    }
+
+    #[test]
+    fn unknown_key_fails_closed() {
         let status = verify_official(
             "official-tool",
             "1.2.3",
