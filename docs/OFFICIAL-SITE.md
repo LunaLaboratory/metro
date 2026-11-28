@@ -1,6 +1,6 @@
 # nekomakura.space/metro 公式サイト構成（実装引継ぎ）
 
-- 版: 1.6
+- 版: 1.7
 - 状態: **起案（2026-11-22）**。package 配信は稼働中（2026-11-28）。addon の配信・公開運用は未決
 - 目的: `https://nekomakura.space/metro` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 旧ホスト: `https://metro.nekomakura.space`（301 で新 URL へ）
@@ -670,3 +670,19 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
   `fsck --prune-corrupt --dry-run` 成功。
 - 2026-11-28: v1.6 §16 にクライアント URL の新ホスト化、path 限定の Official 信頼、
   0.3.3 の公開と RPi4 smoke を追記。
+
+## 17. 0.3.4 の公開（v1.7 / 2026-11-29）
+
+0.3.4 を公開した。クライアント定数は 0.3.3 から変更していない
+（`OFFICIAL_BASE` = `https://nekomakura.space/metro`）。
+
+- `/metro/v1/package/index`: `latest` 0.3.4、`file` `v0-3-4.tar.gz`、
+  `checksum` `blake3:e370d8276d86b890530a06d9e9d7b6d0772d940cec5b3745289f772f1317c56d`。
+- `/metro/v1/package/v0-3-4.tar.gz`: 6,669,084 bytes、3 エントリ
+  （`windows-x86_64/metro.exe` / `linux-x86_64/metro` 0755 /
+  `linux-aarch64/metro` 0755）。0.3.2 / 0.3.3 も `versions` に残る。
+- index の checksum とダウンロードした tar の BLAKE3 が一致することを確認した。
+- 0.3.4 は ignore / symlink skip / Windows case-only rename / remote CLI /
+  branchline 相対パス化を含む。
+- RPi4 の aarch64 smoke は 2026-11-29 時点で RPi4 が不通のため未実施。
+- 2026-11-29: v1.7 §17 に 0.3.4 の公開情報を追記。
