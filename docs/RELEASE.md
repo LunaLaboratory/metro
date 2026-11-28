@@ -268,7 +268,12 @@ b3sum v0-3-0.tar.gz
   init / add / commit / status --json / fsck 成功。
   WSL full CI（fmt / clippy / workspace / fault / no-fault / fuzz 1M /
   10 spec 100% / perf gate / deny / audit）green。
-- サイト公開と aarch64 実機 smoke は次の手順で行う。
+- 公開: `https://nekomakura.space/metro/v1/package/v0-3-3.tar.gz`。
+  index `latest` 0.3.3、checksum `blake3:9094fe89367a80ed5cd0e7eb4995bf27e9035477178a28af38c2e6c0c89e574b`。
+  サイト tar は 6,572,430 bytes、3 エントリ。index checksum とダウンロードの BLAKE3 が一致。
+- aarch64: 公開 tar を RPi4（kernel `7.0.0-1024-raspi`）で smoke し、`metro 0.3.3`、
+  init / add / commit / status --json / fsck、`recover --list`、
+  `fsck --prune-corrupt --dry-run` が成功。SHA256 も一致。
 
 ## 0.3.2 リリース記録（2026-11-28）
 

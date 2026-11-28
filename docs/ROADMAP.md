@@ -427,7 +427,7 @@ v0.2.0 line 基本
 | unsafe × 電源断 VM | 完了（危険性を確認） | 10 ラウンド、critical baseline 10/10、unsafe HEAD 0/10 |
 | 壊れた HEAD の復旧 | 実装済み（未リリース） | `recover --list` / `--to` / `fsck --prune-corrupt` |
 | 配布（x86_64 / ARM64） | 0.3.3 まで完了 | `v0-3-3.tar.gz`、ARM64 は cross-build。RPi4 smoke は 0.3.3 で再実施 |
-| 公式サイト公開 | **package 配信開始（2026-11-28）** | `https://nekomakura.space/metro`、0.3.2 公開。addon index の 4 未決は残る |
+| 公式サイト公開 | **package 配信開始（2026-11-28）** | `https://nekomakura.space/metro`、0.3.3 公開（クライアント URL も新ホスト）。addon index の 4 未決は残る |
 | v1.0 format freeze | 未着手 | 前提タスクが残る |
 
 ### 7.2 残タスク（優先順）
@@ -442,7 +442,7 @@ v0.2.0 line 基本
    - aarch64 は Zig cross-build。2026-11-28 に RPi4 実機 smoke 済み
    - Cargo パッケージ `metro-vcs` 0.1.0 を crates.io に公開（名前確保）
    - **0.3.3（2026-11-28）**: クライアント URL を新ホストへ切替。
-     Official 信頼は `nekomakura.space` の `/metro` 配下に限定
+     Official 信頼は `nekomakura.space` の `/metro` 配下に限定。公開済み、RPi4 smoke 済み
 
 **P1: v0.4（協調・自動化）**
 

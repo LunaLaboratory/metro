@@ -662,4 +662,11 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
   301 で新 URL へ転送されるが、既存 cache の index / archive URL を壊さない。
 - `..` / `.` の path segment を含む URL は Official にしない。
 - URL テストは `addon_index.rs` / `package_index.rs` を新 URL に更新した。
-- 2026-11-28: v1.6 §16 にクライアント URL の新ホスト化と path 限定の Official 信頼を追記。
+- 公開（2026-11-28）: index `latest` 0.3.3、`v0-3-3.tar.gz` 6,572,430 bytes、
+  `blake3:9094fe89367a80ed5cd0e7eb4995bf27e9035477178a28af38c2e6c0c89e574b`。
+  0.3.2 も `versions` に残る。
+- RPi4（kernel `7.0.0-1024-raspi`）で公開 tar の `linux-aarch64/metro` を smoke し、
+  `metro 0.3.3`、init / add / commit / status / fsck、`recover --list`、
+  `fsck --prune-corrupt --dry-run` 成功。
+- 2026-11-28: v1.6 §16 にクライアント URL の新ホスト化、path 限定の Official 信頼、
+  0.3.3 の公開と RPi4 smoke を追記。

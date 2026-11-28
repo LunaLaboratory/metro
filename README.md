@@ -189,6 +189,7 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
   `nekomakura.space` の `/metro` 配下に限定し、旧ホストは互換のため残す。
 - checksum と公開手順: `docs/V0.3-RELEASE.md` / `docs/OFFICIAL-SITE.md` §12。
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0（npm 公開済み）。
-- ARM64 / RPi4 の release gate は 2026-11-27 に green。0.3.3 の aarch64 は Zig cross-build。
+- ARM64 / RPi4 の release gate は 2026-11-27 に green。0.3.3 の aarch64 は Zig cross-build で、
+  2026-11-28 に公開 tar を RPi4 で smoke 済み。
 - 0.3.3 はクライアント URL を新ホスト `https://nekomakura.space/metro` に切り替えた。
-- 0.3.2 は公式サイトに公開済み（2026-11-28）。
+- 0.3.3 は公式サイトに公開済み（2026-11-28、index `latest` 0.3.3）。
