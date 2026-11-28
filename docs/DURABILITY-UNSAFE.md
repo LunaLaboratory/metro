@@ -317,7 +317,8 @@ QEMU 11.1.0（WHPX）/ Ubuntu 24.04 / 2 GiB ext4 `cache=unsafe` で、
   読めなくなる。`recover` は自動で baseline に戻らず、`fsck` は検出のみ。
   0.3.1 時点では `reset --hard` も失敗した。未リリースの
   `recover --list` / `recover --to <commit>` で明示的に復旧できる（次のパッチ）。
-  復旧後も壊れた unreachable object は残るため、`fsck` は error を返し得る。
+  `recover --to` 後に `fsck --prune-corrupt` で壊れた unreachable loose object を
+  削除でき、`fsck` 0 を確認した（2/2）。
 - したがって unsafe は「直近の write が消える」だけでなく、
   電源断後に repo がそのままでは使えなくなり得る。既定は critical を維持し、
   unsafe はベンチ・デモに限定する（D30 の警告どおり）。

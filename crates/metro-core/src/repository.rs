@@ -14,7 +14,7 @@ use metro_format::object_id;
 #[cfg(feature = "fault")]
 use metro_storage::fault::{self, FaultPoint};
 use metro_storage::profile;
-use metro_storage::{Durability, ObjectStore};
+use metro_storage::{Durability, ObjectStore, StorageError};
 use metro_vrw::{atomic_replace_with, atomic_write, WriterLock};
 use metro_vrw::{Actor, Policy as VrwPolicy, RepoPath, Scope, Vrw};
 
@@ -58,6 +58,23 @@ pub struct Status {
     pub base_mismatch: bool,
     /// Head recorded by the index (meaningful when `base_mismatch`).
     pub base_head: ObjectId,
+}
+
+/// Result of `fsck --prune-corrupt` (unsafe power-loss cleanup).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CorruptPruneReport {
+    pub dry_run: bool,
+    pub scanned_loose: usize,
+    pub unreachable_loose: usize,
+    /// Unreachable loose objects that failed decode/hash.
+    pub corrupt_unreachable: usize,
+    pub removed: usize,
+    /// Unreachable loose objects that are still valid (kept).
+    pub kept_valid: usize,
+    /// Unreachable objects whose read failed with an I/O error (kept).
+    pub skipped_unreadable: usize,
+    /// Corrupt objects inside packs (cannot be removed individually).
+    pub packed_corrupt: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5016,6 +5033,107 @@ impl Repository {
         Ok(count)
     }
 
+    /// Remove corrupt **unreachable** loose objects (unsafe power-loss cleanup).
+    ///
+    /// Reachability is collected exactly like `gc`, including every line, index,
+    /// `index.next`, tag, tombstone, pin and addon session. If the walk itself
+    /// fails (for example a reachable object is corrupt), nothing is removed.
+    /// Valid unreachable objects are kept; corrupt packed objects cannot be
+    /// removed individually and are only reported.
+    pub fn prune_corrupt_objects(&self, dry_run: bool) -> Result<CorruptPruneReport, CoreError> {
+        let _repo = self.repo_lock()?;
+        let _sessions = crate::addon_session::lock_for_gc(&self.metro_dir, self.lock_timeout)?;
+        let _locks = self.lock_all_lines()?;
+
+        let (lines, tags, tombstones, pins, sessions) = self.reachability_inputs()?;
+        let inputs = crate::reachability::RootInputs {
+            lines: &lines,
+            tags: &tags,
+            tombstones: &tombstones,
+            pins: &pins,
+            sessions: &sessions,
+        };
+        let analysis = crate::reachability::analyze(
+            &self.store,
+            &self.metro_dir,
+            &inputs,
+            self.config.max_path_bytes,
+        );
+        if !analysis.ok() {
+            let first = analysis
+                .errors
+                .first()
+                .map(|issue| issue.message.clone())
+                .unwrap_or_default();
+            return Err(CoreError::Config(format!(
+                "refused: reachability is incomplete: {first}"
+            )));
+        }
+        let reachable = analysis.reachable;
+
+        let loose = self.store.list_loose_object_ids()?;
+        let packed = self.store.packed_ids()?;
+        let mut report = CorruptPruneReport {
+            dry_run,
+            scanned_loose: loose.len(),
+            ..CorruptPruneReport::default()
+        };
+        let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+        for id in loose {
+            if reachable.contains(&id) {
+                continue;
+            }
+            report.unreachable_loose += 1;
+            match self.store.read(id) {
+                Ok(_) => report.kept_valid += 1,
+                Err(StorageError::ObjectNotFound(_)) => {}
+                Err(StorageError::CorruptObject(_)) | Err(StorageError::Format(_)) => {
+                    report.corrupt_unreachable += 1;
+                    if !dry_run {
+                        let path = self.store.object_path(id);
+                        metro_vrw::remove_file(&path)?;
+                        if let Some(parent) = path.parent() {
+                            touched.insert(parent.to_path_buf());
+                        }
+                        report.removed += 1;
+                    }
+                }
+                Err(_) => report.skipped_unreadable += 1,
+            }
+        }
+        for id in packed {
+            if reachable.contains(&id) {
+                continue;
+            }
+            if let Err(error) = self.store.read(id) {
+                if matches!(
+                    error,
+                    StorageError::CorruptObject(_)
+                        | StorageError::Format(_)
+                        | StorageError::PackCorrupt(_)
+                ) {
+                    report.packed_corrupt += 1;
+                }
+            }
+        }
+        if !dry_run {
+            for dir in touched {
+                if dir.is_dir() {
+                    metro_vrw::fsync_directory_with(&dir, Durability::Critical)?;
+                }
+            }
+        }
+        if report.removed > 0 {
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "fsck.prune-corrupt",
+                ObjectId::ZERO,
+                self.durability(),
+            );
+        }
+        Ok(report)
+    }
+
     fn ensure_line_open(&self) -> Result<(), CoreError> {
         if let Some(meta) = self.lines.read(self.line_id)? {
             if !meta.is_open() {
@@ -7808,6 +7926,58 @@ mod tests {
         assert!(summaries.iter().any(|entry| entry.message == "first"));
         assert!(summaries.iter().any(|entry| entry.message == "second"));
         assert_eq!(repo.list_commit_summaries(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn prune_corrupt_objects_removes_only_unreachable_corrupt_loose_objects() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+
+        let corrupt = ObjectId::from_bytes([9; 32]);
+        let corrupt_path = repo.store().object_path(corrupt);
+        fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+        fs::write(&corrupt_path, b"").unwrap();
+        let valid = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"orphan".to_vec())))
+            .unwrap();
+        let valid_path = repo.store().object_path(valid);
+
+        let dry = repo.prune_corrupt_objects(true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.corrupt_unreachable, 1);
+        assert_eq!(dry.removed, 0);
+        assert!(corrupt_path.is_file());
+
+        let report = repo.prune_corrupt_objects(false).unwrap();
+        assert_eq!(report.corrupt_unreachable, 1);
+        assert_eq!(report.removed, 1);
+        assert!(report.kept_valid >= 1);
+        assert!(!corrupt_path.exists());
+        assert!(valid_path.is_file());
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn prune_corrupt_objects_refuses_when_a_reachable_object_is_corrupt() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let head = repo.read_commit(repo.head().unwrap()).unwrap();
+        let entries = repo.tree_entries(head.tree()).unwrap();
+        let blob = entries[0].blob_id;
+        let path = repo.store().object_path(blob);
+        fs::write(&path, b"").unwrap();
+
+        let error = repo.prune_corrupt_objects(true).unwrap_err();
+        assert!(
+            matches!(&error, CoreError::Config(message) if message.contains("reachability is incomplete")),
+            "{error:?}"
+        );
+        assert!(path.is_file());
     }
 
     #[test]

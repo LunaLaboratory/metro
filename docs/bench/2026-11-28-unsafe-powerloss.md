@@ -111,20 +111,21 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 - 2026-11-28: v1.0 初版（10 ラウンド、critical baseline + unsafe crash）。
 
-## 8. `recover --to` の追試（2026-11-28）
+## 8. `recover --to` + `fsck --prune-corrupt` の追試（2026-11-28）
 
-上の 10 ラウンドとは別に、修正版（未リリース）の `metro recover --to <baseline>` を同じ QEMU 構成で検証した。check ブートで `recover --to <baseline>` → `fsck` → baseline / HEAD 読み取り。
+修正版（未リリース）で、check ブートを
+`recover --to <baseline>` → `fsck --prune-corrupt` → `fsck` に変更し、
+同じ QEMU 構成で 2 ラウンド実施した。
 
-| round | commits | recover_to | HEAD | baseline | fsck | errors | sentinel |
-|---:|---:|---|---|---|---:|---:|---|
-| 1 | 1,023 | rc=0 | `fd565f3b` | ok | 3 | 3,840 | ok |
-| 2 | 1,360 | rc=0 | `fd565f3b` | ok | 3 | 5,224 | ok |
+| round | commits | recover_to | prune removed | HEAD | baseline | fsck | sentinel |
+|---:|---:|---|---:|---|---|---:|---|
+| 1 | 976 | rc=0 | 2,592 | `dbb3a653` | ok | 0 | ok |
+| 2 | 1,232 | rc=0 | 4,091 | `dbb3a653` | ok | 0 | ok |
 
-- `recover --to` は 2/2 で成功し、HEAD は baseline に戻り、baseline も読めた。
-  `status` も動作した（3 行）。
-- ただし `fsck` は依然 exit 3。**失われた unsafe tail の壊れた object が
-  store に残る**ためで、HEAD から到達不能な object の破損を fsck が数えている。
-  つまり「repo が使えない」状態は解消するが、「fsck が clean」にはならない。
-- 破損した unreachable object の掃除は未実装。必要なら fsck の
-  ignore-unreachable-corruption か、`recover --to` 後の明示 cleanup を設計する。
-- 検証データ: `F:\metro\vm\logs_recoverfix\unsafe_cycles.json`。
+- `recover --to` で ref/index を baseline に戻し、`fsck --prune-corrupt` が
+  unreachable な壊れた loose object を削除した。
+- 2/2 で `fsck` 0、HEAD = baseline、baseline 読み取り ok、sentinel ok。
+  PowerShell 側の `all_passed` も true。
+- これで「壊れた HEAD の復旧 + 破損 unreachable object の掃除」が
+  VM 上で end-to-end に確認できた。
+- 生データ: `F:\metro\vm\logs_prunefix\unsafe_cycles.json`。

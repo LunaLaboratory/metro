@@ -304,7 +304,8 @@ Start-VM -Name metro-test
 2. 公式サイトの未決 4 件（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
 3. v0.4 daemon / addon 自動実行（D25）
 4. `metro index rebase` の mount 対応、`metro-sync`、delta pack（M-6）
-5. `recover --list` / `--to` を次のパッチでリリース（実装済み・未リリース）
+5. `recover --list` / `--to` と `fsck --prune-corrupt` を次のパッチでリリース
+   （実装済み・未リリース）
 
 ### 触る前に読むもの
 

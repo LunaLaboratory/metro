@@ -71,7 +71,7 @@ pub use pin::{PinEntry, PinStore};
 pub use reachability::{Reachability, ReachabilityError, Root, RootKind, Roots};
 pub use refs::Ref;
 pub use repository::{
-    ChangeKind, CommitSummary, GcReport, IndexRebaseOptions, IndexRebaseReport,
+    ChangeKind, CommitSummary, CorruptPruneReport, GcReport, IndexRebaseOptions, IndexRebaseReport,
     IndexRebaseStrategy, LogEntry, MergeOutcome, MergeReport, MergeState, Repository, Status,
     StatusEntry,
 };

@@ -56,7 +56,8 @@
 - 2026-11-21 レビューの M-1〜M-27、O-1（push 側 lock）、`metro index rebase` まで対応済み。
 - 未完了: 公式サイトの公開と未決 4 件、v0.4 daemon / addon 自動実行、`metro-sync`、
   pack delta。
-- 実装済み（未リリース）: unsafe 電源断後の `recover --list` / `recover --to` による明示復旧。
+- 実装済み（未リリース）: unsafe 電源断後の `recover --list` / `recover --to` と
+  `fsck --prune-corrupt` による明示復旧。
 - 検証済み: Windows NTFS 100k と unsafe × 電源断 VM（2026-11-28）。unsafe は電源断非対応と確認。
 - 詳細: `docs/V0.3-RELEASE.md`、`docs/HANDOVER.md` §12。
 
@@ -407,3 +408,74 @@ v0.2.0 line 基本
 - クラウドホスト型のサービス
 - GUI（CLI と API のみ）
 - rename detection（v1.0 まで不要）
+
+
+## 7. 2026-11-28 ロードマップレビュー（追記）
+
+### 7.1 完了状況
+
+| フェーズ | 状態 | 根拠 |
+|---|---|---|
+| v0.1.x hardening | 完了 | 電源断 100 サイクル、WSL CI、外部レビュー Blocker/High 0 |
+| v0.2 line / branchline / sideline / GC / chunking | 完了 | v0.2.0〜v0.2.3、100k bench |
+| v0.2.5 署名 / policy / audit chain | 完了 | D20、spec 48 checks |
+| v0.3 merge / remote / view / reset --hard | 完了 | merge / remote / view の spec |
+| v0.3 addon / package / official trust | 完了 | A1–A3、P1–P4、`.maps` |
+| v0.3 最適化 / VRW / V4 / V5 / read path | 完了 | V1–V5、R1、write boundary 99 |
+| 100k durability 比較（WSL / NTFS） | 完了 | WSL 3 反復、NTFS 3 反復 interleaved |
+| unsafe × 電源断 VM | 完了（危険性を確認） | 10 ラウンド、critical baseline 10/10、unsafe HEAD 0/10 |
+| 壊れた HEAD の復旧 | 実装済み（未リリース） | `recover --list` / `--to` / `fsck --prune-corrupt` |
+| 配布（x86_64 / ARM64） | 0.3.1 まで完了 | `v0-3-1.tar.gz`、RPi4 gate |
+| 公式サイト公開 | 未着手 | index の 4 未決 + 配信基盤 |
+| v1.0 format freeze | 未着手 | 前提タスクが残る |
+
+### 7.2 残タスク（優先順）
+
+**P0: リリースを閉じる**
+
+1. 公式サイト公開（`OFFICIAL-SITE-IMPLEMENTATION.md` §9 の未決 4 件）
+   - index の `api` フィールド、`_latest.maps`、版の保持、公開承認フロー
+2. 0.3.2 リリース
+   - `recover --list` / `--to` / `fsck --prune-corrupt` を含む
+   - version bump、Windows / Linux x86_64 / Linux aarch64 の再ビルド、tag
+
+**P1: v0.4（協調・自動化）**
+
+3. addon daemon / 自動実行（D25。現状は `addon run` のみ）
+4. `metro-sync`（op log の同期）
+5. pack の delta 圧縮（M-6。format 変更を伴うため freeze 前に判断）
+6. `index rebase` の mount 対応
+
+**P2: v1.0 前提**
+
+7. format freeze の宣言（object / tree / index / ref / config / Mount / chunklist / signature）
+8. 100k / 10 GB の性能保証と再現手順
+   - 現状: status 0.255 s、commit 0.73 s、fsck 1.56 s、add 55.9 s（100k、pack 後）
+   - stretch の status < 200 ms は未達（walk 下限）
+9. バックアップ / 復元手順、malicious repo、長期 fuzz / 電源断
+10. nightly bench の cron 登録（現在は手動）
+11. Windows NTFS の性能基準を継続計測に組み込む
+
+**P3: 性能の残り（機能追加を止めているわけではない）**
+
+12. tree object の再利用、Incremental Filesystem Scanning、Stat Cache / Commit Graph、
+    pack への直接 add。いずれも v1.0 の保証値に必要になった時点で再評価する。
+
+### 7.3 クリティカルパス
+
+- **0.3.2 → 公式サイト公開**が現在のリリースクリティカルパス。
+- **format freeze は delta pack（M-6）と `index rebase` mount の判断後**。
+  先に freeze すると pack / index の変更で移行が必要になる。
+- v0.4 の daemon は addon session / GC root / capability が揃っているため、
+  設計と実装を開始できる状態。
+- v1.0 の性能保証は「critical を退行させない」が前提。unsafe は保証対象外。
+
+### 7.4 リスクと注意
+
+- **unsafe は電源断耐性を持たない**（2026-11-28 の VM マトリクスで確認）。
+  既定 critical を維持し、unsafe はベンチ・デモ専用とする。
+- 公式サイトの未決 4 件が配布を止めている。サイト無しでも 0.3.2 の
+  ローカル成果物と tag は作れる。
+- remote CLI は無効のまま（`REMOTE_CLI_ENABLED = false`）。collaboration を
+  対外機能として出す前に有効化と spec 実行が必要。
+- `metro-sync` / delta pack / daemon は未実装であり、v1.0 の説明に含めない。

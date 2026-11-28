@@ -105,7 +105,7 @@ HEAD を読めないと `CorruptRef` で止まるため、通常の `recover` / 
 
 `recover --to` の後も、失われた tail の壊れた object が store に残るため、
 `fsck` は error を返すことがある。これは HEAD から到達不能な object の破損であり、
-復旧自体は完了している。破損した unreachable object の掃除は未実装。
+復旧自体は完了している。`metro fsck --prune-corrupt` で削除できる（2/2 検証）。
 
 ## 変更履歴（追記）
 

@@ -60,7 +60,7 @@ commands:
   show <rev>
   checkout [--force] <rev>
   reset --soft|--mixed|--hard <rev>
-  fsck [--rebuild-index] [--prune-temp] [--orphans]
+  fsck [--rebuild-index] [--prune-temp] [--orphans] [--prune-corrupt [--dry-run]] [--json]
   index migrate [--force] [--json]
   index rebase [--from <rev>] [--ours|--theirs] [--discard-staged] [--json]
   recover [--to <rev> | --list [--limit <n>]] [--json]
@@ -6051,6 +6051,8 @@ fn cmd_fsck(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut prune = false;
     let mut all_lines = false;
     let mut orphans_only = false;
+    let mut prune_corrupt = false;
+    let mut dry_run = false;
     let mut json = global.json;
     for arg in args {
         match arg.as_str() {
@@ -6058,9 +6060,14 @@ fn cmd_fsck(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "--prune-temp" => prune = true,
             "--all-lines" => all_lines = true,
             "--orphans" => orphans_only = true,
+            "--prune-corrupt" => prune_corrupt = true,
+            "--dry-run" => dry_run = true,
             "--json" => json = true,
             other => return Err(usage(format!("unknown fsck option: {other}"))),
         }
+    }
+    if dry_run && !prune_corrupt {
+        return Err(usage("--dry-run requires --prune-corrupt"));
     }
     let repo = global.open()?;
     if repo.durability() == Durability::Unsafe {
@@ -6096,6 +6103,25 @@ fn cmd_fsck(global: &Global, args: &[String]) -> Result<u8, CliError> {
         repo.rebuild_index_from_head()?;
         if !global.quiet {
             eprintln!("rebuilt index from HEAD");
+        }
+    }
+    if prune_corrupt {
+        let report = repo.prune_corrupt_objects(dry_run)?;
+        if !global.quiet {
+            eprintln!(
+                "corrupt prune: {} candidate(s), {} removed, {} valid unreachable kept, {} packed corrupt{}",
+                report.corrupt_unreachable,
+                report.removed,
+                report.kept_valid,
+                report.packed_corrupt,
+                if dry_run { " (dry run)" } else { "" }
+            );
+            if report.skipped_unreadable > 0 {
+                eprintln!(
+                    "  {} unreadable object(s) skipped",
+                    report.skipped_unreadable
+                );
+            }
         }
     }
     let report = if all_lines {
@@ -6319,6 +6345,19 @@ mod tests {
             "--list".to_owned(),
             "--limit".to_owned(),
             "0".to_owned(),
+        ])
+        .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)));
+    }
+
+    #[test]
+    fn fsck_dry_run_requires_prune_corrupt() {
+        let repo = std::env::temp_dir().to_string_lossy().into_owned();
+        let error = run(vec![
+            "--repo".to_owned(),
+            repo,
+            "fsck".to_owned(),
+            "--dry-run".to_owned(),
         ])
         .unwrap_err();
         assert!(matches!(error, CliError::Usage(_)));
