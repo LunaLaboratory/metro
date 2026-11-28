@@ -268,7 +268,9 @@ b3sum v0-3-0.tar.gz
 - 公開: `https://nekomakura.space/metro/v1/package/v0-3-4.tar.gz`。index `latest` 0.3.4、
   checksum `blake3:e370d8276d86b890530a06d9e9d7b6d0772d940cec5b3745289f772f1317c56d`。
   サイト tar は 6,669,084 bytes、3 エントリ。index checksum とダウンロードの BLAKE3 が一致。
-- aarch64: 公開 tar の RPi4 smoke は RPi4 不通のため未実施（復帰後）。
+- aarch64: 公開 tar を RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で smoke。
+  `metro 0.3.4`、ignore の skip を含む init / add / commit / status --json / fsck、
+  `recover --list`、`fsck --prune-corrupt --dry-run` 成功。SHA256 一致。
 
 ## 0.3.3 リリース記録（2026-11-28）
 

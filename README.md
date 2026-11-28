@@ -192,5 +192,5 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
 - checksum と公開手順: `docs/V0.3-RELEASE.md` / `docs/OFFICIAL-SITE.md` §12。
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0（npm 公開済み）。
 - ARM64 / RPi4 の release gate は 2026-11-27 に green。0.3.4 の aarch64 は Zig cross-build。
-  公開 tar の RPi4 smoke は 2026-11-29 時点で電源 off のため未実施。
+  2026-11-29 に公開 tar を RPi4（<rpi-host>）で smoke 済み。
 - 0.3.4 は公式サイトに公開済み（2026-11-29、index `latest` 0.3.4）。

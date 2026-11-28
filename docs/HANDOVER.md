@@ -283,7 +283,7 @@ Start-VM -Name metro-test
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
   0.3.4 の package を公開済み（index `latest` 0.3.4）。
 - 公開ゲート: 0.3.1 は native gate green。0.3.2〜0.3.4 の aarch64 は cross-build。
-  0.3.4 の RPi4 smoke は 2026-11-29 時点で電源 off のため未実施。
+  0.3.4 の公開 tar は 2026-11-29 に RPi4（<rpi-host>）で smoke 済み。
 
 ### v0.1 以降の主な追加
 

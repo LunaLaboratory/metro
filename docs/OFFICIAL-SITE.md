@@ -684,5 +684,8 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
 - index の checksum とダウンロードした tar の BLAKE3 が一致することを確認した。
 - 0.3.4 は ignore / symlink skip / Windows case-only rename / remote CLI /
   branchline 相対パス化を含む。
-- RPi4 の aarch64 smoke は 2026-11-29 時点で RPi4 が不通のため未実施。
+- RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar の
+  `linux-aarch64/metro` を smoke し、`metro 0.3.4`、ignore の skip を含む
+  init / add / commit / status / fsck、`recover --list`、
+  `fsck --prune-corrupt --dry-run` 成功。SHA256 も一致。
 - 2026-11-29: v1.7 §17 に 0.3.4 の公開情報を追記。

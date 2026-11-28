@@ -429,7 +429,7 @@ v0.2.0 line 基本
 | 100k durability 比較（WSL / NTFS） | 完了 | WSL 3 反復、NTFS 3 反復 interleaved |
 | unsafe × 電源断 VM | 完了（危険性を確認） | 10 ラウンド、critical baseline 10/10、unsafe HEAD 0/10 |
 | 壊れた HEAD の復旧 | 実装済み（未リリース） | `recover --list` / `--to` / `fsck --prune-corrupt` |
-| 配布（x86_64 / ARM64） | 0.3.4 まで完了 | `v0-3-4.tar.gz`、ARM64 は cross-build。RPi4 smoke は復帰後 |
+| 配布（x86_64 / ARM64） | 0.3.4 まで完了 | `v0-3-4.tar.gz`、ARM64 は cross-build + RPi4 smoke 済み |
 | 公式サイト公開 | **package 配信開始（2026-11-28）** | `https://nekomakura.space/metro`、0.3.3 公開（クライアント URL も新ホスト）。addon index の 4 未決は残る |
 | v1.0 format freeze | 未着手 | 前提タスクが残る |
 
