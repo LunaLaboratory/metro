@@ -11,8 +11,14 @@ use metro_package::manifest::validate_name;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
-pub const OFFICIAL_BASE: &str = "https://metro.nekomakura.space";
-pub const OFFICIAL_HOST: &str = "metro.nekomakura.space";
+pub const OFFICIAL_BASE: &str = "https://nekomakura.space/metro";
+pub const OFFICIAL_HOST: &str = "nekomakura.space";
+/// `nekomakura.space` hosts more than metro, so Official trust is limited to
+/// this path prefix instead of the whole host.
+pub const OFFICIAL_PATH_PREFIX: &str = "/metro";
+/// The pre-0.3.3 host. It redirects (301) to `OFFICIAL_BASE`; cached indexes
+/// may still contain it, so it stays trusted for compatibility.
+pub const LEGACY_OFFICIAL_HOST: &str = "metro.nekomakura.space";
 pub const INDEX_SCHEMA: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,20 +320,32 @@ pub const KNOWN_REGISTRY_HOSTS: &[&str] = &[
     "api.nuget.org",
 ];
 
-pub fn classify_host(host: &str) -> HostTrust {
-    if host == OFFICIAL_HOST {
+pub fn classify_url(url: &HttpsUrl) -> HostTrust {
+    let official = (url.host == OFFICIAL_HOST && is_official_path(&url.path))
+        || url.host == LEGACY_OFFICIAL_HOST;
+    if official {
         HostTrust::Official
-    } else if KNOWN_REGISTRY_HOSTS.contains(&host) {
+    } else if KNOWN_REGISTRY_HOSTS.contains(&url.host.as_str()) {
         HostTrust::KnownRegistry
     } else {
         HostTrust::Unknown
     }
 }
 
+/// Official trust covers `nekomakura.space/metro` only. Other apps on the same
+/// host are not implicitly trusted.
+fn is_official_path(path: &str) -> bool {
+    let under_prefix = path == OFFICIAL_PATH_PREFIX
+        || path
+            .strip_prefix(OFFICIAL_PATH_PREFIX)
+            .is_some_and(|rest| rest.starts_with('/'));
+    under_prefix && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
 /// Validate a source URL and whether it may be fetched without `--yes`.
 pub fn authorize_url(url: &str, allow_unknown: bool) -> Result<HttpsUrl, IndexError> {
     let parsed = parse_https_url(url)?;
-    match classify_host(&parsed.host) {
+    match classify_url(&parsed) {
         HostTrust::Official | HostTrust::KnownRegistry => Ok(parsed),
         HostTrust::Unknown if allow_unknown => Ok(parsed),
         HostTrust::Unknown => Err(IndexError::HostNotApproved(parsed.host)),
@@ -497,19 +515,19 @@ mod tests {
     fn builds_official_urls() {
         assert_eq!(
             official_global_index_url(),
-            "https://metro.nekomakura.space/v1/addon/index"
+            "https://nekomakura.space/metro/v1/addon/index"
         );
         assert_eq!(
             official_addon_index_url("demo").unwrap(),
-            "https://metro.nekomakura.space/v1/addon/demo/index"
+            "https://nekomakura.space/metro/v1/addon/demo/index"
         );
         assert_eq!(
             official_archive_url("demo", "1.2.3").unwrap(),
-            "https://metro.nekomakura.space/v1/addon/demo/demo_v1-2-3.maps"
+            "https://nekomakura.space/metro/v1/addon/demo/demo_v1-2-3.maps"
         );
         assert_eq!(
             official_archive_url("demo", "latest").unwrap(),
-            "https://metro.nekomakura.space/v1/addon/demo/demo_latest.maps"
+            "https://nekomakura.space/metro/v1/addon/demo/demo_latest.maps"
         );
         assert_eq!(
             version_tag(&Version::parse("1.2.3-alpha.1").unwrap()),
@@ -560,18 +578,41 @@ mod tests {
 
     #[test]
     fn parses_https_and_authorizes_hosts() {
-        let url = parse_https_url("https://metro.nekomakura.space/v1/addon/index").unwrap();
-        assert_eq!(url.host, "metro.nekomakura.space");
+        let url = parse_https_url("https://nekomakura.space/metro/v1/addon/index").unwrap();
+        assert_eq!(url.host, "nekomakura.space");
+        assert_eq!(url.path, "/metro/v1/addon/index");
         assert!(parse_https_url("http://example.com/x").is_err());
         assert!(parse_https_url("https://user@example.com/x").is_err());
         assert!(parse_https_url("https://example.com:8443/x").is_err());
         assert!(parse_https_url("https://example.com:443/x").is_ok());
-        assert_eq!(classify_host("metro.nekomakura.space"), HostTrust::Official);
+
+        let trust = |url: &str| classify_url(&parse_https_url(url).unwrap());
+        assert_eq!(trust("https://nekomakura.space/metro"), HostTrust::Official);
         assert_eq!(
-            classify_host("registry.npmjs.org"),
+            trust("https://nekomakura.space/metro/v1/addon/index"),
+            HostTrust::Official
+        );
+        assert_eq!(
+            trust("https://metro.nekomakura.space/v1/addon/index"),
+            HostTrust::Official
+        );
+        // Other apps on the same host are not Official.
+        assert_eq!(
+            trust("https://nekomakura.space/terra/v1/addon/index"),
+            HostTrust::Unknown
+        );
+        assert_eq!(
+            trust("https://nekomakura.space/metro/../terra/index"),
+            HostTrust::Unknown
+        );
+        assert_eq!(
+            trust("https://registry.npmjs.org/x"),
             HostTrust::KnownRegistry
         );
-        assert_eq!(classify_host("github.com"), HostTrust::Unknown);
+        assert_eq!(trust("https://github.com/x"), HostTrust::Unknown);
+        assert!(authorize_url("https://nekomakura.space/metro/v1/addon/index", false).is_ok());
+        assert!(authorize_url("https://nekomakura.space/terra/v1/addon/index", false).is_err());
+        assert!(authorize_url("https://nekomakura.space/terra/v1/addon/index", true).is_ok());
         assert!(authorize_url("https://github.com/x", false).is_err());
         assert!(authorize_url("https://github.com/x", true).is_ok());
     }
@@ -654,7 +695,7 @@ mod tests {
         assert_eq!(plan.version, "1.2.3");
         assert_eq!(
             plan.url,
-            "https://metro.nekomakura.space/v1/addon/demo/demo_v1-2-3.maps"
+            "https://nekomakura.space/metro/v1/addon/demo/demo_v1-2-3.maps"
         );
         let fetched = fetch_reflash(
             &FixtureFetcher {
@@ -671,7 +712,7 @@ mod tests {
 
         let bad = fetch_reflash(
             &FixtureFetcher {
-                url: "https://metro.nekomakura.space/v1/addon/demo/demo_v1-2-3.maps".to_owned(),
+                url: "https://nekomakura.space/metro/v1/addon/demo/demo_v1-2-3.maps".to_owned(),
                 body: b"tampered".to_vec(),
             },
             plan_reflash_in(&cache, "demo@latest").unwrap(),

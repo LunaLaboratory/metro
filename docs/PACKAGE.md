@@ -481,7 +481,7 @@ read archive (size limit)
 ### 11.6 reflash と device index cache
 
 > **2026-11-22 追記:** addon archive の URL は
-> `https://metro.nekomakura.space/v1/addon/<name>/<name>_<tag>.maps` に変更した。
+> `https://nekomakura.space/metro/v1/addon/<name>/<name>_<tag>.maps` に変更した。
 > 以下の `<file>` は新 URL の**ファイル名部分**を指す。index の場所
 > （`/v1/addon/index`、`/v1/addon/<name>/index`）は変わらない。
 > metro 本体は `/v1/package/<tag>.exe` / `/v1/package/<tag>` で配布し、
@@ -499,8 +499,9 @@ reflash は「device の公式 index cache を読み、archive を取得し、�
   Linux は `$XDG_CACHE_HOME/metro/official`（未設定なら `~/.cache/metro/official`）。
 - `addon cache reflash <name[@version|@latest]>` は per-addon index を読み、
   `@latest` / 版省略では global index の `latest` を優先する。
-- archive URL は `https://metro.nekomakura.space/v1/addon/<file>`。URL は
-  `authorize_url` を通し、公式 host 以外を暗黙に取得しない。
+- archive URL は `https://nekomakura.space/metro/v1/addon/<name>/<file>`。URL は
+  `authorize_url` を通し、公式 host 以外を暗黙に取得しない（Official は
+  `nekomakura.space` の `/metro` 配下のみ。旧 `metro.nekomakura.space` も可）。
 - 取得した bytes は index の `blake3:` checksum と照合する。その後は通常の
   `addon cache load` と同じく署名・trust・digest・compat を検証して cache に入れる。
 - この build の `DisabledFetcher` は常に失敗するため、CLI は解決結果を添えて

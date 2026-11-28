@@ -1,15 +1,16 @@
-# metro.nekomakura.space 公式サイト構成（実装引継ぎ）
+# nekomakura.space/metro 公式サイト構成（実装引継ぎ）
 
-- 版: 1.5
-- 状態: **起案（2026-11-22）**。クライアント側の契約は実装済み、サイト側の実装・配信基盤は未決
-- 目的: `metro.nekomakura.space` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
+- 版: 1.6
+- 状態: **起案（2026-11-22）**。package 配信は稼働中（2026-11-28）。addon の配信・公開運用は未決
+- 目的: `https://nekomakura.space/metro` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
+- 旧ホスト: `https://metro.nekomakura.space`（301 で新 URL へ）
 - 関連: `docs/PACKAGE.md` §11.6、`docs/OFFICIAL-TRUST.md`、`docs/ADDON-V2.md`、`crates/metro-core/src/addon_index.rs`、`crates/metro-core/src/package_index.rs`
 
 ---
 
 ## 1. 結論（サマリ）
 
-- `https://metro.nekomakura.space` は **公式 addon index と `.maps` archive の読み取り専用配信元**。
+- `https://nekomakura.space/metro` は **公式 addon index と `.maps` archive の読み取り専用配信元**。
 - クライアント側で **URL・JSON schema・checksum 形式・host 制約** は固定済み。サイト側はこの契約に合わせる。
 - サイト側で未決なのは **配信基盤（Cloudflare Tunnel / Pages / R2 など）、TLS、公開手順、保持・失効運用**。
 - 現在のビルドは HTTP 取得が `DisabledFetcher` で無効。サイトを作っても、fetcher 実装までは `addon cache reflash` は失敗する（設計どおり）。
@@ -17,7 +18,7 @@
 
 ### 1.1 実装担当の成果物
 
-1. 配信基盤の決定（§7 D1）と、`https://metro.nekomakura.space` の TLS 終端。
+1. 配信基盤の決定（§7 D1）と、`https://nekomakura.space/metro` の TLS 終端。
 2. §3 のディレクトリ構成で `/v1/addon/index`・`/v1/addon/<name>/index`・
    `*.maps` を配信する。
 3. `.maps` から per-addon index / global index を生成するスクリプト。
@@ -29,7 +30,7 @@
 
 ### 1.2 受け入れ条件
 
-- `curl https://metro.nekomakura.space/v1/addon/index` が schema 1 の JSON を返す。
+- `curl https://nekomakura.space/metro/v1/addon/index` が schema 1 の JSON を返す。
 - `curl .../v1/addon/<name>/index` の `checksum` が、配信中の
   `<name>_<tag>.maps` の BLAKE3（`blake3:` + 小文字 hex）と一致する。
 - 存在しない addon / 版は 404。
@@ -49,16 +50,17 @@
 > 記録として残す。metro 本体の配布は §10.2、その index は §10.3。
 
 ```text
-OFFICIAL_BASE = https://metro.nekomakura.space
-OFFICIAL_HOST = metro.nekomakura.space
+OFFICIAL_BASE = https://nekomakura.space/metro
+OFFICIAL_HOST = nekomakura.space
+OFFICIAL_PATH_PREFIX = /metro
 ```
 
 | 用途 | URL | 生成関数 |
 |---|---|---|
-| global index | `https://metro.nekomakura.space/v1/addon/index` | `official_global_index_url()` |
-| per-addon index | `https://metro.nekomakura.space/v1/addon/<name>/index` | `official_addon_index_url(name)` |
-| 版付き archive | `https://metro.nekomakura.space/v1/addon/<name>_<tag>.maps` | `official_archive_url(name, version)` |
-| latest archive | `https://metro.nekomakura.space/v1/addon/<name>_latest.maps` | `official_archive_url(name, "latest")` |
+| global index | `https://nekomakura.space/metro/v1/addon/index` | `official_global_index_url()` |
+| per-addon index | `https://nekomakura.space/metro/v1/addon/<name>/index` | `official_addon_index_url(name)` |
+| 版付き archive | `https://nekomakura.space/metro/v1/addon/<name>_<tag>.maps` | `official_archive_url(name, version)` |
+| latest archive | `https://nekomakura.space/metro/v1/addon/<name>_latest.maps` | `official_archive_url(name, "latest")` |
 
 `<tag>` は semver から機械的に決まる（`version_tag`）。
 
@@ -132,16 +134,19 @@ OFFICIAL_HOST = metro.nekomakura.space
 - port は **443 のみ**（明示 `:443` は可、それ以外は拒否）。
 - userinfo（`user@host`）は拒否。
 - host は英数字・`.`・`-` のみ。
-- host 判定:
-  - `metro.nekomakura.space` → **Official**（無承認で取得可）
+- host / path 判定:
+  - `nekomakura.space` の **`/metro` 配下** → **Official**（無承認で取得可）
+  - `nekomakura.space` のそれ以外（他アプリ）→ Unknown（`--yes` 等の承認が必要）
+  - `metro.nekomakura.space`（旧ホスト、301）→ **Official**（互換のため）
   - 既知 registry（npm / pypi / crates.io など）→ KnownRegistry
   - `github.com` / `ghcr.io` は **既知 registry に入れていない**（明示承認が必要）
   - それ以外 → Unknown（`--yes` 等の承認が必要）
 
 サイト側の含意:
 
-- **別ホストへ redirect しない**。`https://metro.nekomakura.space` 以外へ飛ばすと host 制約に触れる。
-- CDN を前段に置く場合も、**クライアントが見る URL のホスト名は変えない**。
+- **別ホストへ redirect しない**。`https://nekomakura.space/metro` 以外へ飛ばすと host 制約に触れる。
+  `nekomakura.space` 内の別パスへ移す場合も、`/metro` 配下でなければ Official にならない。
+- CDN を前段に置く場合も、**クライアントが見る URL のホスト名と path を変えない**。
 - 独自ドメインの別名（`metro-cdn.example.com` 等）へ 302 で逃がす構成は不可。
 
 ### 2.6 device cache（クライアント側の保存先）
@@ -192,7 +197,7 @@ www/
 - 存在しないパスは **404**（200 のエラーページを返さない）。
 - JSON は **UTF-8 / BOM なし / LF**。
 - `Content-Length` を正しく返す（checksum は全体一致なので、途中で切れた応答は失敗する）。
-- TLS は有効な証明書。`https://metro.nekomakura.space` で 443。
+- TLS は有効な証明書。`https://nekomakura.space` で 443。
 
 ### 4.2 推奨ヘッダ
 
@@ -302,7 +307,7 @@ index の `api` が「archive の addon API」を意味するなら、api=2 の�
 - index の `schema = 1` とフィールド名
 - checksum の形式（`blake3:` + 小文字 64 hex）
 - `version_tag` の規則
-- https / 443 / userinfo 拒否 / host 完全一致
+- https / 443 / userinfo 拒否 / host + `/metro` path の Official 判定
 - `.maps` を唯一の package 形式とする方針（`.nmaps` を作らない）
 
 schema を変える必要が出た場合は、`schema` を上げ、クライアント側の
@@ -333,10 +338,10 @@ addon の archive を name ごとのディレクトリへ移し、metro 本体�
 
 | 用途 | URL |
 |---|---|
-| global index | `https://metro.nekomakura.space/v1/addon/index` |
-| per-addon index | `https://metro.nekomakura.space/v1/addon/<name>/index` |
-| 版付き archive | `https://metro.nekomakura.space/v1/addon/<name>/<name>_<tag>.maps` |
-| latest archive | `https://metro.nekomakura.space/v1/addon/<name>/<name>_latest.maps` |
+| global index | `https://nekomakura.space/metro/v1/addon/index` |
+| per-addon index | `https://nekomakura.space/metro/v1/addon/<name>/index` |
+| 版付き archive | `https://nekomakura.space/metro/v1/addon/<name>/<name>_<tag>.maps` |
+| latest archive | `https://nekomakura.space/metro/v1/addon/<name>/<name>_latest.maps` |
 
 - 実装: `crates/metro-core/src/addon_index.rs` の `official_archive_url()`。
 - `<tag>` の規則は v1.0 と同じ（`1.2.3` → `v1-2-3`）。
@@ -478,11 +483,11 @@ metro 本体は **1 版 = 1 つの `.tar.gz`** で配布する。Windows と Lin
 ### 12.1 URL
 
 ```text
-https://metro.nekomakura.space/v1/package/index
-https://metro.nekomakura.space/v1/package/<tag>.tar.gz
+https://nekomakura.space/metro/v1/package/index
+https://nekomakura.space/metro/v1/package/<tag>.tar.gz
 ```
 
-例: `https://metro.nekomakura.space/v1/package/v0-3-0.tar.gz`
+例: `https://nekomakura.space/metro/v1/package/v0-3-0.tar.gz`
 
 - `<tag>` は addon と同じ `version_tag`（`0.3.0` → `v0-3-0`）。
 - `latest` 用の別名ファイルは作らない（index の `latest` で解決）。
@@ -529,7 +534,7 @@ linux-x86_64/metro
 
 - `official_package_archive_url(version)` → `<base>/<tag>.tar.gz`
 - `PackagePlatform::archive_entry()` → アーカイブ内のパス
-  （`windows-x86_64/metro.exe` / `linux-x86_64/metro`）
+  （`windows-x86_64/metro.exe` / `linux-x86_64/metro` / `linux-aarch64/metro`）
 - `PackageIndex::latest_archive_url()` → 空 index で `None`
 
 ### 12.4 公開手順
@@ -637,5 +642,24 @@ v0-3-1.tar.gz
   metro リポジトリのローカル tar とは mtime が異なり checksum も異なる。
 - `publish-package.mjs` に `--aarch64` を追加し、0.3.2 から 3 エントリで公開。
 - クライアント定数（`PACKAGE_BASE` / `ADDON_BASE`）はまだ旧ホストを指す。
-  301 で追従する。次リリースで新 URL に更新する。
+  301 で追従する。次リリースで新 URL に更新する（v1.6 で更新済み）。
 - 2026-11-28: v1.5 §15 に配信開始と 0.3.2 の公開情報を追記。
+
+## 16. クライアント URL の新ホスト化（v1.6 / 2026-11-28）
+
+0.3.3 でクライアントの公式 URL を新ホストへ切り替えた。
+
+```text
+OFFICIAL_BASE        = https://nekomakura.space/metro
+OFFICIAL_HOST        = nekomakura.space
+OFFICIAL_PATH_PREFIX = /metro
+PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
+```
+
+- Official 信頼は `nekomakura.space` の `/metro` 配下だけに限定した。
+  同じホストの他アプリ（`/terra` など）は Unknown として承認を要求する。
+- `metro.nekomakura.space` は旧ホストとして Official のまま残す。
+  301 で新 URL へ転送されるが、既存 cache の index / archive URL を壊さない。
+- `..` / `.` の path segment を含む URL は Official にしない。
+- URL テストは `addon_index.rs` / `package_index.rs` を新 URL に更新した。
+- 2026-11-28: v1.6 §16 にクライアント URL の新ホスト化と path 限定の Official 信頼を追記。

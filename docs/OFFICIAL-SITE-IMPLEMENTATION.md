@@ -1,7 +1,7 @@
-# metro.nekomakura.space 実装指示書
+# nekomakura.space/metro 実装指示書
 
-- 版: 1.0
-- 日付: 2026-11-24
+- 版: 1.1
+- 日付: 2026-11-24（v1.1: 2026-11-28 に新ホストへ更新）
 - 対象: サイト実装担当
 - 前提: クライアント側（`metro-core`）は実装済み。サイトをこの契約に合わせる
 - 関連: `docs/OFFICIAL-SITE.md`（契約の詳細と経緯）、`docs/PACKAGE.md` §11.6、
@@ -50,17 +50,17 @@
 ### 2.1 addon
 
 ```text
-https://metro.nekomakura.space/v1/addon/index
-https://metro.nekomakura.space/v1/addon/<name>/index
-https://metro.nekomakura.space/v1/addon/<name>/<name>_<tag>.maps
-https://metro.nekomakura.space/v1/addon/<name>/<name>_latest.maps   # 任意
+https://nekomakura.space/metro/v1/addon/index
+https://nekomakura.space/metro/v1/addon/<name>/index
+https://nekomakura.space/metro/v1/addon/<name>/<name>_<tag>.maps
+https://nekomakura.space/metro/v1/addon/<name>/<name>_latest.maps   # 任意
 ```
 
 ### 2.2 metro 本体
 
 ```text
-https://metro.nekomakura.space/v1/package/index
-https://metro.nekomakura.space/v1/package/<tag>.tar.gz
+https://nekomakura.space/metro/v1/package/index
+https://nekomakura.space/metro/v1/package/<tag>.tar.gz
 ```
 
 `<tag>` は `version_tag`（`0.3.0` → `v0-3-0`、`1.2.3-rc.1` → `v1-2-3-rc-1`）。
@@ -206,7 +206,7 @@ b3sum v0-3-0.tar.gz   # -> blake3:<hex> を index に入れる
 - `Content-Length` を正しく返す。
 - ディレクトリ一覧を返さない。
 - **別ホスト・別 port へ redirect しない**（クライアントは
-  `https://metro.nekomakura.space` の 443 以外を拒否する）。
+  `https://nekomakura.space` の 443、`/metro` 配下以外を Official として扱わない）。
 - `Content-Type`:
   - index: `application/json; charset=utf-8`
   - `.maps`: `application/octet-stream`
@@ -269,7 +269,7 @@ b3sum v0-3-0.tar.gz   # -> blake3:<hex> を index に入れる
 ## 8. 受け入れテスト
 
 ```sh
-BASE=https://metro.nekomakura.space
+BASE=https://nekomakura.space/metro
 
 # index が JSON で返る
 curl -sS -D - "$BASE/v1/addon/index" -o /tmp/addon.json

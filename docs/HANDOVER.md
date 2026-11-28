@@ -275,14 +275,15 @@ Start-VM -Name metro-test
 
 ### 状態
 
-- 版: **v0.3.2**（tag `releases/metro/v0.3.0` / `v0.3.1` / `v0.3.2`、`metro --version` = `metro 0.3.2`）
+- 版: **v0.3.3**（tag `releases/metro/v0.3.0` / `v0.3.1` / `v0.3.2` / `v0.3.3`、`metro --version` = `metro 0.3.3`）
 - branch: `metro`（upstream なし。push はまだ）
 - 最新の計画: `docs/ROADMAP.md`、決定: `docs/DECISIONS.md`、リリース: `docs/V0.3-RELEASE.md`
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0 を npm 公開済み
-- 配布物: `release/metro/v0.3.2/v0-3-2.tar.gz`（Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
+- 配布物: `release/metro/v0.3.3/v0-3-3.tar.gz`（Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
   0.3.2 の package を公開済み（index `latest` 0.3.2）。
-- 公開ゲート: 0.3.1 は native gate green。0.3.2 の aarch64 は cross-build で、2026-11-28 に RPi4 実機 smoke 済み。残るのはサイト配置のみ
+- 公開ゲート: 0.3.1 は native gate green。0.3.2 / 0.3.3 の aarch64 は cross-build。
+  0.3.3 でクライアント URL を `https://nekomakura.space/metro` に切替済み。
 
 ### v0.1 以降の主な追加
 

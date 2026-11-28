@@ -4,7 +4,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 ## 状態
 
-**v0.3.2**（2026-11-28）。v0.1 の最小核から v0.3 の collaboration / addon まで実装済みです。
+**v0.3.3**（2026-11-28）。v0.1 の最小核から v0.3 の collaboration / addon まで実装済みです。
 
 サポート対象は **Windows 11 NTFS** と **WSL2 Ubuntu x86_64（ext4）** です。ARM64 はリリース前の cross-check と RPI4 実機 smoke のみ対象です（`docs/DECISIONS.md` D27 / `docs/RELEASE.md`）。
 
@@ -20,7 +20,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 - `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
 - `addon/` / `package/`: addon / package の設計メモ（daemon は v0.4）
 - `sdk/`: `@neko-makura/metro-addon-sdk` 0.3.0（TypeScript、Timetable v0.1 / MetroAPI v1・v2 クライアント）
-- `release/metro/v0.3.2/`: 配布用 `v0-3-2.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
+- `release/metro/v0.3.3/`: 配布用 `v0-3-3.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
 
 ## ドキュメント
 
@@ -56,7 +56,7 @@ v0.1 の規範:
 - `docs/REMOTE.md`: remote プロトコル v1（SSH / fetch / push / pull / clone、D12）
 - `docs/CI.md`: CI/CD（local runner / PR CI / nightly benchmark）
 - `docs/RELEASE.md`: リリース手順（ARM64 cross-check / RPI4 smoke / SDK publish、D27-D29）
-- `docs/V0.3-RELEASE.md`: v0.3（0.3.0 / 0.3.1 / 0.3.2）のリリースノート・成果物・checksum・既知の制限
+- `docs/V0.3-RELEASE.md`: v0.3（0.3.0 / 0.3.1 / 0.3.2 / 0.3.3）のリリースノート・成果物・checksum・既知の制限
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
 - `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1-P4 実装済み）
 - `docs/VRW.md`: VRW / unsafe / addon capability / official native の仕様（D30–D33、V3 実装中）
@@ -166,7 +166,7 @@ cargo run --release -p metro-fuzz -- 1000000
 ```
 
 WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + deny/audit を実行する。
-リリース手順は `docs/RELEASE.md`、v0.3.2 の成果物は `docs/V0.3-RELEASE.md`。
+リリース手順は `docs/RELEASE.md`、v0.3.3 の成果物は `docs/V0.3-RELEASE.md`。
 
 ## 設計の要点
 
@@ -181,11 +181,14 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
 
 ## リリース
 
-- 現在: **v0.3.2**（2026-11-28）。`metro --version` は `metro 0.3.2`。
-- 配布物: `release/metro/v0.3.2/v0-3-2.tar.gz`
+- 現在: **v0.3.3**（2026-11-28）。`metro --version` は `metro 0.3.3`。
+- 配布物: `release/metro/v0.3.3/v0-3-3.tar.gz`
   （`windows-x86_64/metro.exe` / `linux-x86_64/metro` / `linux-aarch64/metro`）。
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
+  0.3.3 でクライアントの公式 URL を新ホストへ切り替えた。Official 信頼は
+  `nekomakura.space` の `/metro` 配下に限定し、旧ホストは互換のため残す。
 - checksum と公開手順: `docs/V0.3-RELEASE.md` / `docs/OFFICIAL-SITE.md` §12。
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0（npm 公開済み）。
-- ARM64 / RPi4 の release gate は 2026-11-27 に green。0.3.2 の aarch64 は Zig cross-build で、2026-11-28 に RPi4 実機 smoke 済み。
+- ARM64 / RPi4 の release gate は 2026-11-27 に green。0.3.3 の aarch64 は Zig cross-build。
+- 0.3.3 はクライアント URL を新ホスト `https://nekomakura.space/metro` に切り替えた。
 - 0.3.2 は公式サイトに公開済み（2026-11-28）。

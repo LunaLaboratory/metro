@@ -181,8 +181,8 @@ v0-3-0.tar.gz
 └── linux-x86_64/metro        # 0755
 ```
 
-- URL: `https://metro.nekomakura.space/v1/package/<tag>.tar.gz`
-- index: `https://metro.nekomakura.space/v1/package/index`
+- URL: `https://nekomakura.space/metro/v1/package/<tag>.tar.gz`
+- index: `https://nekomakura.space/metro/v1/package/index`
   （`versions.<ver> = { file, checksum }`）
 - checksum は `.tar.gz` 全体の BLAKE3。展開後のバイナリではない。
 - 旧 `/<tag>.exe` / `/<tag>` は提供しない。
@@ -251,6 +251,25 @@ b3sum v0-3-0.tar.gz
 - 契約: `OFFICIAL-SITE.md` §13（v1.4）で `linux-aarch64/metro` を追加。
 - 詳細: `docs/V0.3-RELEASE.md` の 0.3.1 節。
 
+## 0.3.3 リリース記録（2026-11-28）
+
+- 版: `0.3.3`（クライアント URL の新ホスト化。0.3.2 の成果物・tag は変更しない）。
+- tag: `releases/metro/v0.3.3`。
+- 成果物: `release/metro/v0.3.3/v0-3-3.tar.gz`（6,647,585 bytes）
+  - `windows-x86_64/metro.exe` 6,137,856 bytes（Windows ネイティブ）
+  - `linux-x86_64/metro` 5,905,192 bytes / 0755（WSL Ubuntu 26.04）
+  - `linux-aarch64/metro` 4,704,760 bytes / 0755（Zig 0.17.1 cross-build）
+  - BLAKE3 `9d16eec5e1bd0b43eed5f1ec1ccdbde62869974942dd308b135f6755afd5d204`
+  - SHA256 `9fdeacccafc5ccc08e6463591ea5901f8dfd61fceed97e8378add085088f3f36`
+- コード: `OFFICIAL_BASE` = `https://nekomakura.space/metro`、
+  `PACKAGE_BASE` = `https://nekomakura.space/metro/v1/package`。
+  Official 信頼は `nekomakura.space` の `/metro` 配下のみ。旧ホストは互換のため Official。
+- 確認: 3 バイナリの `--version` は `metro 0.3.3`。x86_64 Linux の
+  init / add / commit / status --json / fsck 成功。
+  WSL full CI（fmt / clippy / workspace / fault / no-fault / fuzz 1M /
+  10 spec 100% / perf gate / deny / audit）green。
+- サイト公開と aarch64 実機 smoke は次の手順で行う。
+
 ## 0.3.2 リリース記録（2026-11-28）
 
 - 版: `0.3.2`。
@@ -275,3 +294,4 @@ b3sum v0-3-0.tar.gz
   index `latest` 0.3.2、checksum `blake3:133f2b15a14386fb1441abf69f3649c2bd6c685f66d9b20f02a8eaaf0ff1c6d4`。
   サイト tar は 6,568,637 bytes、3 エントリ（Windows / Linux x86_64 / Linux aarch64）。
   旧ホスト `https://metro.nekomakura.space/` は 301。
+0.3.3 以降のクライアントは新 URL を直接使う。

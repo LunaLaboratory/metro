@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::addon_index::{parse_checksum, version_tag};
 
-pub const PACKAGE_BASE: &str = "https://metro.nekomakura.space/v1/package";
+pub const PACKAGE_BASE: &str = "https://nekomakura.space/metro/v1/package";
 pub const PACKAGE_INDEX_SCHEMA: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +91,7 @@ pub fn package_archive_file(tag: &str) -> String {
     format!("{tag}.tar.gz")
 }
 
-/// `https://metro.nekomakura.space/v1/package/index`
+/// `https://nekomakura.space/metro/v1/package/index`
 pub fn official_package_index_url() -> String {
     format!("{PACKAGE_BASE}/index")
 }
@@ -221,15 +221,15 @@ mod tests {
     fn builds_package_urls() {
         assert_eq!(
             official_package_index_url(),
-            "https://metro.nekomakura.space/v1/package/index"
+            "https://nekomakura.space/metro/v1/package/index"
         );
         assert_eq!(
             official_package_archive_url("0.3.0").unwrap(),
-            "https://metro.nekomakura.space/v1/package/v0-3-0.tar.gz"
+            "https://nekomakura.space/metro/v1/package/v0-3-0.tar.gz"
         );
         assert_eq!(
             official_package_archive_url("1.2.3-rc.1").unwrap(),
-            "https://metro.nekomakura.space/v1/package/v1-2-3-rc-1.tar.gz"
+            "https://nekomakura.space/metro/v1/package/v1-2-3-rc-1.tar.gz"
         );
         assert!(official_package_archive_url("v0.3.0").is_err());
         assert!(official_package_archive_url("0.3").is_err());
@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(parsed.latest_version(), Some("0.3.0"));
         assert_eq!(
             parsed.latest_archive_url().unwrap().as_deref(),
-            Some("https://metro.nekomakura.space/v1/package/v0-3-0.tar.gz")
+            Some("https://nekomakura.space/metro/v1/package/v0-3-0.tar.gz")
         );
         assert!(parsed.version("0.3.0").is_some());
         assert!(parsed.version("9.9.9").is_none());
