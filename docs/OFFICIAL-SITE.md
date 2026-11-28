@@ -615,3 +615,10 @@ v0-3-1.tar.gz
 - 2026-11-24: v1.3 §12 に単一 `.tar.gz` 配布（windows-x86_64 / linux-x86_64 同梱）と
   index schema の変更を追記。
 - 2026-11-28: v1.4 §13 に `linux-aarch64` の同梱と受け入れ条件を追記。
+
+## 14. 0.3.2 の ARM64 について（2026-11-28）
+
+0.3.2 の linux-aarch64/metro は Zig 0.17.1 の cross-build で、
+RPi4 実機 smoke はリリース時点で未実施（device powered off）。
+配布レイアウトは §13 の 3 エントリのまま。RPi4 復帰後に smoke し、
+必要なら 0.3.3 で差し替える。

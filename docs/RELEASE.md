@@ -250,3 +250,22 @@ b3sum v0-3-0.tar.gz
   - 転送後の tar SHA256 がローカルと一致。
 - 契約: `OFFICIAL-SITE.md` §13（v1.4）で `linux-aarch64/metro` を追加。
 - 詳細: `docs/V0.3-RELEASE.md` の 0.3.1 節。
+
+## 0.3.2 リリース記録（2026-11-28）
+
+- 版: `0.3.2`。
+- tag: `releases/metro/v0.3.2`。
+- 成果物: `release/metro/v0.3.2/v0-3-2.tar.gz`（6,644,623 bytes）
+  - `windows-x86_64/metro.exe` 6,151,680 bytes
+  - `linux-x86_64/metro` 5,903,264 bytes / 0755
+  - `linux-aarch64/metro` 4,703,768 bytes / 0755（Zig 0.17.1 cross-build）
+  - BLAKE3 `f1f594f34f971208f316a4bd342e5d1a8ac0b7b4b8dbf80f6436d8acda1a7d28`
+  - SHA256 `73ab6d5a5f01af7331fc6f972d35bfba442577512c529f1d3cdbff01481c086a`
+- 内容: `recover --list` / `--to`、`fsck --prune-corrupt`。
+- Cargo: `metro-vcs` 0.1.0 を crates.io に公開（名前確保、機能なし）。
+- 確認:
+  - Windows / Linux x86_64 の `--version` は `metro 0.3.2`。
+  - Linux x86_64 で init / add / commit / fsck 成功。
+- **未実施**: 0.3.2 aarch64 の RPi4 実機 smoke（リリース時に電源 off）。
+  `file` で ARM aarch64 を確認済み。復帰後に smoke し、必要なら 0.3.3 で差し替える。
+- 詳細: `docs/V0.3-RELEASE.md` の 0.3.2 節。

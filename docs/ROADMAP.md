@@ -51,8 +51,8 @@
 
 ### 2026-11-26 現在地（v0.3.0）
 
-- v0.1.x / v0.2 / v0.3 の機能実装は完了。`metro 0.3.1` の配布物を
-  `release/metro/v0.3.1/` に作成した（ARM64 同梱、公開は公式サイト運用待ち）。
+- v0.1.x / v0.2 / v0.3 の機能実装は完了。`metro 0.3.2` の配布物を
+  `release/metro/v0.3.2/` に作成した（ARM64 同梱、公開は公式サイト運用待ち）。
 - 2026-11-21 レビューの M-1〜M-27、O-1（push 側 lock）、`metro index rebase` まで対応済み。
 - 未完了: 公式サイトの公開と未決 4 件、v0.4 daemon / addon 自動実行、`metro-sync`、
   pack delta。
@@ -384,7 +384,7 @@ v0.2.0 line 基本
 9. line 基本（tag / line add/change/end）の設計確定 — 完了（`V0.2-LINE.md`）
 10. branchline / sideline の最小 e2e — 完了（v0.2.1 / v0.2.2）
 11. v0.3 性能ワークストリーム（D13 / D14 決議後、`PERF-ADVISORY-2026-11-08.md`）
-12. v0.3.1 リリース整備 — 3 プラットフォーム同梱・ARM64 gate 完了（2026-11-28）。公開が残り
+12. v0.3.2 リリース整備 — 3 プラットフォーム同梱・ARM64 は cross-build（2026-11-28）。公開が残り
 
 ---
 
@@ -425,7 +425,7 @@ v0.2.0 line 基本
 | 100k durability 比較（WSL / NTFS） | 完了 | WSL 3 反復、NTFS 3 反復 interleaved |
 | unsafe × 電源断 VM | 完了（危険性を確認） | 10 ラウンド、critical baseline 10/10、unsafe HEAD 0/10 |
 | 壊れた HEAD の復旧 | 実装済み（未リリース） | `recover --list` / `--to` / `fsck --prune-corrupt` |
-| 配布（x86_64 / ARM64） | 0.3.1 まで完了 | `v0-3-1.tar.gz`、RPi4 gate |
+| 配布（x86_64 / ARM64） | 0.3.2 まで完了 | `v0-3-2.tar.gz`、ARM64 は cross-build |
 | 公式サイト公開 | 未着手 | index の 4 未決 + 配信基盤 |
 | v1.0 format freeze | 未着手 | 前提タスクが残る |
 
@@ -435,9 +435,11 @@ v0.2.0 line 基本
 
 1. 公式サイト公開（`OFFICIAL-SITE-IMPLEMENTATION.md` §9 の未決 4 件）
    - index の `api` フィールド、`_latest.maps`、版の保持、公開承認フロー
-2. 0.3.2 リリース
+2. **0.3.2 リリース（完了）**
    - `recover --list` / `--to` / `fsck --prune-corrupt` を含む
    - version bump、Windows / Linux x86_64 / Linux aarch64 の再ビルド、tag
+   - aarch64 は Zig cross-build。RPi4 実機 smoke は復帰後に実施
+   - Cargo パッケージ `metro-vcs` 0.1.0 を crates.io に公開（名前確保）
 
 **P1: v0.4（協調・自動化）**
 
