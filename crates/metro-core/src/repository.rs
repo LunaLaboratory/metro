@@ -1508,9 +1508,12 @@ impl Repository {
     /// worktree (deletions). Untracked files appear with `None`.
     pub fn worktree_diff_state(&self) -> Result<BTreeMap<String, Option<ObjectId>>, CoreError> {
         let index = self.read_index()?;
-        let scan = worktree::scan_worktree(&self.root)?;
+        let worktree::WorktreeScan {
+            files: scanned_files,
+            ignore,
+        } = worktree::scan_worktree(&self.root)?;
         let mut state = BTreeMap::new();
-        let mut files = scan.files.into_iter().peekable();
+        let mut files = scanned_files.into_iter().peekable();
         for entry in index.entries() {
             while let Some((path, _)) = files.peek() {
                 if path.as_str() >= entry.path.as_str() {
@@ -1539,7 +1542,9 @@ impl Repository {
             }
         }
         for (path, _) in files {
-            state.insert(path, None);
+            if !ignore.is_ignored(&path, false) {
+                state.insert(path, None);
+            }
         }
         Ok(state)
     }
@@ -1612,10 +1617,21 @@ impl Repository {
     /// Stage files, or directories recursively. Returns the number of staged
     /// paths. Missing paths are an error (use `add_all_tracked` for deletions).
     pub fn add_paths(&self, paths: &[String]) -> Result<usize, CoreError> {
+        self.add_paths_with_force(paths, false)
+    }
+
+    /// Stage paths, optionally including files excluded by `.gitignore` /
+    /// `.metroignore`. `.git` and `.metro` are never staged.
+    pub fn add_paths_with_force(&self, paths: &[String], force: bool) -> Result<usize, CoreError> {
         self.with_line_tx(|tx| {
             self.ensure_line_open()?;
             self.recover_locked(tx)?;
             let mut index = self.read_index()?;
+            let tracked: BTreeSet<String> = index
+                .entries()
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect();
             let mut files = BTreeSet::new();
             for path in paths {
                 let relative = worktree::normalize_relative(path)?;
@@ -1631,8 +1647,19 @@ impl Repository {
                     return Err(CoreError::SymlinkUnsupported(relative));
                 }
                 if metadata.is_dir() {
-                    files.extend(worktree::list_files_under(&self.root, &relative)?);
+                    if !force && worktree::is_dir_ignored(&self.root, &relative, &tracked)? {
+                        return Err(CoreError::IgnoredPath(relative));
+                    }
+                    files.extend(worktree::list_files_for_add(
+                        &self.root, &relative, &tracked, force,
+                    )?);
                 } else if metadata.is_file() {
+                    if !force
+                        && !tracked.contains(&relative)
+                        && worktree::is_path_ignored(&self.root, &relative, false)?
+                    {
+                        return Err(CoreError::IgnoredPath(relative));
+                    }
                     files.insert(relative);
                 } else {
                     return Err(CoreError::InvalidPath(relative));
@@ -2005,6 +2032,10 @@ impl Repository {
         let walk_start = profile::stamp();
         let scan = worktree::scan_worktree(&self.root)?;
         profile::since(profile::STATUS_WALK, walk_start);
+        let worktree::WorktreeScan {
+            files: scanned_files,
+            ignore,
+        } = scan;
         let head_start = profile::stamp();
         let (head_entries, mounts) = self.tree_entries_and_mounts_at(head)?;
         profile::since(profile::STATUS_HEAD, head_start);
@@ -2054,7 +2085,7 @@ impl Repository {
         let stat_start = profile::stamp();
         let mut unstaged = Vec::new();
         let mut untracked = Vec::new();
-        let mut files = scan.files.into_iter().peekable();
+        let mut files = scanned_files.into_iter().peekable();
         for entry in index.entries() {
             while let Some((path, _)) = files.peek() {
                 if path.as_str() >= entry.path.as_str() {
@@ -2107,6 +2138,10 @@ impl Repository {
             }
         }
         profile::since(profile::STATUS_STAT, stat_start);
+
+        // Ignored untracked files are not reported. Tracked files stay visible
+        // even when a later `.gitignore` / `.metroignore` matches them.
+        untracked.retain(|path| !ignore.is_ignored(path, false));
 
         // Sparse view: tracked files outside the view are not materialized, so
         // their absence is not a deletion. Staged changes stay index-wide.
@@ -8273,6 +8308,140 @@ mod tests {
         let index = repo.read_index().unwrap();
         assert_eq!(index.entries().len(), 2);
         assert_eq!(index.entries()[0].path, "src/a.rs");
+    }
+
+    fn index_paths(repo: &Repository) -> Vec<String> {
+        repo.read_index()
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    fn ignore_fixture(dir: &TestDir) {
+        write(dir, ".gitignore", "target/\n*.log\n!keep.log\n");
+        write(dir, ".metroignore", "node_modules/\n");
+        write(dir, "target/out.bin", "x");
+        write(dir, "debug.log", "x");
+        write(dir, "keep.log", "x");
+        write(dir, "node_modules/pkg/index.js", "x");
+        write(dir, "src/main.rs", "x");
+        write(
+            dir,
+            ".git/config",
+            "url = https://token@example.com/repo.git\n",
+        );
+    }
+
+    #[test]
+    fn add_respects_ignore_files_and_never_stages_dot_git() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        ignore_fixture(&dir);
+
+        let count = repo.add_paths(&[".".to_owned()]).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(
+            index_paths(&repo),
+            vec![
+                ".gitignore".to_owned(),
+                "keep.log".to_owned(),
+                "src/main.rs".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn add_force_includes_ignored_files_but_not_git_or_metro() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        ignore_fixture(&dir);
+
+        let count = repo.add_paths_with_force(&[".".to_owned()], true).unwrap();
+        assert_eq!(count, 6);
+        let paths = index_paths(&repo);
+        assert!(paths.contains(&"debug.log".to_owned()));
+        assert!(paths.contains(&"target/out.bin".to_owned()));
+        assert!(paths.contains(&"node_modules/pkg/index.js".to_owned()));
+        assert!(!paths.iter().any(|path| path.starts_with(".git/")));
+        assert!(!paths.iter().any(|path| path.starts_with(".metro/")));
+    }
+
+    #[test]
+    fn add_rejects_explicit_ignored_path_without_force() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, ".gitignore", "*.log\n");
+        write(&dir, "debug.log", "x");
+
+        let error = repo.add_paths(&["debug.log".to_owned()]).unwrap_err();
+        assert!(matches!(error, CoreError::IgnoredPath(path) if path == "debug.log"));
+        assert_eq!(
+            repo.add_paths_with_force(&["debug.log".to_owned()], true)
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn tracked_files_stay_addable_after_they_become_ignored() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "debug.log", "one\n");
+        repo.add_paths(&["debug.log".to_owned()]).unwrap();
+        repo.commit("first").unwrap();
+
+        write(&dir, ".gitignore", "*.log\n");
+        write(&dir, "debug.log", "two\n");
+        assert_eq!(repo.add_paths(&["debug.log".to_owned()]).unwrap(), 1);
+        let status = repo.status().unwrap();
+        assert!(status.staged.iter().any(|entry| entry.path == "debug.log"));
+    }
+
+    #[test]
+    fn status_hides_ignored_untracked_files_but_keeps_tracked() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "tracked.txt", "one\n");
+        write(&dir, "ignored.txt", "one\n");
+        repo.add_paths(&["tracked.txt".to_owned()]).unwrap();
+        repo.commit("first").unwrap();
+
+        write(&dir, ".gitignore", "ignored.txt\n");
+        repo.add_paths(&[".gitignore".to_owned()]).unwrap();
+        let _ = repo.commit("ignore");
+        write(&dir, "tracked.txt", "two\n");
+        write(&dir, "ignored.txt", "two\n");
+
+        let status = repo.status().unwrap();
+        assert!(status.untracked.is_empty(), "{:?}", status.untracked);
+        assert_eq!(
+            status.unstaged,
+            vec![StatusEntry {
+                path: "tracked.txt".to_owned(),
+                kind: ChangeKind::Modified,
+            }]
+        );
+    }
+
+    #[test]
+    fn nested_ignore_files_apply_to_subdirectories() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, ".gitignore", "*.log\n");
+        write(&dir, "sub/.gitignore", "*.tmp\n");
+        write(&dir, "sub/a.tmp", "x");
+        write(&dir, "sub/b.txt", "x");
+        write(&dir, "sub/deep/c.tmp", "x");
+        write(&dir, "sub/debug.log", "x");
+
+        let count = repo.add_paths(&["sub".to_owned()]).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            index_paths(&repo),
+            vec!["sub/.gitignore".to_owned(), "sub/b.txt".to_owned()]
+        );
     }
 
     #[test]

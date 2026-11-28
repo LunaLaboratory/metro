@@ -19,6 +19,7 @@ pub mod device_config;
 pub mod diff;
 pub mod error;
 pub mod fsck;
+pub mod ignore;
 pub mod index;
 pub mod line;
 pub mod merge;

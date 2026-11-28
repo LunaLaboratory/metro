@@ -3,6 +3,7 @@
 //! These functions never delete or modify files. They only enumerate and hash
 //! what is on disk so `status`, `add`, and `checkout` can make decisions.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,11 +12,12 @@ use metro_domain::{Blob, FileMode, Object, ObjectId};
 use metro_format::{encode_object, object_id};
 
 use crate::error::CoreError;
+use crate::ignore::IgnoreRules;
 
 /// Names that are never part of the tree. `FORMAT.md` forbids entry names
-/// starting with `.metro`, so skipping them here is consistent.
+/// starting with `.metro`, and Git metadata must never be staged.
 pub fn is_ignored_name(name: &str) -> bool {
-    name.starts_with(".metro")
+    name.starts_with(".metro") || name == ".git"
 }
 
 /// The few metadata fields `status` needs. Keeping this compact instead of
@@ -67,6 +69,14 @@ pub struct WorktreeScan {
     /// `/`-separated relative paths with their (symlink-following-free) metadata,
     /// sorted by path.
     pub files: Vec<(String, WorktreeFile)>,
+    /// `.gitignore` / `.metroignore` rules collected during the walk.
+    pub ignore: IgnoreRules,
+}
+
+impl WorktreeScan {
+    pub fn is_ignored(&self, path: &str, is_dir: bool) -> bool {
+        self.ignore.is_ignored(path, is_dir)
+    }
 }
 
 /// Recursively list files below `root` as `/`-separated relative paths.
@@ -86,7 +96,10 @@ pub fn scan_worktree(root: &Path) -> Result<WorktreeScan, CoreError> {
 }
 
 fn scan_under(root: &Path, prefix: &str) -> Result<WorktreeScan, CoreError> {
-    let mut scan = WorktreeScan { files: Vec::new() };
+    let mut scan = WorktreeScan {
+        files: Vec::new(),
+        ignore: IgnoreRules::default(),
+    };
     walk(root, prefix, &mut scan)?;
     scan.files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(scan)
@@ -101,7 +114,152 @@ pub fn list_files_under(root: &Path, relative: &str) -> Result<Vec<String>, Core
         .collect())
 }
 
+/// List files below `root/relative` for `add`, applying `.gitignore` and
+/// `.metroignore`.
+///
+/// Ignored files are skipped unless they are already tracked, matching Git's
+/// rule that ignore patterns do not hide tracked content. `force` includes
+/// ignored untracked files as well, but `.git` and `.metro` are always skipped.
+pub fn list_files_for_add(
+    root: &Path,
+    relative: &str,
+    tracked: &BTreeSet<String>,
+    force: bool,
+) -> Result<Vec<String>, CoreError> {
+    let mut scan = WorktreeScan {
+        files: Vec::new(),
+        ignore: IgnoreRules::default(),
+    };
+    load_ancestor_levels(root, relative, true, &mut scan.ignore)?;
+    walk_add(root, relative, tracked, force, &mut scan)?;
+    scan.files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(scan.files.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Whether an explicitly named path is excluded by an ignore file.
+pub fn is_path_ignored(root: &Path, relative: &str, is_dir: bool) -> Result<bool, CoreError> {
+    let mut rules = IgnoreRules::default();
+    load_ancestor_levels(root, relative, is_dir, &mut rules)?;
+    Ok(rules.is_ignored(relative, is_dir))
+}
+
+/// Whether a directory argument is entirely ignored. Directories that contain
+/// tracked files are not treated as ignored; those files still need staging.
+pub fn is_dir_ignored(
+    root: &Path,
+    relative: &str,
+    tracked: &BTreeSet<String>,
+) -> Result<bool, CoreError> {
+    if relative.is_empty() || has_tracked_prefix(tracked, relative) {
+        return Ok(false);
+    }
+    is_path_ignored(root, relative, true)
+}
+
+fn load_ancestor_levels(
+    root: &Path,
+    path: &str,
+    is_dir: bool,
+    rules: &mut IgnoreRules,
+) -> Result<(), CoreError> {
+    rules.load_level(root, "")?;
+    let parent = if is_dir { path } else { parent_relative(path) };
+    let mut directory = String::new();
+    for component in parent.split('/').filter(|part| !part.is_empty()) {
+        if directory.is_empty() {
+            directory.push_str(component);
+        } else {
+            directory.push('/');
+            directory.push_str(component);
+        }
+        rules.load_level(root, &directory)?;
+    }
+    Ok(())
+}
+
+fn walk_add(
+    root: &Path,
+    prefix: &str,
+    tracked: &BTreeSet<String>,
+    force: bool,
+    scan: &mut WorktreeScan,
+) -> Result<(), CoreError> {
+    scan.ignore.load_level(root, prefix)?;
+    let directory = if prefix.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(prefix)
+    };
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|name| {
+            CoreError::UnsupportedPathEncoding(name.to_string_lossy().into_owned())
+        })?;
+        if is_ignored_name(&name) {
+            continue;
+        }
+        let relative = join_relative(prefix, &name);
+        let metadata = entry.metadata()?;
+        metro_storage::profile::counters::inc(metro_storage::profile::counters::WORKTREE_STATS);
+        if is_reparse_point(&metadata) {
+            if !force && !tracked.contains(&relative) && scan.ignore.is_ignored(&relative, false) {
+                continue;
+            }
+            scan.files
+                .push((relative, WorktreeFile::from_metadata(&metadata)));
+            continue;
+        }
+        let file_type = metadata.file_type();
+        if file_type.is_dir() {
+            if !force
+                && !has_tracked_prefix(tracked, &relative)
+                && scan.ignore.is_ignored(&relative, true)
+            {
+                continue;
+            }
+            walk_add(root, &relative, tracked, force, scan)?;
+        } else if file_type.is_file() || file_type.is_symlink() {
+            if !force && !tracked.contains(&relative) && scan.ignore.is_ignored(&relative, false) {
+                continue;
+            }
+            scan.files
+                .push((relative, WorktreeFile::from_metadata(&metadata)));
+        }
+    }
+    Ok(())
+}
+
+fn join_relative(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        let mut path = String::with_capacity(prefix.len() + 1 + name.len());
+        path.push_str(prefix);
+        path.push('/');
+        path.push_str(name);
+        path
+    }
+}
+
+fn parent_relative(path: &str) -> &str {
+    path.rfind('/').map_or("", |index| &path[..index])
+}
+
+fn has_tracked_prefix(tracked: &BTreeSet<String>, dir: &str) -> bool {
+    if dir.is_empty() {
+        return !tracked.is_empty();
+    }
+    let mut prefix = String::with_capacity(dir.len() + 1);
+    prefix.push_str(dir);
+    prefix.push('/');
+    tracked
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|path| path.starts_with(&prefix))
+}
+
 fn walk(root: &Path, prefix: &str, scan: &mut WorktreeScan) -> Result<(), CoreError> {
+    scan.ignore.load_level(root, prefix)?;
     let directory = if prefix.is_empty() {
         root.to_path_buf()
     } else {

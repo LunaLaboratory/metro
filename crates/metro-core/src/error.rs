@@ -42,6 +42,10 @@ pub enum CoreError {
     NoChanges,
     UnbornHead,
     InvalidPath(String),
+    /// An ignore file could not be read or contains an invalid pattern.
+    Ignore(String),
+    /// An explicitly named path is excluded by `.gitignore` / `.metroignore`.
+    IgnoredPath(String),
     PathNotFound(String),
     NotImplemented(&'static str),
     InvalidRevision(String),
@@ -140,6 +144,11 @@ impl std::fmt::Display for CoreError {
             Self::NoChanges => f.write_str("nothing to commit"),
             Self::UnbornHead => f.write_str("head is unborn"),
             Self::InvalidPath(path) => write!(f, "invalid path: {path}"),
+            Self::Ignore(message) => write!(f, "ignore rule error: {message}"),
+            Self::IgnoredPath(path) => write!(
+                f,
+                "path is ignored by .gitignore or .metroignore: {path} (use add --force to include it)"
+            ),
             Self::PathNotFound(path) => write!(f, "path not found: {path}"),
             Self::NotImplemented(what) => write!(f, "not implemented: {what}"),
             Self::InvalidRevision(value) => write!(f, "invalid revision: {value}"),

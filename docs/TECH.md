@@ -564,10 +564,10 @@ mode = "critical"
 2. index と作業ツリーを stat 比較
 3. 差分のあるファイルだけハッシュ → unstaged
 4. 未追跡ファイルを walk
-5. `.metroignore` / ユーザー ignore を適用
+5. `.gitignore` / `.metroignore` を untracked に適用
 
 - racy timestamp: index 書き込み時刻と mtime が近い場合は再ハッシュする。
-- walk は `ignore` crate、ハッシュは `rayon`。
+- walk は自前実装、ignore の glob 照合は `glob` crate。
 - 大小文字衝突は Windows で検出する。
 
 ### 5.2 diff
@@ -1077,7 +1077,7 @@ metro shell-init <bash|zsh|pwsh>
 
 1. `metro verify` の JSON スキーマ: 基本形 `{ok, entries[]}` を v0.1 で定義し、詳細は v0.2
 2. Windows Restart Manager: v0.2
-3. `ignore` crate の `.metroignore`: v0.1 で検証
+3. `.gitignore` / `.metroignore`: 次パッチで実装（`glob` crate、nested 対応）。ユーザー global ignore は未実装
 4. `metro checkout --from <rev>`: v0.2
 5. `gc/` の retention と mark root: v0.2
 6. packfile / remote: v0.2 以降

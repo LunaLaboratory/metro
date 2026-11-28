@@ -48,7 +48,7 @@ options:
 
 commands:
   init [--durability critical|unsafe] [<dir>]
-  add <path>... | add -A
+  add [-f|--force] <path>... | add -A
   commit -m <msg> [--sign <key-id>]
   config get durability.mode [--json]
   config set durability.mode <critical|unsafe> [--yes]
@@ -4855,6 +4855,12 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .unwrap_or_else(|| format!("{name}@localhost"));
     warn_if_onedrive(&target);
     warn_if_mnt_path(&target);
+    if !global.quiet && target.join(".git").exists() {
+        eprintln!(
+            "warning: .git found in {}; metro ignores .git/ and does not import Git history",
+            target.display()
+        );
+    }
     Repository::init_with_durability(&target, name, email, durability)?;
     if durability == Durability::Unsafe {
         eprintln!(
@@ -5056,11 +5062,24 @@ fn warn_if_mnt_path(target: &Path) {
 }
 
 fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
-    if args.is_empty() {
-        return Err(usage("add requires <path>... or -A"));
+    let mut force = false;
+    let mut all_tracked = false;
+    let mut raw_paths = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-A" => all_tracked = true,
+            "-f" | "--force" => force = true,
+            _ => raw_paths.push(arg),
+        }
     }
-    let repo = global.open()?;
-    if args.len() == 1 && args[0] == "-A" {
+    if all_tracked {
+        if !raw_paths.is_empty() {
+            return Err(usage("-A cannot be combined with explicit paths"));
+        }
+        if force {
+            return Err(usage("--force cannot be combined with -A"));
+        }
+        let repo = global.open()?;
         let count = repo.add_all_tracked()?;
         if global.json {
             println!("{{\"staged\":{count}}}");
@@ -5069,14 +5088,15 @@ fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
         return Ok(EXIT_OK);
     }
-    if args.iter().any(|arg| arg == "-A") {
-        return Err(usage("-A cannot be combined with explicit paths"));
+    if raw_paths.is_empty() {
+        return Err(usage("add requires <path>... or -A"));
     }
-    let paths: Vec<String> = args
+    let repo = global.open()?;
+    let paths: Vec<String> = raw_paths
         .iter()
         .map(|arg| repo_relative(&repo, arg))
         .collect::<Result<_, _>>()?;
-    let count = repo.add_paths(&paths)?;
+    let count = repo.add_paths_with_force(&paths, force)?;
     if global.json {
         println!("{{\"staged\":{count}}}");
     } else if !global.quiet {

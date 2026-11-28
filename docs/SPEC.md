@@ -479,7 +479,7 @@ ref は動かさない。
 2. index と作業ツリーを stat で比較
 3. 差分があるファイルだけハッシュ → unstaged
 4. 未追跡ファイルを walk
-5. `.metroignore` とユーザー ignore を適用
+5. `.gitignore` / `.metroignore` を適用（untracked のみ）
 
 - 出力: staged / unstaged / untracked の 3 セクション。
 - `--short` と `--json` を用意。
@@ -487,10 +487,15 @@ ref は動かさない。
 
 ### 8.3 ignore
 
-- `.metroignore`（リポジトリルートと各ディレクトリ）
-- `~/.config/metro/ignore`（ユーザー）
-- gitignore 風の glob、`!` 否定、`#` コメント。
-- 将来 `.metro/info/exclude` を追加。
+- `.gitignore` と `.metroignore`（リポジトリルートと各ディレクトリ）。
+  `.metroignore` は同一ディレクトリの `.gitignore` より優先する。
+- `*` / `?` / `**` / `[]`、`!` 否定、`#` コメント、末尾 `/` の
+  directory-only、先頭 `/` の anchor をサポートする。
+- `.git` と `.metro*` は規則に関係なく常に無視する。
+- `add .` / `add <dir>` は無視された untracked file を stage しない。
+  明示指定は `-f` / `--force` が必要。
+- ユーザー global ignore（`~/.config/metro/ignore`）と
+  `.metro/info/exclude` は未実装。
 
 ---
 

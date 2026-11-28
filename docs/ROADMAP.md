@@ -55,6 +55,9 @@
   `release/metro/v0.3.3/` に作成した（ARM64 同梱）。0.3.3 でクライアント URL を
   `https://nekomakura.space/metro` に切り替えた。
 - 2026-11-21 レビューの M-1〜M-27、O-1（push 側 lock）、`metro index rebase` まで対応済み。
+- 2026-11-29: 実用性レビューの P0-1 に対応（未リリース）。`.git` / `.metro` を
+  常時除外し、`.gitignore` / `.metroignore` を `add` と `status` に適用する。
+  `add --force` と、`.git` がある場合の `init` 警告を追加した。
 - 未完了: 公式サイトの公開と未決 4 件、v0.4 daemon / addon 自動実行、`metro-sync`、
   pack delta。
 - 実装済み（未リリース）: unsafe 電源断後の `recover --list` / `recover --to` と
@@ -443,6 +446,8 @@ v0.2.0 line 基本
    - Cargo パッケージ `metro-vcs` 0.1.0 を crates.io に公開（名前確保）
    - **0.3.3（2026-11-28）**: クライアント URL を新ホストへ切替。
      Official 信頼は `nekomakura.space` の `/metro` 配下に限定。公開済み、RPi4 smoke 済み
+   - **次パッチ（未リリース）**: 実用性 P0-1。`.git` / `.metro` の常時除外、
+     `.gitignore` / `.metroignore` の適用、`add --force`、`init` の `.git` 警告
 
 **P1: v0.4（協調・自動化）**
 

@@ -185,6 +185,47 @@ fn init_durability_unsafe_is_explicit_and_visible() {
 }
 
 #[test]
+fn init_warns_when_dot_git_is_present() {
+    let dir = TestDir::new();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".git/config"), b"x").unwrap();
+    let output = metro(&dir, &["init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("warning: .git found"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn add_force_includes_ignored_path_and_never_stages_dot_git() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".git/config"), b"token").unwrap();
+    fs::write(dir.path().join(".gitignore"), b"*.log\n").unwrap();
+    fs::write(dir.path().join("debug.log"), b"x").unwrap();
+
+    let all = metro(&dir, &["add", "."]);
+    assert!(all.status.success(), "{}", stderr(&all));
+    let rejected = metro(&dir, &["add", "debug.log"]);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(
+        stderr(&rejected).contains("use add --force"),
+        "{}",
+        stderr(&rejected)
+    );
+
+    let forced = metro(&dir, &["add", "--force", "debug.log"]);
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    let status = metro(&dir, &["status", "--short"]);
+    let text = stdout(&status);
+    assert!(text.contains("A  debug.log"), "{text}");
+    assert!(!text.contains(".git/config"), "{text}");
+}
+
+#[test]
 fn unsafe_add_skips_file_fsync() {
     for (mode, expect_fsync) in [("critical", true), ("unsafe", false)] {
         let dir = TestDir::new();

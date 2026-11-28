@@ -99,12 +99,18 @@ metro init [<dir>]
 
 ```text
 metro add <path>...
+metro add -f|--force <path>...
 metro add -A
 ```
 
 - `<path>` は file / directory。directory は再帰。
-- `.metro` 配下は無視する。
-- `.metroignore` は v0.1 では実装しない。ignore は v0.2。
+- `.git` と `.metro*` は常に無視する（`--force` でも追加できない）。
+- `.gitignore` と `.metroignore` を各ディレクトリで読む。`.metroignore` は
+  同じディレクトリの `.gitignore` より優先する。深いディレクトリの規則が優先。
+- 無視された untracked file は `add <dir>` / `add .` では stage しない。
+  明示的に file を指定した場合はエラーにし、`-f` / `--force` で追加できる。
+- 既に tracked の file は、後から ignore 規則に一致しても stage できる。
+- `.metroignore` 自身は `.metro*` 予約名のため commit できない（ローカル設定）。
 - untracked file を index に追加する。
 - tracked file の変更を stage する。
 - `-A` は tracked file の削除も stage する。untracked file は stage しない。
@@ -136,6 +142,8 @@ metro status [--short] [--json]
 - index と HEAD tree を比較 → staged。
 - working tree と index を比較 → unstaged。
 - working tree の untracked を列挙。
+- ignore された untracked file は `untracked` に出さない。tracked file は
+  ignore 規則に一致しても表示する。
 - `--short`: 1 行 1 entry。
 - `--json`: 下記スキーマ。
 

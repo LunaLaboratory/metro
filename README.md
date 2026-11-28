@@ -102,9 +102,10 @@ v0.1 の規範:
 - ストレージ: chunking（閾値は repo 単位） / pack / `gc --pack|--prune-packed|--compact` / 到達可能性 GC
 - 署名: `key generate|list|trust|revoke` / `verify` / commit v2 / owners / policy / audit hash chain
 - 協調: `merge`（3-way、`--abort`） / view（sparse） / pin（GC root）
-- remote: ライブラリ実装済み（SSH / `file://`、fetch / push / pull / clone）。CLI は `REMOTE_CLI_ENABLED = false` の間は無効
+- remote: ライブラリ実装済み（SSH / `file://`、fetch / push / pull / clone）。CLI は `REMOTE_CLI_ENABLED = false` の間は利用者向けには未提供
 - addon / package: `.maps` の build / install / verify / grant / apply / run、official trust、MetroAPI v2
 - durability: `critical`（既定） / `unsafe`（fsync のみ省略。gc / pack / prune は critical 固定）
+- ignore: `.gitignore` / `.metroignore`（各ディレクトリ、`add --force`、`status` は ignored untracked を非表示）
 - index: v2（`base_head` / `base_assumed`）、`metro index migrate`、`metro index rebase`
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0
 
@@ -113,13 +114,14 @@ v0.3 に含めない（v0.4 以降）:
 - addon daemon / 自動実行（D25）
 - `metro-sync`
 - pack の delta 圧縮（M-6）
-- 公式サイトの公開・配信運用
+- addon index の公開運用（未決 4 件）とユーザー global ignore
 
 ## 使い方
 
 ```sh
 metro init
-metro add .                 # ディレクトリは再帰
+metro add .                 # ディレクトリは再帰（.gitignore / .metroignore を適用）
+metro add -f ignored.log    # ignore された file を明示的に追加
 metro add -A                # tracked の変更・削除を stage
 metro commit -m "message" [--sign <key-id>]
 metro status [--short] [--json]

@@ -191,8 +191,8 @@
 | JSON エラー形式 | OK | `--json` 時に stderr へ code/message/retryable | |
 | status / log / show / fsck の JSON schema | PARTIAL | 実装済み、`show` は tree/blob も返す | |
 | untracked を暗黙削除しない | OK | checkout / test | |
-| `.metro` を entry にしない | OK | `is_ignored_name` | |
-| `.metroignore` は v0.2 | N/A | なし | |
+| `.git` / `.metro` を entry にしない | OK | `is_ignored_name`、`add --force` テスト | |
+| `.gitignore` / `.metroignore` を適用 | OK | `ignore.rs`、add / status テスト | |
 | `reset --hard` を提供しない | OK | usage error | |
 
 ---
