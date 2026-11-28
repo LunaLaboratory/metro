@@ -245,6 +245,10 @@ metro recover
 - writer lock の下で `index.next` の apply / discard、index の再構築を行う。
 - `fsck` の警告から案内される復旧コマンド。
 
+> **2026-11-28 追記（未リリース）**: `metro recover --list [--limit N]` と
+> `metro recover --to <commit>` を追加した。HEAD が存在しない object を指す
+> unsafe 電源断の復旧用。詳細は `RECOVERY.md` §2.3。次のパッチ（0.3.2 予定）に含める。
+
 ---
 
 ## 6. 終了コード

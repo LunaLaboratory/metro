@@ -63,7 +63,7 @@ commands:
   fsck [--rebuild-index] [--prune-temp] [--orphans]
   index migrate [--force] [--json]
   index rebase [--from <rev>] [--ours|--theirs] [--discard-staged] [--json]
-  recover
+  recover [--to <rev> | --list [--limit <n>]] [--json]
   line add <name> [--from <rev>]
   line list [--all]
   line show <name|id>
@@ -5960,12 +5960,85 @@ fn cmd_index_rebase(global: &Global, args: &[String]) -> Result<u8, CliError> {
 }
 
 fn cmd_recover(global: &Global, args: &[String]) -> Result<u8, CliError> {
-    if !args.is_empty() {
-        return Err(usage("recover takes no arguments"));
+    let mut to: Option<String> = None;
+    let mut list = false;
+    let mut limit = 20usize;
+    let mut json = global.json;
+    let mut position = 0;
+    while position < args.len() {
+        match args[position].as_str() {
+            "--to" => {
+                position += 1;
+                let value = args
+                    .get(position)
+                    .ok_or_else(|| usage("--to requires a revision"))?;
+                to = Some(value.clone());
+            }
+            "--list" => list = true,
+            "--limit" => {
+                position += 1;
+                let value = args
+                    .get(position)
+                    .ok_or_else(|| usage("--limit requires a number"))?;
+                limit = value
+                    .parse()
+                    .map_err(|_| usage("--limit must be a number"))?;
+                if !(1..=1000).contains(&limit) {
+                    return Err(usage("--limit must be between 1 and 1000"));
+                }
+            }
+            "--json" => json = true,
+            value => return Err(usage(format!("unknown recover option: {value}"))),
+        }
+        position += 1;
+    }
+    if list && to.is_some() {
+        return Err(usage("--list and --to are mutually exclusive"));
     }
     let repo = global.open()?;
+    if list {
+        let summaries = repo.list_commit_summaries(limit)?;
+        if json {
+            let rows = summaries
+                .iter()
+                .map(|summary| {
+                    format!(
+                        "{{\"id\":\"{}\",\"timestamp\":{},\"author\":{},\"message\":{}}}",
+                        summary.id.to_hex(),
+                        summary.timestamp_ns / 1_000_000_000,
+                        json_string(&summary.author),
+                        json_string(&summary.message)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            println!("{{\"commits\":[{rows}]}}");
+        } else if summaries.is_empty() {
+            println!("no readable commits");
+        } else {
+            for summary in &summaries {
+                println!(
+                    "{} {} {:<12} {}",
+                    summary.id.to_hex(),
+                    format_time(summary.timestamp_ns / 1_000_000_000, summary.tz_offset_min),
+                    summary.author,
+                    summary.message
+                );
+            }
+        }
+        return Ok(EXIT_OK);
+    }
+    if let Some(revision) = to {
+        let target = repo.recover_to(&revision)?;
+        if json {
+            println!("{{\"recovered\":true,\"head\":\"{}\"}}", target.to_hex());
+        } else if !global.quiet {
+            println!("recovered ref to {} (worktree unchanged)", short_id(target));
+        }
+        return Ok(EXIT_OK);
+    }
     repo.recover()?;
-    if global.json {
+    if json {
         println!("{{\"recovered\":true}}");
     } else if !global.quiet {
         println!("recovery complete");
@@ -6211,6 +6284,41 @@ mod tests {
             "index".to_owned(),
             "rebase".to_owned(),
             "--from".to_owned(),
+        ])
+        .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)));
+    }
+
+    #[test]
+    fn recover_rejects_conflicting_or_incomplete_options() {
+        let repo = std::env::temp_dir().to_string_lossy().into_owned();
+        let error = run(vec![
+            "--repo".to_owned(),
+            repo.clone(),
+            "recover".to_owned(),
+            "--list".to_owned(),
+            "--to".to_owned(),
+            "HEAD".to_owned(),
+        ])
+        .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)));
+
+        let error = run(vec![
+            "--repo".to_owned(),
+            repo.clone(),
+            "recover".to_owned(),
+            "--to".to_owned(),
+        ])
+        .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)));
+
+        let error = run(vec![
+            "--repo".to_owned(),
+            repo,
+            "recover".to_owned(),
+            "--list".to_owned(),
+            "--limit".to_owned(),
+            "0".to_owned(),
         ])
         .unwrap_err();
         assert!(matches!(error, CliError::Usage(_)));

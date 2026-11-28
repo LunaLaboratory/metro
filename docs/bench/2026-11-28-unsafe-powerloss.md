@@ -70,9 +70,9 @@
    これは D30 が「ベンチ・デモ専用」としている理由そのもの。
 3. **ref が失われた commit を指し、HEAD が読めない。** baseline は読めるが、
    `metro recover` は自動で baseline に戻らない。`fsck` は検出するが修復しない。
-   `reset --hard <baseline>` も `recover_locked` で同じ `CorruptRef` になるため、
-   現状の CLI では **ref の手動修復**が必要になる。
-   これは「直近の write が消える」より強い影響である。
+   0.3.1 時点では `reset --hard <baseline>` も `recover_locked` で失敗し、
+   ref の手動修復が必要だった。未リリースの `recover --list` / `recover --to <commit>`
+   で復旧できるようになった（次のパッチ）。
 4. §9.8 の「commit 済み object が失われない（critical 部分）」は、
    **critical baseline については満たす**。unsafe 側の commit は満たさない。
    unsafe を durability の選択肢として扱ってはいけない。
@@ -110,3 +110,21 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 ## 7. 変更履歴
 
 - 2026-11-28: v1.0 初版（10 ラウンド、critical baseline + unsafe crash）。
+
+## 8. `recover --to` の追試（2026-11-28）
+
+上の 10 ラウンドとは別に、修正版（未リリース）の `metro recover --to <baseline>` を同じ QEMU 構成で検証した。check ブートで `recover --to <baseline>` → `fsck` → baseline / HEAD 読み取り。
+
+| round | commits | recover_to | HEAD | baseline | fsck | errors | sentinel |
+|---:|---:|---|---|---|---:|---:|---|
+| 1 | 1,023 | rc=0 | `fd565f3b` | ok | 3 | 3,840 | ok |
+| 2 | 1,360 | rc=0 | `fd565f3b` | ok | 3 | 5,224 | ok |
+
+- `recover --to` は 2/2 で成功し、HEAD は baseline に戻り、baseline も読めた。
+  `status` も動作した（3 行）。
+- ただし `fsck` は依然 exit 3。**失われた unsafe tail の壊れた object が
+  store に残る**ためで、HEAD から到達不能な object の破損を fsck が数えている。
+  つまり「repo が使えない」状態は解消するが、「fsck が clean」にはならない。
+- 破損した unreachable object の掃除は未実装。必要なら fsck の
+  ignore-unreachable-corruption か、`recover --to` 後の明示 cleanup を設計する。
+- 検証データ: `F:\metro\vm\logs_recoverfix\unsafe_cycles.json`。

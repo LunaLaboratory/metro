@@ -304,7 +304,7 @@ Start-VM -Name metro-test
 2. 公式サイトの未決 4 件（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
 3. v0.4 daemon / addon 自動実行（D25）
 4. `metro index rebase` の mount 対応、`metro-sync`、delta pack（M-6）
-5. unsafe 電源断後の復旧経路（recover fallback / ref 手動修復の CLI 化）の設計
+5. `recover --list` / `--to` を次のパッチでリリース（実装済み・未リリース）
 
 ### 触る前に読むもの
 

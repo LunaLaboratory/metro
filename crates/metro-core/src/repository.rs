@@ -172,6 +172,16 @@ pub struct LogEntry {
     pub commit: Commit,
 }
 
+/// One readable commit, used by `metro recover --list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitSummary {
+    pub id: ObjectId,
+    pub timestamp_ns: i64,
+    pub tz_offset_min: i32,
+    pub author: String,
+    pub message: String,
+}
+
 /// Result of `metro index migrate` (M-21).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexMigration {
@@ -3785,6 +3795,73 @@ impl Repository {
         })
     }
 
+    /// Explicitly move the ref to a known-good commit, even when HEAD points
+    /// at a missing object (unsafe power-loss recovery).
+    ///
+    /// The worktree is left untouched; only the ref and index are repaired.
+    /// Use `recover --list` to find a readable commit.
+    pub fn recover_to(&self, revision: &str) -> Result<ObjectId, CoreError> {
+        self.with_repo_line_tx(|tx| {
+            self.ensure_line_open()?;
+            let target = self.resolve_revision(revision)?;
+            let commit = match self.store.read(target)? {
+                Object::Commit(commit) => commit,
+                other => {
+                    return Err(CoreError::InvalidRevision(format!(
+                        "{revision} is a {:?}, not a commit",
+                        other.object_type()
+                    )))
+                }
+            };
+            let entries = self.tree_entries_typed(commit.tree_id())?;
+            let ref_state = self.ref_state()?;
+            let next_generation = ref_state
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
+            let next_index = Index::new(self.line_id, target, next_generation, now_ns(), entries)?;
+            self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
+            self.write_ref_update_tx(tx, &self.refs, ref_state.generation, target.into())?;
+            self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
+            let _ =
+                crate::audit::record_with(&self.metro_dir, "recover.to", target, self.durability());
+            Ok(target)
+        })
+    }
+
+    /// Readable commits for the current line, newest first (recovery aid).
+    ///
+    /// This scans every object, so it is intentionally a recovery-only command.
+    pub fn list_commit_summaries(&self, limit: usize) -> Result<Vec<CommitSummary>, CoreError> {
+        let mut summaries = Vec::new();
+        for id in self.store.list_object_ids()? {
+            let Ok(object) = self.store.read(id) else {
+                continue;
+            };
+            let Object::Commit(commit) = object else {
+                continue;
+            };
+            if commit.line_id() != self.line_id {
+                continue;
+            }
+            summaries.push(CommitSummary {
+                id,
+                timestamp_ns: commit.committer().timestamp_ns,
+                tz_offset_min: commit.committer().tz_offset_min,
+                author: commit.author().name.clone(),
+                message: commit.message().lines().next().unwrap_or("").to_owned(),
+            });
+        }
+        summaries.sort_by(|left, right| {
+            right
+                .timestamp_ns
+                .cmp(&left.timestamp_ns)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        summaries.truncate(limit);
+        Ok(summaries)
+    }
+
     pub fn fsck(&self) -> Result<crate::fsck::FsckReport, CoreError> {
         let start = profile::stamp();
         let mut report = crate::fsck::run(
@@ -4969,7 +5046,7 @@ impl Repository {
                 }
                 Err(error) => {
                     return Err(CoreError::CorruptRef(format!(
-                        "head object is unreadable: {error}"
+                        "head object is unreadable: {error}; run `metro recover --list` and `metro recover --to <commit>`"
                     )))
                 }
             }
@@ -7676,6 +7753,61 @@ mod tests {
         repo.recover().unwrap();
         let report = repo.fsck().unwrap();
         assert!(report.ok(), "errors: {:?}", report.errors);
+    }
+
+    #[test]
+    fn recover_to_repairs_a_ref_pointing_at_a_missing_object() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "b.txt", "two\n");
+        let second = commit_files(&repo, "second");
+
+        // Simulate unsafe power loss: the ref points at an object that is gone.
+        let ref_state = repo.ref_state().unwrap();
+        repo.refs()
+            .update(ref_state.generation, ObjectId::from_bytes([7; 32]).into())
+            .unwrap();
+        let error = repo.recover().unwrap_err();
+        assert!(
+            matches!(&error, CoreError::CorruptRef(message) if message.contains("recover --to")),
+            "{error:?}"
+        );
+
+        let restored = repo.recover_to(&first.to_hex()).unwrap();
+        assert_eq!(restored, first);
+        assert_eq!(repo.head().unwrap(), first);
+        let index = repo.read_index().unwrap();
+        assert_eq!(index.head, first);
+        assert!(!index.entries().iter().any(|entry| entry.path == "b.txt"));
+        // The worktree is not rewritten; b.txt becomes untracked.
+        let status = repo.status().unwrap();
+        assert!(status.untracked.iter().any(|path| path == "b.txt"));
+        assert!(repo.fsck().unwrap().ok());
+
+        // A tree is not a valid recovery target.
+        let tree = repo.read_commit(second).unwrap().tree();
+        let error = repo.recover_to(&tree.to_hex()).unwrap_err();
+        assert!(matches!(error, CoreError::InvalidRevision(_)), "{error:?}");
+    }
+
+    #[test]
+    fn list_commit_summaries_returns_readable_commits() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "b.txt", "two\n");
+        let second = commit_files(&repo, "second");
+
+        let summaries = repo.list_commit_summaries(10).unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries.iter().any(|entry| entry.id == first));
+        assert!(summaries.iter().any(|entry| entry.id == second));
+        assert!(summaries.iter().any(|entry| entry.message == "first"));
+        assert!(summaries.iter().any(|entry| entry.message == "second"));
+        assert_eq!(repo.list_commit_summaries(1).unwrap().len(), 1);
     }
 
     #[test]

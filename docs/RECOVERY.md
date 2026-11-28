@@ -1,6 +1,6 @@
 # metro v0.1 RECOVERY
 
-- 版: 1.2-draft
+- 版: 1.3-draft
 - 状態: v0.1 の起動時復旧と fsck の規範
 - 日付: 2026-11-02
 - 関連: `FORMAT.md`、`STORAGE.md`、`TRANSACTIONS.md`
@@ -83,10 +83,35 @@ rebuild すると staged 変更が無言で消えるため（push 着地後の `
 - `fsck --rebuild-index` は staged を破棄する最後の手段として残る。
 - 自動 rebuild は「index が無い」「index が壊れている」場合だけ。
 
+### 2.3 HEAD が壊れた場合（unsafe 電源断、v1.3 追記）
+
+unsafe の電源断では、ref が存在しない commit を指すことがある。`recover_locked` は
+HEAD を読めないと `CorruptRef` で止まるため、通常の `recover` / `reset --hard` では
+復旧できない。明示的な復旧コマンドを使う。
+
+- `metro recover --list [--limit N] [--json]`:
+  store 内の commit を時刻の新しい順に列挙する（現在の line のみ）。
+  壊れた object は読み飛ばす。既定の表示数は 20。
+- `metro recover --to <commit>`:
+  指定 commit に ref と index を合わせる。**worktree は書き換えない**。
+  差分は untracked / modified として残るので、`status` で確認し、必要なら
+  `checkout --force` で同期する。
+- 対象は commit のみ。tree などを指定すると `InvalidRevision`。
+- 成功時は ref の generation を進め、index の base を target にする。
+  監査ログ `recover.to` を残す。
+- `recover --list` は全 object を走査するため、通常運用ではなく復旧専用。
+
+> この節の実装は 0.3.1 後の未リリース変更。次のパッチ（0.3.2 予定）に含める。
+
+`recover --to` の後も、失われた tail の壊れた object が store に残るため、
+`fsck` は error を返すことがある。これは HEAD から到達不能な object の破損であり、
+復旧自体は完了している。破損した unreachable object の掃除は未実装。
+
 ## 変更履歴（追記）
 
 - 2026-11-24: v1.1 §2.2 に非破壊の復旧（`RebaseRequired`）を追記。M-17 / M-27。
 - 2026-11-26: v1.2 §2.2 に `metro index rebase` と `--from` / `--ours` / `--theirs` を追記。
+- 2026-11-28: v1.3 §2.3 に `recover --list` / `recover --to`（壊れた HEAD の復旧）を追記。
 
 ---
 

@@ -315,8 +315,9 @@ QEMU 11.1.0（WHPX）/ Ubuntu 24.04 / 2 GiB ext4 `cache=unsafe` で、
 - **critical 部分は電源断に耐える。** baseline は全ラウンドで読めた。
 - **unsafe の commit は失われる。** ref が失われた commit を指し、HEAD が
   読めなくなる。`recover` は自動で baseline に戻らず、`fsck` は検出のみ。
-  `reset --hard <baseline>` も `recover_locked` で失敗するため、現状の CLI では
-  **ref の手動修復**が必要になる。
+  0.3.1 時点では `reset --hard` も失敗した。未リリースの
+  `recover --list` / `recover --to <commit>` で明示的に復旧できる（次のパッチ）。
+  復旧後も壊れた unreachable object は残るため、`fsck` は error を返し得る。
 - したがって unsafe は「直近の write が消える」だけでなく、
   電源断後に repo がそのままでは使えなくなり得る。既定は critical を維持し、
   unsafe はベンチ・デモに限定する（D30 の警告どおり）。

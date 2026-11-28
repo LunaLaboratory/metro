@@ -55,7 +55,8 @@
   `release/metro/v0.3.1/` に作成した（ARM64 同梱、公開は公式サイト運用待ち）。
 - 2026-11-21 レビューの M-1〜M-27、O-1（push 側 lock）、`metro index rebase` まで対応済み。
 - 未完了: 公式サイトの公開と未決 4 件、v0.4 daemon / addon 自動実行、`metro-sync`、
-  pack delta、unsafe 電源断後の自動復旧（recover fallback、要設計）。
+  pack delta。
+- 実装済み（未リリース）: unsafe 電源断後の `recover --list` / `recover --to` による明示復旧。
 - 検証済み: Windows NTFS 100k と unsafe × 電源断 VM（2026-11-28）。unsafe は電源断非対応と確認。
 - 詳細: `docs/V0.3-RELEASE.md`、`docs/HANDOVER.md` §12。
 
