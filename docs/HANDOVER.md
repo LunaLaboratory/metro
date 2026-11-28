@@ -280,6 +280,8 @@ Start-VM -Name metro-test
 - 最新の計画: `docs/ROADMAP.md`、決定: `docs/DECISIONS.md`、リリース: `docs/V0.3-RELEASE.md`
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0 を npm 公開済み
 - 配布物: `release/metro/v0.3.2/v0-3-2.tar.gz`（Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
+- 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
+  0.3.2 の package を公開済み（index `latest` 0.3.2）。
 - 公開ゲート: 0.3.1 は native gate green。0.3.2 の aarch64 は cross-build で、2026-11-28 に RPi4 実機 smoke 済み。残るのはサイト配置のみ
 
 ### v0.1 以降の主な追加

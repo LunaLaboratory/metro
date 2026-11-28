@@ -271,3 +271,7 @@ b3sum v0-3-0.tar.gz
   init / add / commit / status --json / fsck、`recover --list`、
   `fsck --prune-corrupt --dry-run` が成功。SHA256 も一致。
 - 詳細: `docs/V0.3-RELEASE.md` の 0.3.2 節。
+- **公開（2026-11-28）**: `https://nekomakura.space/metro/v1/package/v0-3-2.tar.gz`。
+  index `latest` 0.3.2、checksum `blake3:133f2b15a14386fb1441abf69f3649c2bd6c685f66d9b20f02a8eaaf0ff1c6d4`。
+  サイト tar は 6,568,637 bytes、3 エントリ（Windows / Linux x86_64 / Linux aarch64）。
+  旧ホスト `https://metro.nekomakura.space/` は 301。

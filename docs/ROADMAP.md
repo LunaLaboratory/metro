@@ -384,7 +384,7 @@ v0.2.0 line 基本
 9. line 基本（tag / line add/change/end）の設計確定 — 完了（`V0.2-LINE.md`）
 10. branchline / sideline の最小 e2e — 完了（v0.2.1 / v0.2.2）
 11. v0.3 性能ワークストリーム（D13 / D14 決議後、`PERF-ADVISORY-2026-11-08.md`）
-12. v0.3.2 リリース整備 — 3 プラットフォーム同梱・ARM64 は cross-build（2026-11-28）。公開が残り
+12. v0.3.2 リリース整備 — 3 プラットフォーム同梱・ARM64 は cross-build（2026-11-28）。公開済み
 
 ---
 
@@ -426,15 +426,15 @@ v0.2.0 line 基本
 | unsafe × 電源断 VM | 完了（危険性を確認） | 10 ラウンド、critical baseline 10/10、unsafe HEAD 0/10 |
 | 壊れた HEAD の復旧 | 実装済み（未リリース） | `recover --list` / `--to` / `fsck --prune-corrupt` |
 | 配布（x86_64 / ARM64） | 0.3.2 まで完了 | `v0-3-2.tar.gz`、ARM64 は cross-build + RPi4 smoke 済み |
-| 公式サイト公開 | 未着手 | index の 4 未決 + 配信基盤 |
+| 公式サイト公開 | **package 配信開始（2026-11-28）** | `https://nekomakura.space/metro`、0.3.2 公開。addon index の 4 未決は残る |
 | v1.0 format freeze | 未着手 | 前提タスクが残る |
 
 ### 7.2 残タスク（優先順）
 
 **P0: リリースを閉じる**
 
-1. 公式サイト公開（`OFFICIAL-SITE-IMPLEMENTATION.md` §9 の未決 4 件）
-   - index の `api` フィールド、`_latest.maps`、版の保持、公開承認フロー
+1. 公式サイト公開（package は 2026-11-28 に開始）
+   - 残るのは addon index の未決 4 件（`api` フィールド、`_latest.maps`、版の保持、公開承認フロー）
 2. **0.3.2 リリース（完了）**
    - `recover --list` / `--to` / `fsck --prune-corrupt` を含む
    - version bump、Windows / Linux x86_64 / Linux aarch64 の再ビルド、tag

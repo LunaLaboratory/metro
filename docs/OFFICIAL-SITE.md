@@ -1,6 +1,6 @@
 # metro.nekomakura.space 公式サイト構成（実装引継ぎ）
 
-- 版: 1.4
+- 版: 1.5
 - 状態: **起案（2026-11-22）**。クライアント側の契約は実装済み、サイト側の実装・配信基盤は未決
 - 目的: `metro.nekomakura.space` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 関連: `docs/PACKAGE.md` §11.6、`docs/OFFICIAL-TRUST.md`、`docs/ADDON-V2.md`、`crates/metro-core/src/addon_index.rs`、`crates/metro-core/src/package_index.rs`
@@ -622,3 +622,20 @@ v0-3-1.tar.gz
 2026-11-28 に RPi4（kernel `7.0.0-1024-raspi`）で smoke し、
 `metro 0.3.2`、init / add / commit / status / fsck、`recover --list`、
 `fsck --prune-corrupt --dry-run` が成功した。配布レイアウトは §13 の 3 エントリ。
+
+## 15. 配信開始（v1.5 / 2026-11-28）
+
+公式サイトは `https://nekomakura.space/metro` で稼働している。旧ホスト
+`https://metro.nekomakura.space/` は 301 で新 URL へ転送する。
+
+- `/metro/v1/package/index`: `latest` 0.3.2、`file` `v0-3-2.tar.gz`、
+  `checksum` `blake3:133f2b15a14386fb1441abf69f3649c2bd6c685f66d9b20f02a8eaaf0ff1c6d4`。
+- `/metro/v1/package/v0-3-2.tar.gz`: 6,568,637 bytes、3 エントリ
+  （`windows-x86_64/metro.exe` / `linux-x86_64/metro` 0755 /
+  `linux-aarch64/metro` 0755）。
+- サイトの tar は `apps/metro/scripts/publish-package.mjs` が生成するため、
+  metro リポジトリのローカル tar とは mtime が異なり checksum も異なる。
+- `publish-package.mjs` に `--aarch64` を追加し、0.3.2 から 3 エントリで公開。
+- クライアント定数（`PACKAGE_BASE` / `ADDON_BASE`）はまだ旧ホストを指す。
+  301 で追従する。次リリースで新 URL に更新する。
+- 2026-11-28: v1.5 §15 に配信開始と 0.3.2 の公開情報を追記。
