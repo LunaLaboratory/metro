@@ -1018,6 +1018,7 @@ impl Repository {
                 true,
                 None,
                 &[],
+                false,
             )?;
             let _ =
                 crate::audit::record_with(&self.metro_dir, "sideline.add", head, self.durability());
@@ -1170,6 +1171,7 @@ impl Repository {
                 true,
                 None,
                 &[],
+                false,
             )?;
             let _ = crate::audit::record_with(
                 &self.metro_dir,
@@ -2316,12 +2318,23 @@ impl Repository {
     // ---------------------------------------------------------------- commit
 
     pub fn commit(&self, message: &str) -> Result<ObjectId, CoreError> {
-        self.commit_internal(message, &[], false, None, &[])
+        self.commit_internal(message, &[], false, None, &[], false)
     }
 
     /// Create a signed commit (commit v2) with a raw Ed25519 secret key.
     pub fn commit_signed(&self, message: &str, secret: &[u8; 32]) -> Result<ObjectId, CoreError> {
-        self.commit_internal(message, &[], false, Some(secret), &[])
+        self.commit_internal(message, &[], false, Some(secret), &[], false)
+    }
+
+    /// Replace HEAD with a new commit carrying HEAD's parents, the current
+    /// index as its tree and `message`. The ref generation advances (CAS) and
+    /// the index is rebased onto the amended commit.
+    pub fn commit_amend(
+        &self,
+        message: &str,
+        signer: Option<&[u8; 32]>,
+    ) -> Result<ObjectId, CoreError> {
+        self.commit_internal(message, &[], false, signer, &[], true)
     }
 
     // ----------------------------------------------------------------- view
@@ -2816,7 +2829,7 @@ impl Repository {
     /// Create a commit even when the tree is empty (used to seed an empty
     /// sideline so its Mount has a valid head).
     pub fn commit_empty(&self, message: &str) -> Result<ObjectId, CoreError> {
-        self.commit_internal(message, &[], true, None, &[])
+        self.commit_internal(message, &[], true, None, &[], false)
     }
 
     /// Remove a sideline: verify the central backup, remove the Mount from the
@@ -2889,6 +2902,7 @@ impl Repository {
                     false,
                     None,
                     std::slice::from_ref(&relative),
+                    false,
                 )?;
             }
 
@@ -2958,6 +2972,7 @@ impl Repository {
         allow_empty: bool,
         signer: Option<&[u8; 32]>,
         remove_mounts: &[String],
+        amend: bool,
     ) -> Result<ObjectId, CoreError> {
         let mut outcome = None;
         self.vrw
@@ -2971,6 +2986,7 @@ impl Repository {
                         allow_empty,
                         signer,
                         remove_mounts,
+                        amend,
                     )
                 })());
                 Ok(())
@@ -2982,6 +2998,7 @@ impl Repository {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_with_tx(
         &self,
         tx: &metro_vrw::Tx<'_>,
@@ -2990,6 +3007,7 @@ impl Repository {
         allow_empty: bool,
         signer: Option<&[u8; 32]>,
         remove_mounts: &[String],
+        amend: bool,
     ) -> Result<ObjectId, CoreError> {
         if message.trim().is_empty() {
             return Err(CoreError::EmptyCommitMessage);
@@ -3005,6 +3023,7 @@ impl Repository {
             allow_empty,
             signer,
             remove_mounts,
+            amend,
         )
     }
 
@@ -3023,6 +3042,7 @@ impl Repository {
         allow_empty: bool,
         signer: Option<&[u8; 32]>,
         remove_mounts: &[String],
+        amend: bool,
     ) -> Result<ObjectId, CoreError> {
         self.commit_index_with_tx_hook(
             tx,
@@ -3032,6 +3052,7 @@ impl Repository {
             allow_empty,
             signer,
             remove_mounts,
+            amend,
             |_, _, _| Ok(()),
         )
     }
@@ -3050,6 +3071,7 @@ impl Repository {
         allow_empty: bool,
         signer: Option<&[u8; 32]>,
         remove_mounts: &[String],
+        amend: bool,
         before_ref: F,
     ) -> Result<ObjectId, CoreError>
     where
@@ -3067,6 +3089,9 @@ impl Repository {
                 Some(index.head),
                 ref_state.head,
             )));
+        }
+        if amend && ref_state.head.is_zero() {
+            return Err(CoreError::UnbornHead);
         }
         let mut mounts = self.tree_entries_and_mounts_at(ref_state.head)?.1;
         mounts.retain(|mount| !remove_mounts.iter().any(|path| path == &mount.path));
@@ -3087,6 +3112,11 @@ impl Repository {
             return Err(CoreError::NoChanges);
         }
         let merge_state = self.merge_state()?;
+        if amend && merge_state.is_some() {
+            return Err(CoreError::Config(
+                "merge in progress; finish or abort the merge before `commit --amend`".to_owned(),
+            ));
+        }
         if let Some(state) = &merge_state {
             let mut unresolved: Vec<&str> = Vec::new();
             for (path, hex) in &state.conflict_ids {
@@ -3114,7 +3144,9 @@ impl Repository {
             write_tree_with_limits(tx, index.entries(), &mounts, self.config.max_path_bytes)?;
         profile::since(profile::TREE_BUILD, tree_start);
 
-        let parents = if let Some(state) = &merge_state {
+        let parents = if amend {
+            self.read_commit(ref_state.head)?.parents().to_vec()
+        } else if let Some(state) = &merge_state {
             let ours = ObjectId::from_hex(&state.ours)
                 .map_err(|_| CoreError::CorruptRef("invalid merge ours id".to_owned()))?;
             let theirs = ObjectId::from_hex(&state.theirs)
@@ -3200,8 +3232,38 @@ impl Repository {
     // ---------------------------------------------------------------- history
 
     pub fn log(&self, max: usize) -> Result<Vec<LogEntry>, CoreError> {
+        self.log_from(self.head()?, max)
+    }
+
+    /// Walk first parents from `revision`, newest first.
+    pub fn log_at(&self, revision: &str, max: usize) -> Result<Vec<LogEntry>, CoreError> {
+        let start = self.resolve_revision(revision)?;
+        self.log_from(start, max)
+    }
+
+    /// Commits reachable from `to` but not from `from` (`from..to`), walking
+    /// first parents from `to` newest first.
+    pub fn log_range(&self, from: &str, to: &str, max: usize) -> Result<Vec<LogEntry>, CoreError> {
+        let excluded = self.reachable_from(self.resolve_revision(from)?)?;
+        let mut current = self.resolve_revision(to)?;
         let mut out = Vec::new();
-        let mut current = self.head()?;
+        while !current.is_zero() && out.len() < max {
+            let commit = self.read_commit(current)?;
+            let next = commit.parents().first().copied().unwrap_or(ObjectId::ZERO);
+            if !excluded.contains(&current) {
+                out.push(LogEntry {
+                    id: current,
+                    commit,
+                });
+            }
+            current = next;
+        }
+        Ok(out)
+    }
+
+    fn log_from(&self, start: ObjectId, max: usize) -> Result<Vec<LogEntry>, CoreError> {
+        let mut out = Vec::new();
+        let mut current = start;
         while !current.is_zero() && out.len() < max {
             let commit = self.read_commit(current)?;
             let next = commit.parents().first().copied().unwrap_or(ObjectId::ZERO);
@@ -3214,8 +3276,48 @@ impl Repository {
         Ok(out)
     }
 
+    /// Every commit reachable from `start`, following all parents.
+    fn reachable_from(&self, start: ObjectId) -> Result<HashSet<ObjectId>, CoreError> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            if id.is_zero() || !seen.insert(id) {
+                continue;
+            }
+            let commit = self.read_commit(id)?;
+            stack.extend(commit.parents().iter().copied());
+        }
+        Ok(seen)
+    }
+
+    /// Resolve a revision expression.
+    ///
+    /// Besides `HEAD` / `@`, tags and hex ids, the git-style parent suffixes
+    /// are supported: `rev~N` follows the first parent N times and `rev^N`
+    /// selects the Nth parent (1-based; `^` == `^1`). Suffixes compose left to
+    /// right, so `HEAD~2^2` means "first parent twice, then second parent".
     pub fn resolve_revision(&self, revision: &str) -> Result<ObjectId, CoreError> {
         let value = revision.trim();
+        let Some((base, steps)) = parse_revision_steps(value) else {
+            return Err(CoreError::InvalidRevision(revision.to_owned()));
+        };
+        let mut id = self.resolve_revision_base(base, revision)?;
+        for step in steps {
+            id = match step {
+                RevisionStep::FirstParent(times) => {
+                    let mut current = id;
+                    for _ in 0..times {
+                        current = self.revision_parent(current, 1, revision)?;
+                    }
+                    current
+                }
+                RevisionStep::Parent(index) => self.revision_parent(id, index, revision)?,
+            };
+        }
+        Ok(id)
+    }
+
+    fn resolve_revision_base(&self, value: &str, revision: &str) -> Result<ObjectId, CoreError> {
         if value == "HEAD" || value == "@" {
             let head = self.head()?;
             if head.is_zero() {
@@ -3257,6 +3359,33 @@ impl Repository {
             0 => Err(CoreError::RevisionNotFound(revision.to_owned())),
             _ => Err(CoreError::AmbiguousRevision(revision.to_owned())),
         }
+    }
+
+    /// Parent `index` (1-based) of the commit `id`, for `rev~` / `rev^`.
+    fn revision_parent(
+        &self,
+        id: ObjectId,
+        index: usize,
+        revision: &str,
+    ) -> Result<ObjectId, CoreError> {
+        let commit = match self.store.read(id) {
+            Ok(Object::Commit(commit)) => commit,
+            Ok(other) => {
+                return Err(CoreError::InvalidRevision(format!(
+                    "{revision} is a {:?}, not a commit",
+                    other.object_type()
+                )))
+            }
+            Err(StorageError::ObjectNotFound(_)) => {
+                return Err(CoreError::RevisionNotFound(revision.to_owned()))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        commit
+            .parents()
+            .get(index - 1)
+            .copied()
+            .ok_or_else(|| CoreError::RevisionNotFound(revision.to_owned()))
     }
 
     // ----------------------------------------------------------------- trees
@@ -5865,6 +5994,61 @@ impl Repository {
     }
 }
 
+/// One parent-navigation step parsed from a revision suffix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevisionStep {
+    /// `~N`: follow the first parent N times (`~` alone means once).
+    FirstParent(usize),
+    /// `^N`: select the Nth parent (1-based; `^` alone means `^1`).
+    Parent(usize),
+}
+
+/// Split `rev~2^1` into the base revision and its suffix steps.
+///
+/// Returns `None` for a malformed expression (empty base, non-numeric or
+/// overflowing count, `^0`, or trailing junk after a suffix).
+fn parse_revision_steps(value: &str) -> Option<(&str, Vec<RevisionStep>)> {
+    let Some(start) = value.find(|c: char| c == '~' || c == '^') else {
+        return if value.is_empty() {
+            None
+        } else {
+            Some((value, Vec::new()))
+        };
+    };
+    let base = &value[..start];
+    if base.is_empty() {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut steps = Vec::new();
+    let mut position = start;
+    while position < bytes.len() {
+        let marker = bytes[position];
+        if marker != b'~' && marker != b'^' {
+            return None;
+        }
+        position += 1;
+        let digits_start = position;
+        while position < bytes.len() && bytes[position].is_ascii_digit() {
+            position += 1;
+        }
+        let count = if digits_start == position {
+            1
+        } else {
+            value[digits_start..position].parse::<usize>().ok()?
+        };
+        if marker == b'~' {
+            steps.push(RevisionStep::FirstParent(count));
+        } else {
+            if count == 0 {
+                return None;
+            }
+            steps.push(RevisionStep::Parent(count));
+        }
+    }
+    Some((base, steps))
+}
+
 fn worktree_file_matches_entry(
     entry: &IndexEntry,
     file: &worktree::WorktreeFile,
@@ -8325,6 +8509,7 @@ mod tests {
                 false,
                 None,
                 &["sub".to_owned()],
+                false,
             )
         })
         .unwrap();
@@ -9424,6 +9609,207 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].id, second);
         assert_eq!(entries[1].id, first);
+    }
+
+    #[test]
+    fn resolves_parent_and_ancestor_suffixes() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        let second = commit_files(&repo, "second");
+        write(&dir, "a.txt", "three\n");
+        let third = commit_files(&repo, "third");
+
+        assert_eq!(repo.resolve_revision("HEAD~1").unwrap(), second);
+        assert_eq!(repo.resolve_revision("HEAD~2").unwrap(), first);
+        assert_eq!(repo.resolve_revision("HEAD^").unwrap(), second);
+        assert_eq!(repo.resolve_revision("HEAD^1").unwrap(), second);
+        assert_eq!(repo.resolve_revision("HEAD~1^").unwrap(), first);
+        assert_eq!(repo.resolve_revision("HEAD~0").unwrap(), third);
+        assert_eq!(repo.resolve_revision("HEAD~").unwrap(), second);
+        assert_eq!(
+            repo.resolve_revision(&format!("{}~1", third.to_hex()))
+                .unwrap(),
+            second
+        );
+        assert_eq!(
+            repo.resolve_revision(&format!("{}^", &third.to_hex()[..12]))
+                .unwrap(),
+            second
+        );
+
+        repo.create_tag("v2", Some(&second.to_hex())).unwrap();
+        assert_eq!(repo.resolve_revision("v2~1").unwrap(), first);
+        assert_eq!(repo.resolve_revision("v2^1").unwrap(), first);
+    }
+
+    #[test]
+    fn resolves_second_parent_of_a_merge() {
+        let dir = TestDir::new();
+        let (repo, base, central_head, feature_head) = merge_setup(&dir);
+        let report = repo.merge("feature", None, None).unwrap();
+        let merge = report.commit.unwrap();
+
+        assert_eq!(repo.resolve_revision("HEAD").unwrap(), merge);
+        assert_eq!(repo.resolve_revision("HEAD^").unwrap(), central_head);
+        assert_eq!(repo.resolve_revision("HEAD^1").unwrap(), central_head);
+        assert_eq!(repo.resolve_revision("HEAD^2").unwrap(), feature_head);
+        assert_eq!(repo.resolve_revision("HEAD~1").unwrap(), central_head);
+        assert_eq!(repo.resolve_revision("HEAD~1~1").unwrap(), base);
+        assert_eq!(repo.resolve_revision("HEAD^2~1").unwrap(), base);
+    }
+
+    #[test]
+    fn revision_suffix_errors_name_the_input() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        commit_files(&repo, "second");
+
+        for value in ["HEAD~9", "HEAD^2", "HEAD~2^2"] {
+            match repo.resolve_revision(value) {
+                Err(CoreError::RevisionNotFound(seen)) => assert_eq!(seen, value),
+                other => panic!("{value}: {other:?}"),
+            }
+        }
+        for value in [
+            "",
+            "~1",
+            "^",
+            "HEAD~x",
+            "HEAD^x",
+            "HEAD^0",
+            "HEAD~1x",
+            "HEAD^999999999999999999999999",
+        ] {
+            assert!(
+                matches!(
+                    repo.resolve_revision(value),
+                    Err(CoreError::InvalidRevision(_))
+                ),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_at_and_range_start_from_the_resolved_commit() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        let second = commit_files(&repo, "second");
+        write(&dir, "a.txt", "three\n");
+        let third = commit_files(&repo, "third");
+
+        let at = repo.log_at("HEAD~1", 10).unwrap();
+        assert_eq!(at.len(), 2);
+        assert_eq!(at[0].id, second);
+        assert_eq!(at[1].id, first);
+
+        let range = repo
+            .log_range(&first.to_hex(), &third.to_hex(), 10)
+            .unwrap();
+        assert_eq!(range.len(), 2);
+        assert_eq!(range[0].id, third);
+        assert_eq!(range[1].id, second);
+
+        let limited = repo.log_range(&first.to_hex(), &third.to_hex(), 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id, third);
+    }
+
+    #[test]
+    fn commit_amend_replaces_head_with_the_same_parents() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        let second = commit_files(&repo, "second");
+        let before = repo.ref_state().unwrap();
+        let old_tree = repo.read_commit(second).unwrap().tree();
+
+        let amended = repo.commit_amend("second amended", None).unwrap();
+        assert_ne!(amended, second);
+        assert_eq!(repo.head().unwrap(), amended);
+
+        let commit = repo.read_commit(amended).unwrap();
+        assert_eq!(commit.parents(), &[first]);
+        assert_eq!(commit.message(), "second amended");
+        assert_eq!(commit.tree(), old_tree);
+        assert_eq!(commit.line_id(), repo.line_id());
+
+        let after = repo.ref_state().unwrap();
+        assert_eq!(after.generation, before.generation + 1);
+        let index = repo.read_index().unwrap();
+        assert_eq!(index.head, amended);
+        assert_eq!(index.index_generation, after.generation);
+        assert_eq!(repo.log(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn commit_amend_commits_the_current_index() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        let second = commit_files(&repo, "second");
+
+        write(&dir, "b.txt", "new\n");
+        repo.add_paths(&["b.txt".to_owned()]).unwrap();
+        let amended = repo.commit_amend("second with b", None).unwrap();
+        assert_ne!(amended, second);
+        let entries = repo.tree_entries_at_commit(amended).unwrap();
+        assert!(entries.iter().any(|entry| entry.path == "b.txt"));
+        assert!(repo.status().unwrap().staged.is_empty());
+    }
+
+    #[test]
+    fn commit_amend_refuses_an_unborn_head() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        assert!(matches!(
+            repo.commit_amend("nothing", None),
+            Err(CoreError::UnbornHead)
+        ));
+    }
+
+    #[test]
+    fn commit_amend_refuses_while_a_merge_is_in_progress() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature = Repository::open(dir.0.as_path())
+            .unwrap()
+            .select_line(LineId::from_hex(&meta.id).unwrap())
+            .unwrap();
+        write(&dir, "a.txt", "feature\n");
+        commit_files(&feature, "feature");
+        repo.change_line("central", true).unwrap();
+        write(&dir, "a.txt", "central\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+        repo.commit("central").unwrap();
+
+        let report = repo.merge("feature", None, None).unwrap();
+        assert_eq!(report.outcome, MergeOutcome::Conflicts);
+        assert!(repo.merge_state().unwrap().is_some());
+
+        match repo.commit_amend("amended", None) {
+            Err(CoreError::Config(message)) => {
+                assert!(message.contains("merge in progress"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(repo.merge_state().unwrap().is_some());
     }
 
     #[test]

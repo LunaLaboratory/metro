@@ -2072,3 +2072,135 @@ rl.on("line", (line) => {
     assert!(!revoked.status.success());
     assert!(stderr(&revoked).contains("revoked"), "{}", stderr(&revoked));
 }
+
+#[test]
+fn log_accepts_parent_revisions_and_ranges() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    for (path, contents, message) in [
+        ("a.txt", "one\n", "first"),
+        ("a.txt", "two\n", "second"),
+        ("a.txt", "three\n", "third"),
+    ] {
+        fs::write(dir.path().join(path), contents.as_bytes()).unwrap();
+        assert!(metro(&dir, &["add", path]).status.success());
+        let commit = metro(&dir, &["commit", "-m", message]);
+        assert!(commit.status.success(), "{}", stderr(&commit));
+    }
+
+    let log = metro(&dir, &["log", "--oneline"]);
+    assert!(log.status.success(), "{}", stderr(&log));
+    let text = stdout(&log);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    let first = lines[2].split_whitespace().next().unwrap().to_owned();
+
+    let parent = metro(&dir, &["log", "--oneline", "HEAD~1"]);
+    assert!(parent.status.success(), "{}", stderr(&parent));
+    let text = stdout(&parent);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].ends_with("second"), "{text}");
+    assert!(lines[1].ends_with("first"), "{text}");
+
+    let carets = metro(&dir, &["log", "--oneline", "-n", "1", "HEAD^"]);
+    assert!(carets.status.success(), "{}", stderr(&carets));
+    assert!(stdout(&carets).contains("second"), "{}", stdout(&carets));
+
+    let root = metro(&dir, &["log", "--oneline", "HEAD~2"]);
+    assert!(root.status.success(), "{}", stderr(&root));
+    assert_eq!(stdout(&root).lines().count(), 1, "{}", stdout(&root));
+    assert!(stdout(&root).contains("first"), "{}", stdout(&root));
+
+    let range = metro(&dir, &["log", "--oneline", &format!("{first}..HEAD")]);
+    assert!(range.status.success(), "{}", stderr(&range));
+    let text = stdout(&range);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].ends_with("third"), "{text}");
+    assert!(lines[1].ends_with("second"), "{text}");
+
+    let limited = metro(
+        &dir,
+        &["log", "--oneline", "-n", "1", &format!("{first}..HEAD")],
+    );
+    assert!(limited.status.success(), "{}", stderr(&limited));
+    assert_eq!(stdout(&limited).lines().count(), 1, "{}", stdout(&limited));
+    assert!(stdout(&limited).contains("third"), "{}", stdout(&limited));
+
+    let show = metro(&dir, &["show", "HEAD~1"]);
+    assert!(show.status.success(), "{}", stderr(&show));
+    assert!(stdout(&show).contains("second"), "{}", stdout(&show));
+
+    let diff = metro(&dir, &["diff", &format!("{first}..HEAD")]);
+    assert!(diff.status.success(), "{}", stderr(&diff));
+    let text = stdout(&diff);
+    assert!(text.contains("-one"), "{text}");
+    assert!(text.contains("+three"), "{text}");
+
+    let missing = metro(&dir, &["log", "--oneline", "HEAD~9"]);
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("revision not found"),
+        "{}",
+        stderr(&missing)
+    );
+    assert!(stderr(&missing).contains("HEAD~9"), "{}", stderr(&missing));
+}
+
+#[test]
+fn commit_amend_replaces_head_without_growing_history() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    assert!(metro(&dir, &["add", "a.txt"]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "first"]).status.success());
+    fs::write(dir.path().join("a.txt"), b"two\n").unwrap();
+    assert!(metro(&dir, &["add", "a.txt"]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "second"]).status.success());
+
+    fs::write(dir.path().join("b.txt"), b"staged\n").unwrap();
+    assert!(metro(&dir, &["add", "b.txt"]).status.success());
+
+    let amended = metro(&dir, &["commit", "--amend", "-m", "second amended"]);
+    assert!(amended.status.success(), "{}", stderr(&amended));
+    assert!(
+        stdout(&amended).contains("second amended"),
+        "{}",
+        stdout(&amended)
+    );
+
+    let log = metro(&dir, &["log", "--oneline"]);
+    assert!(log.status.success(), "{}", stderr(&log));
+    let text = stdout(&log);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].ends_with("second amended"), "{text}");
+    assert!(lines[1].ends_with("first"), "{text}");
+
+    // The amended commit's tree is the staged index: b.txt is committed and
+    // the worktree/index/HEAD agree.
+    let status = metro(&dir, &["status", "--short"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert!(stdout(&status).trim().is_empty(), "{}", stdout(&status));
+    let show = metro(&dir, &["show", "HEAD"]);
+    assert!(show.status.success(), "{}", stderr(&show));
+    assert!(
+        stdout(&show).contains("second amended"),
+        "{}",
+        stdout(&show)
+    );
+}
+
+#[test]
+fn commit_amend_refuses_an_unborn_head() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    let output = metro(&dir, &["commit", "--amend", "-m", "nothing"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("head is unborn"),
+        "{}",
+        stderr(&output)
+    );
+}
