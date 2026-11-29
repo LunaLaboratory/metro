@@ -1,0 +1,8 @@
+[advisories]
+# RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend arithmetic bug).
+# metro builds on stable for generic x86_64/aarch64 targets and never enables
+# curve25519_dalek_backend="avx512"/"unstable_avx512" or
+# target_feature=+avx512ifma, so the affected backend is not compiled.
+# The only patched release is dalek 5.1.0, which requires ed25519-dalek 3.x;
+# upgrading that dependency is scheduled for v1.1 (rebuild + re-release).
+ignore = ["RUSTSEC-2026-0620"]

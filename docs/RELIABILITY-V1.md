@@ -113,6 +113,7 @@ VM の電源断は `cache=unsafe` による近似であり、ハードウェア�
 | L6 | Windows の復元忠実性（ACL / junction）対象外 | サポート外と明記 |
 | L7 | 監査ログの外部 anchoring なし | hash chain までの保証 |
 | L8 | 同時書き込み非対応 | single writer |
+| L9 | `curve25519-dalek` 4.1.3 の RUSTSEC-2026-0620 | AVX-512 backend のみ。配布物（stable / generic target）は非該当。v1.1 で 5.1.0 + `ed25519-dalek` 3.x に更新 |
 
 ## 11. リリースゲート
 
