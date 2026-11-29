@@ -4,7 +4,7 @@
 #
 #   sh scripts/smoke-personal.sh
 #
-# Run from projects/software/metro after `cargo build --release -p metro-cli`.
+# Run from the repository root after `cargo build --release -p metro-cli`.
 set -eu
 
 BIN=${METRO_BIN:-${CARGO_TARGET_DIR:-target}/release/metro}

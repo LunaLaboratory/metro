@@ -20,7 +20,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 - `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
 - `addon/` / `package/`: addon / package の設計メモ（daemon は v0.4）
 - `sdk/`: `@neko-makura/metro-addon-sdk` 0.3.0（TypeScript、Timetable v0.1 / MetroAPI v1・v2 クライアント）
-- `release/metro/v0.3.9/`: 配布用 `v0-3-9.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
+- `release/v0.3.9/`: 配布用 `v0-3-9.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
 
 ## ドキュメント
 
@@ -196,7 +196,7 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
 ## リリース
 
 - 現在: **v0.3.9**（2026-11-29）。`metro --version` は `metro 0.3.9`。
-- 配布物: `release/metro/v0.3.9/v0-3-9.tar.gz`
+- 配布物: `release/v0.3.9/v0-3-9.tar.gz`
   （`windows-x86_64/metro.exe` / `linux-x86_64/metro` / `linux-aarch64/metro`）。
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
   0.3.9 で delta pack の path hint（同じ path の旧版を base に優先）と

@@ -4,7 +4,7 @@
 #   sh scripts/perf-gate.sh [files]
 #
 # Default 2000 files. Use 10000 for the full gate, 100000 for tracking only.
-# Run from projects/software/metro after `cargo build --release -p metro-cli`.
+# Run from the repository root after `cargo build --release -p metro-cli`.
 set -eu
 
 FILES=${1:-2000}

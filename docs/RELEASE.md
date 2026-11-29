@@ -212,7 +212,7 @@ b3sum v0-3-0.tar.gz
 
 - 版: `0.3.0`（workspace `Cargo.toml` / `Cargo.lock` を bump）。
 - tag: `releases/metro/v0.3.0`。
-- 成果物: `release/metro/v0.3.0/v0-3-0.tar.gz`
+- 成果物: `release/v0.3.0/v0-3-0.tar.gz`
   - `windows-x86_64/metro.exe` 6,153,216 bytes（Windows ネイティブビルド）
   - `linux-x86_64/metro` 5,877,600 bytes / 0755（WSL Ubuntu 26.04 でビルド）
   - BLAKE3 `a04b9ade15646adfc1d30c04ee0afd214b9d78fb5b5fcdb8b304e0f8504a4cb3`
@@ -243,7 +243,7 @@ b3sum v0-3-0.tar.gz
 
 - 版: `0.3.1`（ARM64 配布の追加。0.3.0 の成果物・tag は変更しない）。
 - tag: `releases/metro/v0.3.1`。
-- 成果物: `release/metro/v0.3.1/v0-3-1.tar.gz`（7,077,658 bytes）
+- 成果物: `release/v0.3.1/v0-3-1.tar.gz`（7,077,658 bytes）
   - `windows-x86_64/metro.exe` 6,153,216 bytes
   - `linux-x86_64/metro` 5,877,600 bytes / 0755
   - `linux-aarch64/metro` 6,235,136 bytes / 0755（RPi4 ネイティブ、ビルド 7m30s）
@@ -262,7 +262,7 @@ b3sum v0-3-0.tar.gz
 
 - 版: `0.3.8`（index rebase mount。0.3.7 の成果物・tag は変更しない）。
 - tag: `releases/metro/v0.3.8`。
-- 成果物: `release/metro/v0.3.8/v0-3-8.tar.gz`（9,689,679 bytes）
+- 成果物: `release/v0.3.8/v0-3-8.tar.gz`（9,689,679 bytes）
   - `windows-x86_64/metro.exe` 8,355,840 bytes
   - `linux-x86_64/metro` 8,143,064 bytes / glibc 2.17 / 0755
   - `linux-aarch64/metro` 6,638,120 bytes / glibc 2.17 / 0755
@@ -279,7 +279,7 @@ b3sum v0-3-0.tar.gz
 
 - 版: `0.3.7`（pack v2 delta / freeze candidate。0.3.6 の成果物・tag は変更しない）。
 - tag: `releases/metro/v0.3.7`。
-- 成果物: `release/metro/v0.3.7/v0-3-7.tar.gz`（9,692,348 bytes）
+- 成果物: `release/v0.3.7/v0-3-7.tar.gz`（9,692,348 bytes）
   - `windows-x86_64/metro.exe` 8,383,488 bytes
   - `linux-x86_64/metro` 8,148,824 bytes / glibc 2.17 / 0755
   - `linux-aarch64/metro` 6,637,256 bytes / glibc 2.17 / 0755
@@ -297,7 +297,7 @@ b3sum v0-3-0.tar.gz
 
 - 版: `0.3.6`（P1-3 / P1-6。0.3.5 の成果物・tag は変更しない）。
 - tag: `releases/metro/v0.3.6`。
-- 成果物: `release/metro/v0.3.6/v0-3-6.tar.gz`（9,671,345 bytes）
+- 成果物: `release/v0.3.6/v0-3-6.tar.gz`（9,671,345 bytes）
   - `windows-x86_64/metro.exe` 8,355,840 bytes
   - `linux-x86_64/metro` 8,128,712 bytes / glibc 2.17 / 0755
   - `linux-aarch64/metro` 6,621,216 bytes / glibc 2.17 / 0755
@@ -317,7 +317,7 @@ b3sum v0-3-0.tar.gz
 
 - 版: `0.3.5`（P1 修正。0.3.4 の成果物・tag は変更しない）。
 - tag: `releases/metro/v0.3.5`。
-- 成果物: `release/metro/v0.3.5/v0-3-5.tar.gz`（6,754,364 bytes）
+- 成果物: `release/v0.3.5/v0-3-5.tar.gz`（6,754,364 bytes）
   - `windows-x86_64/metro.exe` 6,232,064 bytes
   - `linux-x86_64/metro` 5,988,888 bytes / glibc 2.17 / 0755
   - `linux-aarch64/metro` 4,774,248 bytes / glibc 2.17 / 0755
@@ -337,7 +337,7 @@ b3sum v0-3-0.tar.gz
 
 - 版: `0.3.4`（実用性 P0-1〜P0-5。0.3.3 の成果物・tag は変更しない）。
 - tag: `releases/metro/v0.3.4`。
-- 成果物: `release/metro/v0.3.4/v0-3-4.tar.gz`（6,751,143 bytes）
+- 成果物: `release/v0.3.4/v0-3-4.tar.gz`（6,751,143 bytes）
   - `windows-x86_64/metro.exe` 6,227,968 bytes
   - `linux-x86_64/metro` 5,989,552 bytes / 0755
   - `linux-aarch64/metro` 4,772,472 bytes / 0755（Zig cross-build）
@@ -358,7 +358,7 @@ b3sum v0-3-0.tar.gz
 
 - 版: `0.3.3`（クライアント URL の新ホスト化。0.3.2 の成果物・tag は変更しない）。
 - tag: `releases/metro/v0.3.3`。
-- 成果物: `release/metro/v0.3.3/v0-3-3.tar.gz`（6,647,585 bytes）
+- 成果物: `release/v0.3.3/v0-3-3.tar.gz`（6,647,585 bytes）
   - `windows-x86_64/metro.exe` 6,137,856 bytes（Windows ネイティブ）
   - `linux-x86_64/metro` 5,905,192 bytes / 0755（WSL Ubuntu 26.04）
   - `linux-aarch64/metro` 4,704,760 bytes / 0755（Zig 0.17.1 cross-build）
@@ -382,7 +382,7 @@ b3sum v0-3-0.tar.gz
 
 - 版: `0.3.2`。
 - tag: `releases/metro/v0.3.2`。
-- 成果物: `release/metro/v0.3.2/v0-3-2.tar.gz`（6,644,623 bytes）
+- 成果物: `release/v0.3.2/v0-3-2.tar.gz`（6,644,623 bytes）
   - `windows-x86_64/metro.exe` 6,151,680 bytes
   - `linux-x86_64/metro` 5,903,264 bytes / 0755
   - `linux-aarch64/metro` 4,703,768 bytes / 0755（Zig 0.17.1 cross-build）

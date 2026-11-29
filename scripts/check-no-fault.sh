@@ -2,7 +2,7 @@
 set -eu
 
 # D5: the release CLI must not link the fault-injection hooks.
-# Run from projects/software/metro (or set CARGO_TARGET_DIR).
+# Run from the repository root (or set CARGO_TARGET_DIR).
 target_dir="${CARGO_TARGET_DIR:-target}"
 
 cargo build --release -p metro-cli --locked

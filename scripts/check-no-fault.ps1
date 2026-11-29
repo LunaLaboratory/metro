@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 # D5: the release CLI must not link the fault-injection hooks.
-# Run from projects/software/metro (or set CARGO_TARGET_DIR).
+# Run from the repository root (or set CARGO_TARGET_DIR).
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
 
 cargo build --release -p metro-cli --locked
