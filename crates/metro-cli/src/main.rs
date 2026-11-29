@@ -112,7 +112,8 @@ commands:
   push [<remote>] [<line>]
   pull [<remote>] [<line>]
   clone <url> <dir> [--line <name>]
-  serve --stdio <repo>";
+  serve --stdio <repo>
+  help [<command>]";
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -146,7 +147,16 @@ fn main() -> ExitCode {
 }
 
 enum CliError {
-    Usage(String),
+    /// Invalid invocation (unknown flag, missing argument): exit 2 plus a
+    /// short per-command usage line. `command` is filled in by the dispatcher
+    /// so that `report_error` does not have to print the full command list.
+    Usage {
+        message: String,
+        command: Option<String>,
+    },
+    /// Operational failure (missing addon, non-empty clone target, ...):
+    /// exit 1 and the message only.
+    Runtime(String),
     Core(CoreError),
     Addon(String),
 }
@@ -160,8 +170,8 @@ impl From<CoreError> for CliError {
 impl CliError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Usage(_) => EXIT_USAGE,
-            Self::Addon(_) => EXIT_GENERAL,
+            Self::Usage { .. } => EXIT_USAGE,
+            Self::Runtime(_) | Self::Addon(_) => EXIT_GENERAL,
             Self::Core(error) => {
                 if error.is_retryable() || error.is_unsupported() {
                     EXIT_RETRYABLE
@@ -173,12 +183,25 @@ impl CliError {
             }
         }
     }
+
+    /// Attach the command name for the short usage line. The innermost
+    /// dispatcher wins, so `addon run` keeps its two-word key even though the
+    /// top-level dispatcher also tags the error with `addon`.
+    fn with_usage_command(mut self, name: impl Into<String>) -> Self {
+        if let Self::Usage { command, .. } = &mut self {
+            if command.is_none() {
+                *command = Some(name.into());
+            }
+        }
+        self
+    }
 }
 
 fn report_error(error: &CliError, json: bool) {
     if json {
         let (code, retryable) = match error {
-            CliError::Usage(_) => ("usage", false),
+            CliError::Usage { .. } => ("usage", false),
+            CliError::Runtime(_) => ("error", false),
             CliError::Addon(_) => ("addon", false),
             CliError::Core(core) => (
                 if core.is_retryable() {
@@ -200,7 +223,14 @@ fn report_error(error: &CliError, json: bool) {
         return;
     }
     match error {
-        CliError::Usage(message) => eprintln!("metro: {message}\n\n{USAGE}"),
+        CliError::Usage { message, command } => {
+            eprintln!("metro: {message}");
+            match command.as_deref().and_then(usage_text) {
+                Some(usage) => eprintln!("\n{usage}"),
+                None => eprintln!("\nrun `metro help` to list commands"),
+            }
+        }
+        CliError::Runtime(message) => eprintln!("metro: {message}"),
         CliError::Core(error) => eprintln!("metro: {error}"),
         CliError::Addon(message) => eprintln!("metro: {message}"),
     }
@@ -209,7 +239,8 @@ fn report_error(error: &CliError, json: bool) {
 impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Usage(message) => f.write_str(message),
+            Self::Usage { message, .. } => f.write_str(message),
+            Self::Runtime(message) => f.write_str(message),
             Self::Core(error) => write!(f, "{error}"),
             Self::Addon(message) => f.write_str(message),
         }
@@ -217,7 +248,65 @@ impl std::fmt::Display for CliError {
 }
 
 fn usage(message: impl Into<String>) -> CliError {
-    CliError::Usage(message.into())
+    CliError::Usage {
+        message: message.into(),
+        command: None,
+    }
+}
+
+fn usage_for(command: impl Into<String>, message: impl Into<String>) -> CliError {
+    CliError::Usage {
+        message: message.into(),
+        command: Some(command.into()),
+    }
+}
+
+fn runtime(message: impl Into<String>) -> CliError {
+    CliError::Runtime(message.into())
+}
+
+/// Short (1-2 line) usage per command, used for argument errors and
+/// `metro help <command>`. `USAGE` (the full list) is only for `metro help`.
+fn usage_text(command: &str) -> Option<&'static str> {
+    let text = match command {
+        "init" => "usage: metro init [--durability critical|unsafe] [<dir>]",
+        "add" => "usage: metro add [-f|--force] <path>... | metro add -A",
+        "commit" => "usage: metro commit -m <msg> [--sign <key-id>]",
+        "config" => "usage: metro config get <key> | metro config set <key> <value> [--yes]",
+        "status" => "usage: metro status [--short]",
+        "log" => "usage: metro log [-n <count>] [--oneline]",
+        "diff" => "usage: metro diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]",
+        "show" => "usage: metro show <rev>",
+        "checkout" => "usage: metro checkout [--force] <rev>",
+        "reset" => "usage: metro reset --soft|--mixed|--hard <rev>",
+        "fsck" => "usage: metro fsck [--rebuild-index] [--prune-temp] [--orphans] [--json]",
+        "index" => "usage: metro index migrate [--force] | metro index rebase [--from <rev>]",
+        "recover" => "usage: metro recover [--to <rev> | --list [--limit <n>]] [--json]",
+        "line" => "usage: metro line add|list|show|rename|branchline|sideline ...",
+        "change" => "usage: metro change <name|id> [--force]",
+        "close" => "usage: metro close <name|id>",
+        "end" => "usage: metro end <name|id> [--reason <text>]",
+        "tag" => "usage: metro tag [<name>] [<rev>] | metro tag -d <name>",
+        "gc" => "usage: metro gc [--dry-run] [--pack | --prune-packed | --compact] [--delta | --no-delta]",
+        "merge" => "usage: metro merge <rev> [--abort] [--sign <key-id>] [-m <msg>]",
+        "view" => "usage: metro view set|add <name> <path>... | metro view list|show|apply|clear|delete",
+        "pin" => "usage: metro pin add <name> <rev|id> | metro pin list|show|remove",
+        "key" => "usage: metro key generate | list | trust <id> --owner <name> | revoke <id>",
+        "verify" => "usage: metro verify [<rev>] [--all]",
+        "addon" => "usage: metro addon build|install|grant|revoke|apply|list|show|verify|remove|run|cache",
+        "addon run" => "usage: metro addon run <name> [-- <args>...]",
+        "addon install" => "usage: metro addon install <file> [--update] [--force] [--grant <caps> | --no-grant]",
+        "official" => "usage: metro official list|allowlist|verify|revoke ...",
+        "migrate" => "usage: metro migrate [--check] [--json]",
+        "remote" => "usage: metro remote add <name> <url> | metro remote list",
+        "fetch" => "usage: metro fetch [<remote>] [<line>]",
+        "push" => "usage: metro push [<remote>] [<line>]",
+        "pull" => "usage: metro pull [<remote>] [<line>]",
+        "clone" => "usage: metro clone <url> <dir> [--line <name>]",
+        "serve" => "usage: metro serve --stdio <repo>",
+        _ => return None,
+    };
+    Some(text)
 }
 
 fn run(args: Vec<String>) -> Result<u8, CliError> {
@@ -299,7 +388,7 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         ));
     }
 
-    match command.as_str() {
+    let result = match command.as_str() {
         "init" => cmd_init(&global, rest),
         "add" => cmd_add(&global, rest),
         "commit" => cmd_commit(&global, rest),
@@ -333,7 +422,35 @@ fn run(args: Vec<String>) -> Result<u8, CliError> {
         "pull" => cmd_pull(&global, rest),
         "clone" => cmd_clone(&global, rest),
         "migrate" => cmd_migrate(&global, rest),
+        "help" => cmd_help(rest),
         other => Err(usage(format!("unknown command: {other}"))),
+    };
+    // Tag argument errors with their command so report_error can print a
+    // short usage line instead of the 100-line command list.
+    result.map_err(|error| error.with_usage_command(command))
+}
+
+/// `metro help` prints the full command list; `metro help <command>` prints
+/// the same short line used for argument errors.
+fn cmd_help(args: &[String]) -> Result<u8, CliError> {
+    if args.is_empty() {
+        println!("{USAGE}");
+        return Ok(EXIT_OK);
+    }
+    let first = args[0].as_str();
+    let two_word = args.get(1).map(|second| format!("{first} {second}"));
+    let text = two_word
+        .as_deref()
+        .and_then(usage_text)
+        .or_else(|| usage_text(first));
+    match text {
+        Some(text) => {
+            println!("{text}");
+            Ok(EXIT_OK)
+        }
+        None => Err(runtime(format!(
+            "no help for '{first}'; run `metro help` to list commands"
+        ))),
     }
 }
 
@@ -1805,7 +1922,7 @@ fn cmd_official_verify(global: &Global, args: &[String]) -> Result<u8, CliError>
         .manifest
         .addon
         .as_ref()
-        .ok_or_else(|| usage(format!("{path} is a data package, not an addon")))?;
+        .ok_or_else(|| runtime(format!("{path} is a data package, not an addon")))?;
     let digest = blake3::hash(&bytes).to_hex().to_string();
     let key_id = hex_lower(&package.signature.key_id);
     let status = official_status(
@@ -1864,7 +1981,7 @@ fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
         usage("addon requires build | install | list | show | verify | remove | run | cache")
     })?;
     let rest = &args[1..];
-    match action.as_str() {
+    let result = match action.as_str() {
         "build" => cmd_addon_build(global, rest),
         "install" => cmd_addon_install(global, rest),
         "grant" => cmd_addon_grant(global, rest),
@@ -1877,7 +1994,8 @@ fn cmd_addon(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "run" => cmd_addon_run(global, rest),
         "cache" => cmd_addon_cache(global, rest),
         other => Err(usage(format!("unknown addon action: {other}"))),
-    }
+    };
+    result.map_err(|error| error.with_usage_command(format!("addon {action}")))
 }
 
 fn cmd_addon_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
@@ -2105,7 +2223,7 @@ fn cache_archive(repo: &Repository, path: &str) -> Result<CachedAddonView, CliEr
         .manifest
         .addon
         .as_ref()
-        .ok_or_else(|| usage(format!("{path} is a data package, not an addon")))?;
+        .ok_or_else(|| runtime(format!("{path} is a data package, not an addon")))?;
     let manager = repo.package_manager();
     let verification = manager.verify_archive(Path::new(path))?;
     if !verification.ok() {
@@ -2458,7 +2576,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
             }
         }
     }
-    let target = name.ok_or_else(|| usage("addon run <name> [-- <args>...]"))?;
+    let target = name.ok_or_else(|| usage_for("addon run", "addon run <name> [-- <args>...]"))?;
     let (mut target_name, target_version) = match target.split_once('@') {
         Some((name, version)) => (name.to_owned(), Some(version.to_owned())),
         None => (target.clone(), None),
@@ -2489,7 +2607,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
             } else {
                 extracted.verification.issues.join("; ")
             };
-            return Err(usage(format!(
+            return Err(runtime(format!(
                 "refusing to run cached {}: {issues}",
                 cached.entry.name
             )));
@@ -2518,7 +2636,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
                     } else {
                         verification.issues.join("; ")
                     };
-                    return Err(usage(format!("refusing to run {target_name}: {issues}")));
+                    return Err(runtime(format!("refusing to run {target_name}: {issues}")));
                 }
                 resolved = Some((view.manifest, view.path, verification));
             }
@@ -2541,7 +2659,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 } else {
                     extracted.verification.issues.join("; ")
                 };
-                return Err(usage(format!(
+                return Err(runtime(format!(
                     "refusing to run cached {target_name}: {issues}"
                 )));
             }
@@ -2551,16 +2669,16 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
 
     let Some((manifest, package_dir, verification)) = resolved else {
-        return Err(usage(format!(
-            "addon {target} is neither installed nor cached"
+        return Err(runtime(format!(
+            "addon {target} is neither installed nor cached; run `metro addon install <file>` or `metro addon list`"
         )));
     };
     let addon = manifest
         .addon
         .clone()
-        .ok_or_else(|| usage(format!("{target_name} is a data package, not an addon")))?;
+        .ok_or_else(|| runtime(format!("{target_name} is a data package, not an addon")))?;
     if addon.api != addon::API_VERSION && addon.api != addon::API_VERSION_V2 {
-        return Err(usage(format!(
+        return Err(runtime(format!(
             "{target_name} requires addon api {}, but metro implements {} and {}",
             addon.api,
             addon::API_VERSION,
@@ -2590,20 +2708,22 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
         match grant_state {
             GrantState::Granted => {}
             GrantState::None => {
-                return Err(usage(format!(
+                return Err(runtime(format!(
                     "{target_name} requests capabilities but has no grant; run `metro addon grant {target_name} --capabilities ...`"
                 )))
             }
             GrantState::Stale => {
-                return Err(usage(format!(
+                return Err(runtime(format!(
                     "{target_name} has a stale grant (package, repo, user or device changed); grant it again"
                 )))
             }
             GrantState::Revoked => {
-                return Err(usage(format!("{target_name} has been revoked")))
+                return Err(runtime(format!(
+                    "{target_name} has been revoked; grant it again with `metro addon grant`"
+                )))
             }
             GrantState::Unknown => {
-                return Err(usage(format!(
+                return Err(runtime(format!(
                     "{target_name}: the grant store is corrupt or unreadable"
                 )))
             }
@@ -2611,7 +2731,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     if granted.contains(&Capability::RepoCommit) {
         if !addon.is_official() {
-            return Err(usage(format!(
+            return Err(runtime(format!(
                 "{target_name}: repo.commit requires addon.native.official = true"
             )));
         }
@@ -2635,7 +2755,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
             &archive_digest,
         );
         if !status.official() {
-            return Err(usage(format!(
+            return Err(runtime(format!(
                 "{target_name}: repo.commit is not allowed: {}",
                 status.issues.join("; ")
             )));
@@ -2652,7 +2772,7 @@ fn cmd_addon_run(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .get(platform)
         .or_else(|| addon.entry.get("any"))
         .ok_or_else(|| {
-            usage(format!(
+            runtime(format!(
                 "{target_name} has no entry for {platform} (available: {})",
                 addon.entry.keys().cloned().collect::<Vec<_>>().join(", ")
             ))
@@ -2954,11 +3074,11 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
             .iter()
             .map(|value| {
                 Capability::parse(value)
-                    .ok_or_else(|| usage(format!("unknown capability in manifest: {value}")))
+                    .ok_or_else(|| runtime(format!("unknown capability in manifest: {value}")))
             })
             .collect::<Result<_, _>>()?,
         Some(_) if grant.is_some() => {
-            return Err(usage("manifest 1 addons have no capabilities to grant"))
+            return Err(runtime("manifest 1 addons have no capabilities to grant"))
         }
         _ => Vec::new(),
     };
@@ -2970,7 +3090,7 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
             let capabilities = parse_capabilities(spec)?;
             for capability in &capabilities {
                 if !requested.contains(capability) {
-                    return Err(usage(format!(
+                    return Err(runtime(format!(
                         "{} does not request {}",
                         package.manifest.package.name,
                         capability.as_str()
@@ -2981,7 +3101,7 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
         } else if std::io::stdin().is_terminal() {
             prompt_capabilities(&package.manifest.package.name, &requested)?
         } else {
-            return Err(usage(
+            return Err(runtime(
                 "this addon requests capabilities; pass --grant <list> or --no-grant",
             ));
         }
@@ -2992,7 +3112,7 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
         let official = addon
             .as_ref()
             .filter(|addon| addon.is_official())
-            .ok_or_else(|| usage("repo.commit requires addon.native.official = true"))?;
+            .ok_or_else(|| runtime("repo.commit requires addon.native.official = true"))?;
         let archive_digest = blake3::hash(&bytes).to_hex().to_string();
         let key_id = hex_lower(&package.signature.key_id);
         let status = official_status(
@@ -3003,7 +3123,7 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
             &archive_digest,
         );
         if !status.official() {
-            return Err(usage(format!(
+            return Err(runtime(format!(
                 "repo.commit is not allowed: {}",
                 status.issues.join("; ")
             )));
@@ -3168,9 +3288,9 @@ fn cmd_addon_grant(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .manifest
         .addon
         .clone()
-        .ok_or_else(|| usage(format!("{name} is a data package, not an addon")))?;
+        .ok_or_else(|| runtime(format!("{name} is a data package, not an addon")))?;
     if addon.api != addon::API_VERSION_V2 {
-        return Err(usage(format!(
+        return Err(runtime(format!(
             "{name} is an api=1 addon and has no capabilities"
         )));
     }
@@ -3179,12 +3299,12 @@ fn cmd_addon_grant(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .iter()
         .map(|value| {
             Capability::parse(value)
-                .ok_or_else(|| usage(format!("unknown capability in manifest: {value}")))
+                .ok_or_else(|| runtime(format!("unknown capability in manifest: {value}")))
         })
         .collect::<Result<_, _>>()?;
     for capability in &requested {
         if !declared.contains(capability) {
-            return Err(usage(format!(
+            return Err(runtime(format!(
                 "{name} does not request {}",
                 capability.as_str()
             )));
@@ -3194,10 +3314,14 @@ fn cmd_addon_grant(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .list()?
         .into_iter()
         .find(|record| record.name == name)
-        .ok_or_else(|| usage(format!("{name} is not installed")))?;
+        .ok_or_else(|| {
+            runtime(format!(
+                "{name} is not installed; run `metro addon install <file>` first"
+            ))
+        })?;
     if requested.contains(&Capability::RepoCommit) {
         if !addon.is_official() {
-            return Err(usage("repo.commit requires addon.native.official = true"));
+            return Err(runtime("repo.commit requires addon.native.official = true"));
         }
         let status = official_status(
             &name,
@@ -3207,7 +3331,7 @@ fn cmd_addon_grant(global: &Global, args: &[String]) -> Result<u8, CliError> {
             &record.package.archive_digest,
         );
         if !status.official() {
-            return Err(usage(format!(
+            return Err(runtime(format!(
                 "repo.commit is not allowed: {}",
                 status.issues.join("; ")
             )));
@@ -3922,7 +4046,7 @@ fn cmd_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
         return Ok(EXIT_OK);
     }
-    let revision = revision.ok_or_else(|| usage("merge requires <rev> or --abort"))?;
+    let revision = revision.ok_or_else(|| usage_for("merge", "merge requires <rev> or --abort"))?;
     let mut signer: Option<[u8; 32]> = None;
     let mut sign_id: Option<String> = None;
     if let Some(spec) = sign {
@@ -4112,10 +4236,10 @@ fn cmd_remote(global: &Global, args: &[String]) -> Result<u8, CliError> {
         Some("add") => {
             let name = args
                 .get(1)
-                .ok_or_else(|| usage("remote add <name> <url>"))?;
+                .ok_or_else(|| usage_for("remote", "remote add <name> <url>"))?;
             let url = args
                 .get(2)
-                .ok_or_else(|| usage("remote add <name> <url>"))?;
+                .ok_or_else(|| usage_for("remote", "remote add <name> <url>"))?;
             remotes.add(name, url)?;
             remotes.write(repo.metro_dir())?;
             if !global.quiet && !json {
@@ -4386,7 +4510,7 @@ fn cmd_clone(global: &Global, args: &[String]) -> Result<u8, CliError> {
         index += 1;
     }
     if positional.len() != 2 {
-        return Err(usage("clone <url> <dir>"));
+        return Err(usage_for("clone", "clone <url> <dir>"));
     }
     let (url, directory) = (&positional[0], Path::new(&positional[1]));
     if directory.exists() {
@@ -4394,8 +4518,8 @@ fn cmd_clone(global: &Global, args: &[String]) -> Result<u8, CliError> {
             .map(|mut entries| entries.next().is_none())
             .unwrap_or(false);
         if !empty {
-            return Err(usage(format!(
-                "clone target exists and is not empty: {}",
+            return Err(runtime(format!(
+                "clone target exists and is not empty: {}; choose an empty or new directory",
                 directory.display()
             )));
         }
@@ -4867,7 +4991,7 @@ fn cmd_tag(global: &Global, args: &[String]) -> Result<u8, CliError> {
         return Ok(EXIT_OK);
     }
     if positional.len() > 2 {
-        return Err(usage("tag takes [<name>] [<rev>]"));
+        return Err(usage_for("tag", "tag takes [<name>] [<rev>]"));
     }
     let name = &positional[0];
     let rev = positional.get(1).map(String::as_str);
@@ -4907,7 +5031,7 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
             return Err(usage(format!("unknown init option: {arg}")));
         }
         if target_arg.is_some() {
-            return Err(usage("init takes at most one directory"));
+            return Err(usage_for("init", "init takes at most one directory"));
         }
         target_arg = Some(arg.clone());
         index += 1;
@@ -5226,7 +5350,7 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
         index += 1;
     }
-    let message = message.ok_or_else(|| usage("commit requires -m <msg>"))?;
+    let message = message.ok_or_else(|| usage_for("commit", "commit requires -m <msg>"))?;
     let repo = global.open()?;
     if repo.durability() == Durability::Unsafe {
         eprintln!("warning: durability.mode=unsafe (fsync disabled)");
@@ -5696,7 +5820,7 @@ fn cmd_checkout(global: &Global, args: &[String]) -> Result<u8, CliError> {
             }
         }
     }
-    let revision = revision.ok_or_else(|| usage("checkout requires a revision"))?;
+    let revision = revision.ok_or_else(|| usage_for("checkout", "checkout requires a revision"))?;
     let repo = global.open()?;
     if force {
         repo.checkout_force(&revision)?;
@@ -5738,8 +5862,9 @@ fn cmd_reset(global: &Global, args: &[String]) -> Result<u8, CliError> {
             }
         }
     }
-    let mode = mode.ok_or_else(|| usage("reset requires --soft, --mixed or --hard"))?;
-    let revision = revision.ok_or_else(|| usage("reset requires a revision"))?;
+    let mode =
+        mode.ok_or_else(|| usage_for("reset", "reset requires --soft, --mixed or --hard"))?;
+    let revision = revision.ok_or_else(|| usage_for("reset", "reset requires a revision"))?;
     let repo = global.open()?;
     match mode {
         "soft" => repo.reset_soft(&revision)?,
@@ -6424,7 +6549,7 @@ mod tests {
             "--theirs".to_owned(),
         ])
         .unwrap_err();
-        assert!(matches!(error, CliError::Usage(_)));
+        assert!(matches!(error, CliError::Usage { .. }));
 
         let error = run(vec![
             "--repo".to_owned(),
@@ -6434,7 +6559,7 @@ mod tests {
             "--from".to_owned(),
         ])
         .unwrap_err();
-        assert!(matches!(error, CliError::Usage(_)));
+        assert!(matches!(error, CliError::Usage { .. }));
     }
 
     #[test]
@@ -6449,7 +6574,7 @@ mod tests {
             "HEAD".to_owned(),
         ])
         .unwrap_err();
-        assert!(matches!(error, CliError::Usage(_)));
+        assert!(matches!(error, CliError::Usage { .. }));
 
         let error = run(vec![
             "--repo".to_owned(),
@@ -6458,7 +6583,7 @@ mod tests {
             "--to".to_owned(),
         ])
         .unwrap_err();
-        assert!(matches!(error, CliError::Usage(_)));
+        assert!(matches!(error, CliError::Usage { .. }));
 
         let error = run(vec![
             "--repo".to_owned(),
@@ -6469,7 +6594,7 @@ mod tests {
             "0".to_owned(),
         ])
         .unwrap_err();
-        assert!(matches!(error, CliError::Usage(_)));
+        assert!(matches!(error, CliError::Usage { .. }));
     }
 
     #[test]
@@ -6482,6 +6607,6 @@ mod tests {
             "--dry-run".to_owned(),
         ])
         .unwrap_err();
-        assert!(matches!(error, CliError::Usage(_)));
+        assert!(matches!(error, CliError::Usage { .. }));
     }
 }

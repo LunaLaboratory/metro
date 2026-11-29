@@ -290,6 +290,48 @@ fn usage_errors_exit_two() {
 }
 
 #[test]
+fn argument_errors_print_short_usage() {
+    let dir = TestDir::new();
+    let output = metro(&dir, &["commit"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let text = stderr(&output);
+    assert!(text.contains("metro: commit requires -m <msg>"), "{text}");
+    assert!(text.contains("usage: metro commit -m <msg>"), "{text}");
+    assert!(
+        !text.contains("commands:"),
+        "must not dump the full help: {text}"
+    );
+    assert!(text.lines().count() <= 4, "{text}");
+}
+
+#[test]
+fn runtime_errors_exit_one_without_usage() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    let output = metro(&dir, &["addon", "run", "missing-addon"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stderr(&output);
+    assert!(text.starts_with("metro: "), "{text}");
+    assert!(text.contains("neither installed nor cached"), "{text}");
+    assert!(!text.contains("usage:"), "{text}");
+    assert!(!text.contains("commands:"), "{text}");
+}
+
+#[test]
+fn help_subcommand_prints_short_usage() {
+    let dir = TestDir::new();
+    let output = metro(&dir, &["help", "clone"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output).trim(),
+        "usage: metro clone <url> <dir> [--line <name>]"
+    );
+    let missing = metro(&dir, &["help", "nonesuch"]);
+    assert_eq!(missing.status.code(), Some(1), "{}", stderr(&missing));
+    assert!(!stderr(&missing).contains("usage:"), "{}", stderr(&missing));
+}
+
+#[test]
 fn json_errors_are_structured() {
     let dir = TestDir::new();
     let output = metro(&dir, &["--json", "status"]);
