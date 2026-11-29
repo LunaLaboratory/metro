@@ -144,6 +144,10 @@ pub struct MergeState {
     pub generation: u64,
     #[serde(default)]
     pub conflicts: Vec<String>,
+    /// Blob id the index held for each conflicted path right after the merge.
+    /// A commit is refused while the index still has these ids (unresolved).
+    #[serde(default)]
+    pub conflict_ids: BTreeMap<String, String>,
 }
 
 /// Result of `gc --pack` (D14). Loose objects are kept; only a pack and its
@@ -1250,6 +1254,15 @@ impl Repository {
 
     fn tags_dir(&self) -> PathBuf {
         self.metro_dir.join("refs").join("tags")
+    }
+
+    /// Commit a tag points at, when `name` is a valid tag name.
+    fn tag_target(&self, name: &str) -> Result<Option<ObjectId>, CoreError> {
+        if line::validate_tag_name(name).is_err() {
+            return Ok(None);
+        }
+        let path = self.tags_dir().join(name);
+        Ok(RefStore::at(path).read()?.map(|reference| reference.head))
     }
 
     pub fn list_tags(&self) -> Result<Vec<(String, ObjectId)>, CoreError> {
@@ -2669,6 +2682,13 @@ impl Repository {
                 .iter()
                 .map(|conflict| conflict.path.clone())
                 .collect();
+            // Remember the index content for each conflicted path so `commit`
+            // can tell "still the merge result" from "the user resolved it".
+            let conflict_ids: BTreeMap<String, String> = entries
+                .iter()
+                .filter(|entry| conflicts.iter().any(|path| path == &entry.path))
+                .map(|entry| (entry.path.clone(), entry.blob_id.to_hex()))
+                .collect();
             self.save_merge_state(&MergeState {
                 ours: ours.to_hex(),
                 theirs: theirs.to_hex(),
@@ -2676,6 +2696,7 @@ impl Repository {
                 target: revision.to_owned(),
                 generation: reference.generation,
                 conflicts: conflicts.clone(),
+                conflict_ids,
             })?;
             tx.flush_pending()?;
             let _ = crate::audit::record_with(
@@ -3065,12 +3086,34 @@ impl Repository {
         {
             return Err(CoreError::NoChanges);
         }
+        let merge_state = self.merge_state()?;
+        if let Some(state) = &merge_state {
+            let mut unresolved: Vec<&str> = Vec::new();
+            for (path, hex) in &state.conflict_ids {
+                let Ok(recorded) = ObjectId::from_hex(hex) else {
+                    continue;
+                };
+                let current = index
+                    .entries()
+                    .iter()
+                    .find(|entry| &entry.path == path)
+                    .map(|entry| entry.blob_id);
+                if current == Some(recorded) {
+                    unresolved.push(path);
+                }
+            }
+            if !unresolved.is_empty() {
+                return Err(CoreError::Config(format!(
+                    "unresolved merge conflict: {}; resolve the file(s) and `metro add` them, or run `metro merge --abort`",
+                    unresolved.join(", ")
+                )));
+            }
+        }
         let tree_start = profile::stamp();
         let tree_id =
             write_tree_with_limits(tx, index.entries(), &mounts, self.config.max_path_bytes)?;
         profile::since(profile::TREE_BUILD, tree_start);
 
-        let merge_state = self.merge_state()?;
         let parents = if let Some(state) = &merge_state {
             let ours = ObjectId::from_hex(&state.ours)
                 .map_err(|_| CoreError::CorruptRef("invalid merge ours id".to_owned()))?;
@@ -3179,6 +3222,10 @@ impl Repository {
                 return Err(CoreError::UnbornHead);
             }
             return Ok(head);
+        }
+        // Tags are revisions too: `show v1`, `checkout v1`, `merge v1`.
+        if let Some(tag) = self.tag_target(value)? {
+            return Ok(tag);
         }
         let value = value.strip_prefix("b3:").unwrap_or(value);
         if value.is_empty()
@@ -3299,6 +3346,12 @@ impl Repository {
         revision: &str,
         force: bool,
     ) -> Result<(), CoreError> {
+        if self.merge_state()?.is_some() {
+            return Err(CoreError::Config(
+                "merge in progress; finish the merge or run `metro merge --abort` before checkout"
+                    .to_owned(),
+            ));
+        }
         match self.recover_locked(tx) {
             Ok(()) => {}
             Err(CoreError::RebaseRequired(_)) if force => {
@@ -3969,6 +4022,11 @@ impl Repository {
     ) -> Result<(), CoreError> {
         self.ensure_line_open()?;
         self.recover_locked(tx)?;
+        if self.merge_state()?.is_some() {
+            return Err(CoreError::Config(
+                "merge in progress; run `metro merge --abort` before reset".to_owned(),
+            ));
+        }
         let target = self.resolve_revision(revision)?;
         let target_commit = self.read_commit(target)?;
         let ref_state = self.ref_state()?;
@@ -4017,6 +4075,11 @@ impl Repository {
                 }
             };
             let entries = self.tree_entries_typed(commit.tree_id())?;
+            if commit.line_id() != self.line_id {
+                return Err(CoreError::InvalidRevision(format!(
+                    "{revision} belongs to another line; recover only within the current line"
+                )));
+            }
             // The ref itself may be truncated or missing after a power loss.
             // Recovery is explicit and holds the repo + line locks, so write the
             // repaired ref directly instead of CAS-ing against an unreadable one.
@@ -4493,18 +4556,32 @@ impl Repository {
                         expected.len()
                     )));
                 }
-                // (6f) Read every expected object through the published pack
-                // and verify its content hash.
-                self.store.drop_packs();
-                let refreshed = self.store.load_packs_unlocked()?;
-                for id in &expected {
-                    let bytes = match refreshed.read(*id)? {
-                        Some(bytes) => bytes,
-                        None => {
-                            return Err(CoreError::Config(format!("gc refused: repack lost {id}")))
-                        }
-                    };
-                    self.store.verify_stored(*id, &bytes)?;
+                let verify = (|| -> Result<(), CoreError> {
+                    // (6f) Read every expected object through the published pack
+                    // and verify its content hash.
+                    self.store.drop_packs();
+                    let refreshed = self.store.load_packs_unlocked()?;
+                    for id in &expected {
+                        let bytes = match refreshed.read(*id)? {
+                            Some(bytes) => bytes,
+                            None => {
+                                return Err(CoreError::Config(format!(
+                                    "gc refused: repack lost {id}"
+                                )))
+                            }
+                        };
+                        self.store.verify_stored(*id, &bytes)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = verify {
+                    // Never leave a pack that failed verification behind: it
+                    // would shadow the good copy and make every later gc fail.
+                    self.store.drop_packs();
+                    let _ = metro_vrw::remove_file(&written.pack_path);
+                    let _ = metro_vrw::remove_file(&written.index_path);
+                    self.store.drop_packs();
+                    return Err(error);
                 }
                 report.repacked_objects = written.objects;
                 new_pack = Some(written.pack_path.clone());
@@ -4780,10 +4857,40 @@ impl Repository {
             metro_vrw::pack::PackWriteOptions {
                 workers: self.pack_workers(),
                 delta,
+                verify_entries: true,
                 ..Default::default()
             },
             hints.as_ref(),
         )?;
+
+        // Read every object back through the new pack and verify its hash
+        // before any old pack is retired. Without this, a corrupt source pack
+        // (or index) could be dropped after being copied incorrectly.
+        let expected: Vec<ObjectId> = packs.ids().collect();
+        let published_before = old_files
+            .iter()
+            .any(|(pack_path, _)| pack_path == &written.pack_path);
+        let verified = (|| -> Result<(), CoreError> {
+            self.store.drop_packs();
+            let refreshed = self.store.load_packs_unlocked()?;
+            for id in &expected {
+                let bytes = refreshed
+                    .read(*id)?
+                    .ok_or_else(|| CoreError::Config(format!("compact lost {id}")))?;
+                self.store.verify_stored(*id, &bytes)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = verified {
+            self.store.drop_packs();
+            if !published_before {
+                let _ = metro_vrw::remove_file(&written.pack_path);
+                let _ = metro_vrw::remove_file(&written.index_path);
+            }
+            self.store.drop_packs();
+            return Err(error);
+        }
+        self.store.drop_packs();
 
         // Retire the old packs, except the one we just (re)published.
         let mut retired = 0;
@@ -7771,6 +7878,60 @@ mod tests {
         assert!(repo.status().unwrap().staged.is_empty());
         assert!(repo.fsck_all_lines().unwrap().ok());
         let _ = feature_head;
+    }
+
+    #[test]
+    fn merge_conflict_blocks_commit_until_the_file_is_resolved() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature = Repository::open(dir.0.as_path())
+            .unwrap()
+            .select_line(LineId::from_hex(&meta.id).unwrap())
+            .unwrap();
+        write(&dir, "a.txt", "feature\n");
+        commit_files(&feature, "feature");
+        repo.change_line("central", true).unwrap();
+        write(&dir, "a.txt", "central\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+        repo.commit("central").unwrap();
+
+        let report = repo.merge("feature", None, None).unwrap();
+        assert_eq!(report.outcome, MergeOutcome::Conflicts);
+
+        // The merge result (markers) is staged; committing it must be refused.
+        let error = repo.commit("bad merge").unwrap_err();
+        assert!(
+            format!("{error}").contains("unresolved merge conflict"),
+            "{error}"
+        );
+
+        // Resolve, stage, then the merge commit is allowed and has 2 parents.
+        write(&dir, "a.txt", "resolved\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+        let merged = repo.commit("resolved merge").unwrap();
+        let commit = repo.read_commit(merged).unwrap();
+        assert_eq!(commit.parents().len(), 2);
+        assert!(repo.merge_state().unwrap().is_none());
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn tags_resolve_as_revisions() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        let _second = commit_files(&repo, "second");
+        assert_eq!(repo.create_tag("v1", Some(&first.to_hex())).unwrap(), first);
+
+        assert_eq!(repo.resolve_revision("v1").unwrap(), first);
+        assert_eq!(repo.revision_tree_entries("v1").unwrap().len(), 1);
+        // A tag name that does not exist still falls through to the hex rules.
+        assert!(repo.resolve_revision("v2").is_err());
     }
 
     #[test]

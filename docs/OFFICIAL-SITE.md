@@ -1,6 +1,6 @@
 # nekomakura.space/metro 公式サイト構成（実装引継ぎ）
 
-- 版: 1.12
+- 版: 1.13
 - 状態: **起案（2026-11-22）**。package 配信は稼働中（2026-11-28）。addon の配信・公開運用は未決
 - 目的: `https://nekomakura.space/metro` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 旧ホスト: `https://metro.nekomakura.space`（301 で新 URL へ）
@@ -762,3 +762,13 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
   `gc --compact` の v2 保持、`index rebase` mount を含む。
 - RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar の aarch64 を smoke。
   `metro 1.0.0`、delta pack v2 33,497 bytes、prune 後 fsck 0、SHA256 一致。
+
+## 23. 1.0.1 の公開（v1.13 / 2026-11-30）
+
+1.0.1 を公開した。format は 1.0.0 と同じ。
+
+- `/metro/v1/package/index`: `latest` 1.0.1、`checksum`
+  `blake3:246f1740e52d4f8c0d2ec7a375dba3756ba5c37c51fa982d243d4758b4342a8f`。
+- `/metro/v1/package/v1-0-1.tar.gz`: 9,643,562 bytes、3 エントリ。
+- 内容: merge 競合 commit の拒否、tag の revision 解決、`gc --compact` の hash 検証、
+  clone identity、recover の line 検証。

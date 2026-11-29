@@ -4401,12 +4401,15 @@ fn cmd_clone(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     }
     let mut connection = Connection::open(url)?;
-    let (repo, report) = remote::clone_into(
+    let (name, email) = default_identity();
+    let (repo, report) = remote::clone_into_as(
         directory,
         "origin",
         &line,
         &mut connection.reader,
         &mut connection.writer,
+        &name,
+        &email,
     )?;
     connection.finish()?;
     let mut remotes = Remotes::read(repo.metro_dir())?;
@@ -4916,16 +4919,7 @@ fn cmd_init(global: &Global, args: &[String]) -> Result<u8, CliError> {
             None => std::env::current_dir().map_err(CoreError::from)?,
         },
     };
-    let name = std::env::var("METRO_USER_NAME")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| std::env::var("USERNAME").ok())
-        .or_else(|| std::env::var("USER").ok())
-        .unwrap_or_else(|| "metro user".to_owned());
-    let email = std::env::var("METRO_USER_EMAIL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| format!("{name}@localhost"));
+    let (name, email) = default_identity();
     warn_if_onedrive(&target);
     warn_if_mnt_path(&target);
     if !global.quiet && target.join(".git").exists() {
@@ -5104,6 +5098,24 @@ fn durability_name(durability: Durability) -> &'static str {
         Durability::Critical => "critical",
         Durability::Unsafe => "unsafe",
     }
+}
+
+/// Commit identity for a new repository (`init` and `clone`).
+///
+/// `METRO_USER_NAME` / `METRO_USER_EMAIL` win, then `USERNAME` / `USER`,
+/// then `metro user <name>@localhost`.
+fn default_identity() -> (String, String) {
+    let name = std::env::var("METRO_USER_NAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("USERNAME").ok())
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "metro user".to_owned());
+    let email = std::env::var("METRO_USER_EMAIL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("{name}@localhost"));
+    (name, email)
 }
 
 fn warn_if_onedrive(target: &Path) {

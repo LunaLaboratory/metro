@@ -945,7 +945,28 @@ pub fn clone_into(
     reader: &mut impl Read,
     writer: &mut impl Write,
 ) -> Result<(Repository, FetchReport), CoreError> {
-    let repo = Repository::init(target, "metro", "metro@localhost")?;
+    clone_into_as(
+        target,
+        remote,
+        line,
+        reader,
+        writer,
+        "metro",
+        "metro@localhost",
+    )
+}
+
+/// [`clone_into`] with an explicit commit identity for the new repository.
+pub fn clone_into_as(
+    target: &Path,
+    remote: &str,
+    line: &str,
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    name: &str,
+    email: &str,
+) -> Result<(Repository, FetchReport), CoreError> {
+    let repo = Repository::init(target, name, email)?;
     let report = fetch_into(&repo, remote, line, reader, writer)?;
     repo.write_current_head(report.head, report.generation.max(1))?;
     // The fresh repository's index is still based on the unborn head. Point it

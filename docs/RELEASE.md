@@ -208,6 +208,22 @@ b3sum v0-3-0.tar.gz
 
 公開順序・ヘッダ・受け入れ条件は `docs/OFFICIAL-SITE.md` §12 を参照。
 
+## 1.0.1 リリース記録（2026-11-30）
+
+- 版: `1.0.1`（監査修正。format は 1.0.0 と同じ）。
+- tag: `releases/metro/v1.0.1`。
+- 成果物: `release/v1.0.1/v1-0-1.tar.gz`（9,746,759 bytes）
+  - `windows-x86_64/metro.exe` 8,406,016 / `linux-x86_64/metro` 8,193,520 /
+    `linux-aarch64/metro` 6,672,352（glibc 2.17）
+  - BLAKE3 `2d1ec1afe93e03bfae42969cd08164fd47815944adcc9b1714aae10e872bc02c`
+  - SHA256 `752eb68439ab34fef4c4129c6f968737d3f42defd2efc2caa16b2e61ad58f887`
+- 内容: merge 競合の commit 拒否、競合中 checkout/reset の拒否、tag の revision 解決、
+  `gc --compact` の hash 検証 + 失敗時 cleanup、clone の identity、recover の line 検証。
+- 公開: index `latest` 1.0.1、site tar 9,643,562 bytes、BLAKE3 `246f1740…`。
+- aarch64: 公開時点で RPi4（<rpi-host> / .14）が不通のため smoke 未実施。
+  同一パイプラインでビルドした 1.0.0 は同機で smoke 済み。再疎通後に 1.0.1 で再実行する。
+
+
 ## 1.0.0 リリース記録（2026-11-30）
 
 - 版: `1.0.0`（format freeze 宣言。0.3.8 からの delta path hint / compact v2 保持 /
