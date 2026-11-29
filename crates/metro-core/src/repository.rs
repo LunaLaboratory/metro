@@ -174,6 +174,17 @@ pub struct SidelineGcReport {
     pub dry_run: bool,
 }
 
+/// One fork sideline found in a branchline checkout or its central pack.
+#[derive(Clone, Debug)]
+struct ForkSideline {
+    /// Composite `[BranchlineID]-[SidelineID]`.
+    id: String,
+    /// Path relative to the branchline checkout.
+    path: String,
+    local_head: Option<ObjectId>,
+    packed_head: Option<ObjectId>,
+}
+
 /// Lines, tags and tombstones: the inputs shared by `fsck --all-lines` and
 /// `gc` (D19 / BUG-0012).
 type ReachabilityInputs = (
@@ -1411,6 +1422,134 @@ impl Repository {
         Ok(entry)
     }
 
+    /// Import a sideline from a pack produced by [`pack_sideline`].
+    ///
+    /// `pack_dir` is the exported pack directory (`.metro/sidelines/<id>`),
+    /// typically copied out of another repository. The pack's head and all
+    /// reachable objects are validated first; objects are then copied into
+    /// this repository's `.metro/sidelines/<id>`, the checkout is materialized
+    /// with its `.metro_sideline`, and the sideline is registered.
+    ///
+    /// The parent tree is not touched: no Mount entry is written, so the
+    /// caller must run `line sideline merge <path>` afterwards.
+    pub fn import_sideline(&self, path: &str, pack_dir: &Path) -> Result<SidelineEntry, CoreError> {
+        let relative = worktree::normalize_relative(path)?;
+        if relative.is_empty() {
+            return Err(CoreError::InvalidPath(path.to_owned()));
+        }
+        let full = worktree::safe_worktree_path(&self.root, &relative)?;
+        if full.join(sideline::SIDELINE_DIR).exists() {
+            return Err(CoreError::SidelineExists(relative));
+        }
+        let _repo = self.repo_lock()?;
+        let mut registry = Sidelines::read(&self.metro_dir)?;
+        if registry
+            .sidelines
+            .values()
+            .any(|entry| entry.path == relative)
+        {
+            return Err(CoreError::SidelineExists(relative));
+        }
+
+        let meta_path = pack_dir.join("pack.toml");
+        let text = fs::read_to_string(&meta_path).map_err(|_| {
+            CoreError::Config(format!(
+                "sideline pack {} has no pack.toml",
+                pack_dir.display()
+            ))
+        })?;
+        let meta: PackMeta = toml::from_str(&text)
+            .map_err(|error| CoreError::Config(format!("pack.toml: {error}")))?;
+        validate_sideline_pack_id(&meta.sideline_id)?;
+        if registry.sidelines.contains_key(&meta.sideline_id) {
+            return Err(CoreError::SidelineExists(relative));
+        }
+        let head = ObjectId::from_hex(&meta.head)
+            .map_err(|_| CoreError::Config("pack.toml: invalid head".to_owned()))?;
+        if head.is_zero() {
+            return Err(CoreError::Config(
+                "pack.toml: cannot import an unborn sideline".to_owned(),
+            ));
+        }
+
+        let source = ObjectStore::new(pack_dir, self.config.max_object_size);
+        if !source.exists(head) {
+            return Err(CoreError::Config(format!(
+                "sideline pack {} is missing its head {head}",
+                pack_dir.display()
+            )));
+        }
+        if !matches!(source.read(head)?, Object::Commit(_)) {
+            return Err(CoreError::Config(format!(
+                "sideline pack head {head} is not a commit"
+            )));
+        }
+        let mut roots = crate::reachability::Roots::default();
+        roots.push(
+            head,
+            crate::reachability::RootKind::Tombstone,
+            format!("sideline import {}", meta.sideline_id),
+        );
+        let analysis = crate::reachability::walk(&source, &roots, self.config.max_path_bytes);
+        if !analysis.ok() {
+            let first = analysis
+                .errors
+                .first()
+                .map(|issue| issue.message.clone())
+                .unwrap_or_default();
+            return Err(CoreError::Config(format!(
+                "sideline pack {} is incomplete: {first}",
+                pack_dir.display()
+            )));
+        }
+
+        // Keep the central backup layout used by pack_sideline.
+        let target_pack = sideline::pack_dir(&self.metro_dir, &meta.sideline_id);
+        let target = ObjectStore::new(&target_pack, self.config.max_object_size);
+        for id in source.list_object_ids()? {
+            let object = source.read(id)?;
+            metro_vrw::object::write_object(&target, &object)?;
+        }
+        let target_meta =
+            toml::to_string_pretty(&meta).map_err(|error| CoreError::Config(error.to_string()))?;
+        metro_vrw::write_internal_file(&target_pack.join("pack.toml"), target_meta.as_bytes())?;
+
+        // Materialize the checkout. init_layout creates the metadata directory
+        // through VRW, then Repository::init_named fills in the repo files.
+        metro_vrw::init_layout(&full.join(sideline::SIDELINE_DIR))?;
+        let mut nested = Repository::init_named(
+            &full,
+            sideline::SIDELINE_DIR,
+            self.config.user.name.clone(),
+            self.config.user.email.clone(),
+        )?;
+        for id in target.list_object_ids()? {
+            let object = target.read(id)?;
+            metro_vrw::object::write_object(nested.store(), &object)?;
+        }
+        nested.refs().write(
+            Some(Ref::UNBORN),
+            Ref {
+                head,
+                generation: meta.generation,
+            },
+        )?;
+        nested.set_sideline_id(meta.sideline_id.clone())?;
+        nested.rebuild_index_from_head()?;
+
+        let entry = SidelineEntry {
+            id: meta.sideline_id.clone(),
+            name: relative.clone(),
+            path: relative.clone(),
+            created_ns: now_ns(),
+        };
+        registry.sidelines.insert(entry.id.clone(), entry.clone());
+        registry.write(&self.metro_dir)?;
+        let _ =
+            crate::audit::record_with(&self.metro_dir, "sideline.import", head, self.durability());
+        Ok(entry)
+    }
+
     /// Update the parent's Mount head to the sideline's current HEAD.
     pub fn merge_sideline(&self, path: &str) -> Result<MountEntry, CoreError> {
         let relative = worktree::normalize_relative(path)?;
@@ -1461,7 +1600,259 @@ impl Repository {
         })
     }
 
-    pub fn close_line(&self, spec: &str) -> Result<LineMeta, CoreError> {
+    /// Registry entries whose line is `id`. A line has at most one checkout in
+    /// practice, but the registry is keyed by name and is not authoritative.
+    fn branchline_entries_for(&self, id: LineId) -> Result<Vec<BranchlineEntry>, CoreError> {
+        let hex = id.to_hex();
+        let registry = Branchlines::read(&self.metro_dir)?;
+        Ok(registry
+            .branches
+            .into_values()
+            .filter(|entry| entry.line_id == hex)
+            .collect())
+    }
+
+    /// The registered checkout path for `entry`, if it still exists.
+    ///
+    /// The registry `path` is display-only (see `list_branchlines`); the
+    /// checkout is always derived from the central `.metro/branches/<name>`.
+    fn branchline_checkout(&self, entry: &BranchlineEntry) -> Result<Option<PathBuf>, CoreError> {
+        let branches_root = self.metro_dir.join("branches");
+        let branch_dir = branches_root.join(&entry.name);
+        if !branch_dir.is_dir() {
+            return Ok(None);
+        }
+        let canonical_root = fs::canonicalize(&branches_root)?;
+        let canonical = fs::canonicalize(&branch_dir)?;
+        if canonical == canonical_root || !canonical.starts_with(&canonical_root) {
+            return Err(CoreError::Config(format!(
+                "branchline {} resolves outside .metro/branches; refusing to touch {}",
+                entry.name,
+                canonical.display()
+            )));
+        }
+        Ok(Some(canonical))
+    }
+
+    /// Fork sidelines that belong to a branchline checkout, keyed by their
+    /// composite id.
+    ///
+    /// Sources: the branchline sidecar registry (`.metro_branchline`), the
+    /// central fork pack directory (`.metro/branchline/<id>/sideline`), and the
+    /// `.metro_sideline` sidecars present in the checkout itself.
+    fn fork_sidelines(
+        &self,
+        line_hex: &str,
+        checkout: &Path,
+    ) -> Result<Vec<ForkSideline>, CoreError> {
+        let mut forks: BTreeMap<String, ForkSideline> = BTreeMap::new();
+
+        let local_registry = Sidelines::read(&checkout.join(branchline::BRANCHLINE_DIR))?;
+        for entry in local_registry.sidelines.values() {
+            if !is_fork_sideline_id(&entry.id) {
+                continue;
+            }
+            let local_head = fork_sideline_head(checkout, &entry.path)?;
+            forks.insert(
+                entry.id.clone(),
+                ForkSideline {
+                    id: entry.id.clone(),
+                    path: entry.path.clone(),
+                    local_head,
+                    packed_head: None,
+                },
+            );
+        }
+
+        let pack_root = self
+            .metro_dir
+            .join("branchline")
+            .join(line_hex)
+            .join("sideline");
+        if pack_root.is_dir() {
+            for entry in fs::read_dir(&pack_root)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let id = entry.file_name().to_string_lossy().into_owned();
+                if !is_fork_sideline_id(&id) {
+                    continue;
+                }
+                let packed_head = read_pack_head(&entry.path().join("pack.toml"))?;
+                let fork = forks.entry(id.clone()).or_insert_with(|| ForkSideline {
+                    id: id.clone(),
+                    path: id.clone(),
+                    local_head: None,
+                    packed_head: None,
+                });
+                fork.packed_head = packed_head;
+            }
+        }
+
+        for path in sideline_sidecar_paths(checkout)? {
+            let root = worktree::safe_worktree_path(checkout, &path)?;
+            let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?;
+            let Some(id) = nested.sideline_id() else {
+                continue;
+            };
+            if !is_fork_sideline_id(&id) {
+                continue;
+            }
+            let head = nested.head()?;
+            let fork = forks.entry(id.clone()).or_insert_with(|| ForkSideline {
+                id: id.clone(),
+                path: path.clone(),
+                local_head: None,
+                packed_head: None,
+            });
+            fork.path = path;
+            fork.local_head = Some(head);
+        }
+
+        Ok(forks.into_values().collect())
+    }
+
+    /// Descriptions of fork sidelines whose head is not the head of the
+    /// original central sideline. Empty means everything is merged.
+    fn unmerged_fork_sidelines(&self, forks: &[ForkSideline]) -> Result<Vec<String>, CoreError> {
+        let registry = Sidelines::read(&self.metro_dir)?;
+        let mut unmerged = Vec::new();
+        for fork in forks {
+            let Some((_, original)) = fork.id.split_once('-') else {
+                continue;
+            };
+            let head = match fork.local_head.or(fork.packed_head) {
+                Some(head) if !head.is_zero() => head,
+                _ => continue,
+            };
+            let merged_head = match registry.sidelines.get(original) {
+                Some(entry) => self.registered_sideline_head(entry)?,
+                None => None,
+            };
+            match merged_head {
+                Some(central) if central == head => {}
+                Some(central) => unmerged.push(format!(
+                    "{} at {} (head {}; central sideline {} is at {})",
+                    fork.id,
+                    fork.path,
+                    short_hex(head),
+                    original,
+                    short_hex(central)
+                )),
+                None => unmerged.push(format!(
+                    "{} at {} (head {}; central sideline {} is not registered)",
+                    fork.id,
+                    fork.path,
+                    short_hex(head),
+                    original
+                )),
+            }
+        }
+        Ok(unmerged)
+    }
+
+    fn ensure_forks_merged(
+        &self,
+        forks: &[ForkSideline],
+        force: bool,
+        action: &str,
+    ) -> Result<(), CoreError> {
+        let unmerged = self.unmerged_fork_sidelines(forks)?;
+        if unmerged.is_empty() || force {
+            return Ok(());
+        }
+        Err(CoreError::Config(format!(
+            "branchline has unmerged fork sideline(s); {action} would lose them: {} (use --force to continue)",
+            unmerged.join("; ")
+        )))
+    }
+
+    /// HEAD of a registered central sideline, from its checkout or, when the
+    /// checkout is gone, from its central pack.
+    fn registered_sideline_head(
+        &self,
+        entry: &SidelineEntry,
+    ) -> Result<Option<ObjectId>, CoreError> {
+        let central_root = self
+            .metro_dir
+            .parent()
+            .ok_or_else(|| CoreError::Config("metro dir has no parent directory".to_owned()))?;
+        let root = worktree::safe_worktree_path(central_root, &entry.path)?;
+        if root.join(sideline::SIDELINE_DIR).is_dir() {
+            let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?;
+            return Ok(Some(nested.head()?));
+        }
+        match read_pack_head(&sideline::pack_meta_path(&self.metro_dir, &entry.id))? {
+            Some(head) => Ok(Some(head)),
+            None => Ok(None),
+        }
+    }
+
+    /// Copy every local fork sideline into the central fork pack directory
+    /// (`.metro/branchline/<line>/sideline/<fork>`), like `pack_sideline`.
+    fn pack_branchline_forks(
+        &self,
+        line_hex: &str,
+        checkout: &Path,
+        forks: &[ForkSideline],
+    ) -> Result<usize, CoreError> {
+        let mut copied = 0;
+        for fork in forks {
+            let Some(head) = fork.local_head else {
+                continue;
+            };
+            if head.is_zero() {
+                continue;
+            }
+            let root = worktree::safe_worktree_path(checkout, &fork.path)?;
+            if !root.join(sideline::SIDELINE_DIR).is_dir() {
+                continue;
+            }
+            let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?;
+            let pack_root = self
+                .metro_dir
+                .join("branchline")
+                .join(line_hex)
+                .join("sideline")
+                .join(&fork.id);
+            let store = ObjectStore::new(&pack_root, self.config.max_object_size);
+            for id in nested.store().list_object_ids()? {
+                let object = nested.store().read(id)?;
+                metro_vrw::object::write_object(&store, &object)?;
+                copied += 1;
+            }
+            let meta = PackMeta {
+                sideline_id: fork.id.clone(),
+                line_id: nested.line_id().to_hex(),
+                head: format!("{}", nested.head()?),
+                generation: nested.ref_state()?.generation,
+                packed_ns: now_ns(),
+            };
+            let text = toml::to_string_pretty(&meta)
+                .map_err(|error| CoreError::Config(error.to_string()))?;
+            metro_vrw::write_internal_file(&pack_root.join("pack.toml"), text.as_bytes())?;
+        }
+        Ok(copied)
+    }
+
+    /// Move a branchline checkout into `.metro/trash/` and drop its
+    /// `.metro_branchline` so no checkout points at a line that is going away.
+    fn trash_branchline_checkout(&self, name: &str, checkout: &Path) -> Result<PathBuf, CoreError> {
+        let trash = self.metro_dir.join("trash");
+        let stamp = now_ns();
+        let mut destination = trash.join(format!("{name}-{stamp}"));
+        let mut suffix = 0u32;
+        while destination.exists() {
+            suffix += 1;
+            destination = trash.join(format!("{name}-{stamp}-{suffix}"));
+        }
+        metro_vrw::rename_dir(checkout, &destination)?;
+        metro_vrw::remove_dir_all(&destination.join(branchline::BRANCHLINE_DIR))?;
+        Ok(destination)
+    }
+
+    pub fn close_line(&self, spec: &str, force: bool) -> Result<LineMeta, CoreError> {
         let _repo = self.repo_lock()?;
         let id = self.resolve_line(spec)?;
         if id == self.central_line {
@@ -1474,6 +1865,15 @@ impl Repository {
         if meta.status == line::STATUS_CLOSED {
             return Ok(meta);
         }
+        let line_hex = id.to_hex();
+        for entry in self.branchline_entries_for(id)? {
+            let Some(checkout) = self.branchline_checkout(&entry)? else {
+                continue;
+            };
+            let forks = self.fork_sidelines(&line_hex, &checkout)?;
+            self.ensure_forks_merged(&forks, force, "close")?;
+            self.pack_branchline_forks(&line_hex, &checkout, &forks)?;
+        }
         meta.status = line::STATUS_CLOSED.to_owned();
         self.lines.write(&meta)?;
         let _ = crate::audit::record_with(
@@ -1485,7 +1885,7 @@ impl Repository {
         Ok(meta)
     }
 
-    pub fn end_line(&self, spec: &str, reason: &str) -> Result<LineMeta, CoreError> {
+    pub fn end_line(&self, spec: &str, reason: &str, force: bool) -> Result<LineMeta, CoreError> {
         let _repo = self.repo_lock()?;
         let id = self.resolve_line(spec)?;
         if id == self.central_line {
@@ -1498,6 +1898,32 @@ impl Repository {
             Some(meta) => meta,
             None => return Err(CoreError::LineNotFound(spec.to_owned())),
         };
+        let line_hex = id.to_hex();
+
+        // Validate and pack every checkout before deleting the line, so a
+        // refusal leaves the repository untouched.
+        let branchlines = self.branchline_entries_for(id)?;
+        let mut checkouts = Vec::new();
+        for entry in &branchlines {
+            let Some(checkout) = self.branchline_checkout(entry)? else {
+                continue;
+            };
+            let forks = self.fork_sidelines(&line_hex, &checkout)?;
+            self.ensure_forks_merged(&forks, force, "end")?;
+            self.pack_branchline_forks(&line_hex, &checkout, &forks)?;
+            checkouts.push((entry.name.clone(), checkout));
+        }
+        for (name, checkout) in &checkouts {
+            self.trash_branchline_checkout(name, checkout)?;
+        }
+        if !branchlines.is_empty() {
+            let mut registry = Branchlines::read(&self.metro_dir)?;
+            for entry in &branchlines {
+                registry.branches.remove(&entry.name);
+            }
+            registry.write(&self.metro_dir)?;
+        }
+
         let head = self.line_head(id)?;
         let mut tombstones = self.lines.read_tombstones()?;
         tombstones.lines.insert(
@@ -5357,7 +5783,7 @@ impl Repository {
     /// Merge every pack into a single pack, removing duplicates (D14-G5/G6).
     ///
     /// 1. take the exclusive pack lock (no reader may hold a pack open),
-    /// 2. verify every existing pack end to end — never compact corrupt data,
+    /// 2. verify every existing pack end to end  Enever compact corrupt data,
     /// 3. write the union of object ids into a new pack and publish it,
     /// 4. delete the old packs and indexes, then fsync `packs/`.
     ///
@@ -6448,6 +6874,99 @@ impl Repository {
     }
 }
 
+/// True for a composite fork sideline id (`[BranchlineID]-[SidelineID]`).
+fn is_fork_sideline_id(id: &str) -> bool {
+    match id.split_once('-') {
+        Some((branchline, sideline)) => is_hex_id(branchline) && is_hex_id(sideline),
+        None => false,
+    }
+}
+
+/// True for a 32-character lowercase hex id (line / sideline ids).
+fn is_hex_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn short_hex(id: ObjectId) -> String {
+    id.to_hex()[..8].to_owned()
+}
+
+/// Validate the id recorded in an imported sideline pack before using it as a
+/// directory name.
+fn validate_sideline_pack_id(id: &str) -> Result<(), CoreError> {
+    if is_hex_id(id) {
+        return Ok(());
+    }
+    if is_fork_sideline_id(id) {
+        return Ok(());
+    }
+    Err(CoreError::Config(format!(
+        "pack.toml: invalid sideline id {id:?}"
+    )))
+}
+
+/// Local HEAD of the sideline at `relative` inside a branchline checkout.
+fn fork_sideline_head(checkout: &Path, relative: &str) -> Result<Option<ObjectId>, CoreError> {
+    let root = worktree::safe_worktree_path(checkout, relative)?;
+    if !root.join(sideline::SIDELINE_DIR).is_dir() {
+        return Ok(None);
+    }
+    let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?;
+    Ok(Some(nested.head()?))
+}
+
+/// Head recorded in a pack's `pack.toml`, if the file exists.
+fn read_pack_head(path: &Path) -> Result<Option<ObjectId>, CoreError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let meta: PackMeta =
+        toml::from_str(&text).map_err(|error| CoreError::Config(format!("pack.toml: {error}")))?;
+    let head = ObjectId::from_hex(&meta.head)
+        .map_err(|_| CoreError::Config("pack.toml: invalid head".to_owned()))?;
+    Ok(Some(head))
+}
+
+/// Repository-relative paths that contain a `.metro_sideline` sidecar.
+///
+/// Nested sidelines are not supported, so the walk stops at a sidecar. Hidden
+/// entries (`.metro*`, `.git`) are skipped, matching the worktree scanner.
+fn sideline_sidecar_paths(root: &Path) -> Result<Vec<String>, CoreError> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, relative)) = stack.pop() {
+        if !relative.is_empty() && dir.join(sideline::SIDELINE_DIR).is_dir() {
+            out.push(relative);
+            continue;
+        }
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in read {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if worktree::is_ignored_name(&name) || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let child = if relative.is_empty() {
+                name
+            } else {
+                format!("{relative}/{name}")
+            };
+            stack.push((entry.path(), child));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// One parent-navigation step parsed from a revision suffix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RevisionStep {
@@ -6992,7 +7511,7 @@ mod tests {
         let repo = init(&dir);
         let meta = repo.add_line("feature", None).unwrap();
         let feature_id = LineId::from_hex(&meta.id).unwrap();
-        repo.close_line("feature").unwrap();
+        repo.close_line("feature", false).unwrap();
 
         let feature = repo.select_line(feature_id).unwrap();
         write(&dir, "a.txt", "one\n");
@@ -7010,7 +7529,7 @@ mod tests {
         let first = commit_files(&repo, "first");
         let meta = repo.add_line("feature", None).unwrap();
         let feature_id = LineId::from_hex(&meta.id).unwrap();
-        repo.end_line("feature", "done").unwrap();
+        repo.end_line("feature", "done", false).unwrap();
 
         assert!(matches!(
             repo.resolve_line("feature"),
@@ -7021,6 +7540,93 @@ mod tests {
         assert_eq!(tombstone.head, format!("{first}"));
         assert_eq!(tombstone.reason, "done");
         assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn end_line_trashes_a_registered_branchline_checkout() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let entry = repo.add_branchline("feat", None).unwrap();
+        let checkout = PathBuf::from(&entry.path);
+        assert!(checkout.join(".metro_branchline").is_dir());
+
+        let meta = repo.end_line("feat", "done", false).unwrap();
+        assert_eq!(meta.name, "feat");
+        assert!(!checkout.exists(), "checkout must leave .metro/branches");
+        assert!(repo.list_branchlines().unwrap().is_empty());
+
+        // The checkout is kept in trash without a marker pointing at the
+        // deleted line.
+        let trash = dir.0.join(".metro").join("trash");
+        let trashed: Vec<PathBuf> = fs::read_dir(&trash)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(trashed.len(), 1);
+        assert!(trashed[0].join("a.txt").is_file());
+        assert!(!trashed[0].join(".metro_branchline").exists());
+        assert!(matches!(
+            repo.resolve_line("feat"),
+            Err(CoreError::LineNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn close_line_keeps_a_branchline_checkout_and_marks_it_closed() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let entry = repo.add_branchline("feat", None).unwrap();
+        let checkout = PathBuf::from(&entry.path);
+
+        let meta = repo.close_line("feat", false).unwrap();
+        assert_eq!(meta.status, line::STATUS_CLOSED);
+        assert!(checkout.join(".metro_branchline").is_dir());
+        assert_eq!(repo.list_branchlines().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn end_line_refuses_unmerged_fork_sidelines_without_force() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+        let entry = repo.add_branchline("feat", None).unwrap();
+        let checkout = PathBuf::from(&entry.path);
+
+        let fork = Repository::open_named(checkout.join("sub"), ".metro_sideline").unwrap();
+        let fork_id = fork.sideline_id().unwrap();
+        assert!(fork_id.starts_with(&entry.line_id));
+        fs::write(checkout.join("sub").join("b.txt"), b"two\n").unwrap();
+        fork.add_paths(&["b.txt".to_owned()]).unwrap();
+        let fork_head = fork.commit("fork").unwrap();
+
+        let error = repo.end_line("feat", "done", false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("unmerged"), "{message}");
+        assert!(message.contains(&fork_id), "{message}");
+        assert!(checkout.exists(), "a refusal must not touch the checkout");
+        assert_eq!(repo.list_branchlines().unwrap().len(), 1);
+
+        repo.end_line("feat", "done", true).unwrap();
+        assert!(!checkout.exists());
+        let pack = dir
+            .0
+            .join(".metro")
+            .join("branchline")
+            .join(&entry.line_id)
+            .join("sideline")
+            .join(&fork_id);
+        assert!(pack.join("pack.toml").is_file());
+        let meta: PackMeta =
+            toml::from_str(&fs::read_to_string(pack.join("pack.toml")).unwrap()).unwrap();
+        assert_eq!(meta.head, fork_head.to_string());
+        assert!(pack.join("objects").is_dir());
     }
 
     #[test]
@@ -7062,7 +7668,7 @@ mod tests {
         let second = commit_files(&feature, "second");
 
         let central = Repository::open(dir.0.as_path()).unwrap();
-        central.end_line("feature", "done").unwrap();
+        central.end_line("feature", "done", false).unwrap();
         let report = central.fsck_all_lines().unwrap();
         assert!(report.ok(), "errors: {:?}", report.errors);
         assert!(report.unreachable.is_empty());
@@ -7446,6 +8052,101 @@ mod tests {
         assert_eq!(nested.sideline_id().unwrap(), entry.id);
         assert_eq!(nested.head().unwrap(), head);
         assert!(nested.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn import_sideline_from_an_exported_pack_then_merge() {
+        // Source repo: create and pack a sideline, then export the pack to a
+        // directory outside the repository (as another machine would).
+        let source = TestDir::new();
+        let mut repo = init(&source);
+        write(&source, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        let entry = repo.add_sideline("sub").unwrap();
+        repo.pack_sideline("sub").unwrap();
+        let nested = Repository::open_named(source.0.join("sub"), ".metro_sideline").unwrap();
+        let head = nested.head().unwrap();
+        drop(nested);
+        let source_pack = source.0.join(".metro").join("sidelines").join(&entry.id);
+        let export = TestDir::new();
+        let export_pack = export.0.join("pack");
+        copy_dir_all(&source_pack, &export_pack).unwrap();
+
+        // Target repo: import the pack, verify the parent tree is untouched,
+        // then merge it as a mount.
+        let target = TestDir::new();
+        let target_repo = init(&target);
+        write(&target, "keep.txt", "x\n");
+        let parent_head = commit_files(&target_repo, "base");
+        let imported = target_repo.import_sideline("sub", &export_pack).unwrap();
+        assert_eq!(imported.id, entry.id);
+        assert_eq!(imported.path, "sub");
+        assert_eq!(
+            target_repo.head().unwrap(),
+            parent_head,
+            "import must not commit a Mount"
+        );
+        let nested = Repository::open_named(target.0.join("sub"), ".metro_sideline").unwrap();
+        assert_eq!(nested.sideline_id().unwrap(), entry.id);
+        assert_eq!(nested.head().unwrap(), head);
+        assert!(nested.fsck().unwrap().ok());
+        drop(nested);
+        assert!(matches!(
+            target_repo.import_sideline("sub", &export_pack),
+            Err(CoreError::SidelineExists(_))
+        ));
+
+        let mount = target_repo.merge_sideline("sub").unwrap();
+        assert_eq!(mount.path, "sub");
+        assert_eq!(mount.head, head);
+        assert!(target.0.join("sub").join("a.txt").is_file());
+    }
+
+    #[test]
+    fn import_sideline_restores_a_removed_sideline() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        let entry = repo.add_sideline("sub").unwrap();
+        repo.pack_sideline("sub").unwrap();
+        let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        let head = nested.head().unwrap();
+        drop(nested);
+
+        repo.remove_sideline("sub", true).unwrap();
+        assert!(!dir.0.join("sub").join(".metro_sideline").exists());
+        let pack = dir.0.join(".metro").join("sidelines").join(&entry.id);
+        let imported = repo.import_sideline("sub", &pack).unwrap();
+        assert_eq!(imported.id, entry.id);
+
+        let mount = repo.merge_sideline("sub").unwrap();
+        assert_eq!(mount.head, head);
+        assert!(dir.0.join("sub").join("a.txt").is_file());
+    }
+
+    #[test]
+    fn import_sideline_rejects_an_incomplete_pack() {
+        let source = TestDir::new();
+        let mut repo = init(&source);
+        write(&source, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        let entry = repo.add_sideline("sub").unwrap();
+        repo.pack_sideline("sub").unwrap();
+        let pack = source.0.join(".metro").join("sidelines").join(&entry.id);
+
+        let target = TestDir::new();
+        let target_repo = init(&target);
+        let broken = target.0.join("broken-pack");
+        copy_dir_all(&pack, &broken).unwrap();
+        // Remove every object: the pack no longer contains its head.
+        fs::remove_dir_all(broken.join("objects")).unwrap();
+        let error = target_repo.import_sideline("sub", &broken).unwrap_err();
+        assert!(error.to_string().contains("missing its head"), "{error}");
+        assert!(!target.0.join("sub").join(".metro_sideline").exists());
     }
 
     #[test]
@@ -8462,7 +9163,7 @@ mod tests {
         let feature_head = commit_files(&feature, "second");
 
         let central = Repository::open(dir.0.as_path()).unwrap();
-        central.end_line("feature", "done").unwrap();
+        central.end_line("feature", "done", false).unwrap();
         central.gc(false).unwrap();
 
         assert!(central.store().exists(feature_head));

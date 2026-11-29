@@ -175,6 +175,15 @@ raw copy（OS のコピー）は、初回 `metro` 実行時に重複 line ID を
 
 - `close`: checkout を残し、line を `(closed)` にする。fork sideline の pack を central に更新する。
 - `end`: checkout を trash に移し、line を削除する。fork sideline の pack を central に更新し、未 merge の fork がある場合は警告する。
+- 実装 (v1.2): `metro close <line>` / `metro end <line>` は、その line が登録 branchline
+  を持っていれば checkout (`.metro/branches/<name>`) も扱う。
+  - `end` は checkout を `.metro/trash/<name>-<timestamp>/` に移動し、
+    `.metro_branchline` を削除してから `branchlines.toml` の登録を外す。
+    line の ref / `line.toml` は従来どおり削除し、tombstone を残す。
+  - `close` は checkout と `.metro_branchline` を残し、line を closed にする。
+  - どちらも fork sideline の pack を `.metro/branchline/<line-id>/sideline/<fork-id>/`
+    に更新する。fork の HEAD が central 側の元 sideline と一致しない場合は
+    「未 merge」として `--force` なしでは中止する。
 
 ---
 
@@ -217,6 +226,20 @@ raw copy（OS のコピー）は、初回 `metro` 実行時に重複 line ID を
 - `close`: `.metro_sideline` と checkout を残す。central の pack を更新する。
 - `end`: checkout を trash に移し、central の pack を更新する。`sidelines.jsonc` から削除する。
 - 未 merge の変更がある場合は警告する。
+
+### 7.4 import
+
+`metro line sideline import <path> --from <pack-dir>`:
+
+1. `<pack-dir>` は `pack_sideline` / `merge` が書いた `.metro/sidelines/<id>`
+   （`pack.toml` + `objects/`）を指す。別 repo からコピーしたディレクトリでもよい。
+2. `pack.toml` の id / head / generation を検証し、head から到達可能な object が
+   pack に揃っていることを確認する。
+3. object を現在の repo の `.metro/sidelines/<id>/objects` にコピーし、
+   `<path>/.metro_sideline` を pack から構築して `sidelines.toml` に登録する。
+4. parent tree は変更しない（Mount を作らない）。`metro line sideline merge <path>`
+   で初めて mount する。
+5. `<path>` が既に sideline の場合、または registry に同じ path / id がある場合は拒否する。
 
 ---
 

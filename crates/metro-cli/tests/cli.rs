@@ -702,6 +702,58 @@ fn migrate_reports_format_v2() {
 }
 
 #[test]
+fn branchline_end_trashes_the_checkout() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+    assert!(metro(&dir, &["line", "branchline", "add", "feat"])
+        .status
+        .success());
+    let checkout = dir.path().join(".metro").join("branches").join("feat");
+    assert!(checkout.join(".metro_branchline").is_dir());
+
+    let output = metro(&dir, &["line", "end", "feat", "--force", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\"status\":\"ended\""),
+        "{}",
+        stdout(&output)
+    );
+    assert!(!checkout.exists());
+    let listed = metro(&dir, &["line", "branchline", "list", "--json"]);
+    assert!(
+        stdout(&listed).contains("\"branchlines\":[]"),
+        "{}",
+        stdout(&listed)
+    );
+}
+
+#[test]
+fn line_sideline_import_requires_a_pack() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let output = metro(&dir, &["line", "sideline", "import", "sub"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+
+    let missing = dir.path().join("no-such-pack");
+    let output = metro(
+        &dir,
+        &[
+            "line",
+            "sideline",
+            "import",
+            "sub",
+            "--from",
+            missing.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("pack.toml"), "{}", stderr(&output));
+}
+
+#[test]
 fn sideline_add_and_list() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

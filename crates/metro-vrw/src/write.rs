@@ -368,3 +368,30 @@ pub fn remove_dir_all(path: &Path) -> Result<(), StorageError> {
         Err(error) => Err(error.into()),
     }
 }
+
+/// Move a directory tree (for example a branchline checkout into trash).
+///
+/// Destination parents are created; an existing destination is refused so a
+/// retry never merges two checkouts. The source and destination must be on the
+/// same filesystem (trash lives inside `.metro`).
+pub fn rename_dir(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if destination.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("destination already exists: {}", destination.display()),
+        )
+        .into());
+    }
+    if !source.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("source directory not found: {}", source.display()),
+        )
+        .into());
+    }
+    fs::rename(source, destination)?;
+    Ok(())
+}

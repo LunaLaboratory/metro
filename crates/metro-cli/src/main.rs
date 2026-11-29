@@ -76,10 +76,13 @@ commands:
   line sideline list
   line sideline merge <path>
   line sideline restore <path>
+  line sideline import <path> --from <pack-dir>
   line sideline remove <path> [--force]
+  line close <name|id> [--force]
+  line end <name|id> [--reason <text>] [--force]
   change <name|id> [--force]
-  close <name|id>
-  end <name|id> [--reason <text>]
+  close <name|id> [--force]
+  end <name|id> [--reason <text>] [--force]
   tag [<name>] [<rev>] | tag -d <name>
     gc [--prune-now [--grace-days <N>] [--force]] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta] [--dry-run]
   merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
@@ -283,10 +286,10 @@ fn usage_text(command: &str) -> Option<&'static str> {
         "fsck" => "usage: metro fsck [--rebuild-index] [--prune-temp] [--orphans] [--json]",
         "index" => "usage: metro index migrate [--force] | metro index rebase [--from <rev>]",
         "recover" => "usage: metro recover [--to <rev> | --list [--limit <n>]] [--json]",
-        "line" => "usage: metro line add|list|show|rename|branchline|sideline ...",
+        "line" => "usage: metro line add|list|show|rename|branchline|sideline|end|close ...",
         "change" => "usage: metro change <name|id> [--force]",
-        "close" => "usage: metro close <name|id>",
-        "end" => "usage: metro end <name|id> [--reason <text>]",
+        "close" => "usage: metro close <name|id> [--force]",
+        "end" => "usage: metro end <name|id> [--reason <text>] [--force]",
         "tag" => "usage: metro tag [<name>] [<rev>] | metro tag -d <name>",
         "gc" => "usage: metro gc [--dry-run] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta]",
         "merge" => "usage: metro merge <rev> [--abort] [--sign <key-id>] [-m <msg>]",
@@ -602,6 +605,10 @@ fn cmd_line(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "rename" => cmd_line_rename(global, rest),
         "branchline" | "branch" => cmd_line_branchline(global, rest),
         "sideline" => cmd_line_sideline(global, rest),
+        // `metro end` / `metro close` are the canonical commands; the `line`
+        // spellings are aliases for scripts that group lifecycle operations.
+        "end" => cmd_end(global, rest),
+        "close" => cmd_close(global, rest),
         other => Err(usage(format!("unknown line subcommand: {other}"))),
     }
 }
@@ -616,6 +623,7 @@ fn cmd_line_sideline(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "list" | "ls" => cmd_line_sideline_list(global, rest),
         "merge" => cmd_line_sideline_merge(global, rest),
         "restore" => cmd_line_sideline_restore(global, rest),
+        "import" => cmd_line_sideline_import(global, rest),
         "remove" | "rm" => cmd_line_sideline_remove(global, rest),
         other => Err(usage(format!("unknown line sideline subcommand: {other}"))),
     }
@@ -649,6 +657,56 @@ fn cmd_line_sideline_restore(global: &Global, args: &[String]) -> Result<u8, Cli
         );
     } else if !global.quiet {
         println!("restored sideline {} at {}", &entry.id[..8], entry.path);
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_sideline_import(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut path: Option<String> = None;
+    let mut from: Option<String> = None;
+    let mut json = global.json;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--from" => {
+                index += 1;
+                from = Some(
+                    args.get(index)
+                        .ok_or_else(|| usage("--from requires a pack directory"))?
+                        .clone(),
+                );
+            }
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown sideline import option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("sideline import takes exactly one path"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let path = path.ok_or_else(|| usage("sideline import <path> --from <pack-dir>"))?;
+    let from = from.ok_or_else(|| usage("sideline import requires --from <pack-dir>"))?;
+    let repo = global.open()?;
+    let entry = repo.import_sideline(&path, std::path::Path::new(&from))?;
+    if json {
+        println!(
+            "{{\"sideline\":{{\"id\":{},\"name\":{},\"path\":{}}}}}",
+            json_string(&entry.id),
+            json_string(&entry.name),
+            json_string(&entry.path)
+        );
+    } else if !global.quiet {
+        println!(
+            "imported sideline {} at {} (run `metro line sideline merge {}` to mount it)",
+            &entry.id[..8],
+            entry.path,
+            entry.path
+        );
     }
     Ok(EXIT_OK)
 }
@@ -5083,9 +5141,11 @@ fn cmd_change(global: &Global, args: &[String]) -> Result<u8, CliError> {
 fn cmd_close(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut spec: Option<String> = None;
     let mut json = global.json;
+    let mut force = false;
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            "--force" | "-f" => force = true,
             value if value.starts_with('-') => {
                 return Err(usage(format!("unknown close option: {value}")))
             }
@@ -5099,7 +5159,7 @@ fn cmd_close(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let spec = spec.ok_or_else(|| usage("close requires a line name or id"))?;
     let repo = global.open()?;
-    let meta = repo.close_line(&spec)?;
+    let meta = repo.close_line(&spec, force)?;
     let id = line_id_of(&meta)?;
     if json {
         let head = repo.line_head(id)?;
@@ -5114,6 +5174,7 @@ fn cmd_end(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut spec: Option<String> = None;
     let mut reason = String::new();
     let mut json = global.json;
+    let mut force = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -5125,6 +5186,7 @@ fn cmd_end(global: &Global, args: &[String]) -> Result<u8, CliError> {
                     .clone();
             }
             "--json" => json = true,
+            "--force" | "-f" => force = true,
             value if value.starts_with('-') => {
                 return Err(usage(format!("unknown end option: {value}")))
             }
@@ -5139,7 +5201,7 @@ fn cmd_end(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let spec = spec.ok_or_else(|| usage("end requires a line name or id"))?;
     let repo = global.open()?;
-    let meta = repo.end_line(&spec, &reason)?;
+    let meta = repo.end_line(&spec, &reason, force)?;
     if json {
         println!(
             "{{\"line\":{{\"id\":{},\"name\":{},\"status\":\"ended\"}}}}",
