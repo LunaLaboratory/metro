@@ -62,6 +62,15 @@ pub struct GeneratedKey {
     pub secret_path: PathBuf,
 }
 
+/// Result of importing a public key file (`key import` / `key trust --pub`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedKey {
+    pub id: String,
+    pub public_path: PathBuf,
+    /// False when the same key was already present (idempotent import).
+    pub created: bool,
+}
+
 /// Files under `.metro/keys`.
 #[derive(Clone, Debug)]
 pub struct KeyStore {
@@ -243,6 +252,51 @@ impl KeyStore {
             public_path,
             secret_path,
         })
+    }
+
+    /// Import a public key file (32 raw bytes, the format written by
+    /// `key generate`) as `.metro/keys/<key-id>.pub`.
+    ///
+    /// Importing the same key twice is idempotent; a different key already
+    /// stored under the computed id is refused so a file is never replaced
+    /// silently.
+    pub fn import(&self, path: &Path) -> Result<ImportedKey, CoreError> {
+        let bytes = fs::read(path).map_err(|error| {
+            CoreError::Config(format!(
+                "cannot read public key {}: {error}",
+                path.display()
+            ))
+        })?;
+        let public: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+            CoreError::Config(format!(
+                "{}: public key is not 32 bytes (got {})",
+                path.display(),
+                bytes.len()
+            ))
+        })?;
+        let id = metro_sign::key_id(&public);
+        let public_path = self.public_path(&id);
+        fs::create_dir_all(self.keys_dir())?;
+        match fs::read(&public_path) {
+            Ok(existing) if existing == public => Ok(ImportedKey {
+                id,
+                public_path,
+                created: false,
+            }),
+            Ok(_) => Err(CoreError::Config(format!(
+                "key {id}: {} already exists with different content; refusing to overwrite",
+                public_path.display()
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                atomic_write(&public_path, &public)?;
+                Ok(ImportedKey {
+                    id,
+                    public_path,
+                    created: true,
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Load the secret half from the user key directory.
@@ -676,6 +730,71 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn import_a_public_key_into_a_second_repository() {
+        let dir = TestDir::new();
+        let first = Repository::init(dir.0.join("one"), "Test", "test@example.com").unwrap();
+        let first_keys = KeyStore::with_secret_dir(first.metro_dir(), &dir.0.join("secrets-one"));
+        let generated = first_keys.generate().unwrap();
+        let exported = dir.0.join("alice.pub");
+        fs::copy(&generated.public_path, &exported).unwrap();
+
+        let second = Repository::init(dir.0.join("two"), "Test", "test@example.com").unwrap();
+        let second_keys = KeyStore::with_secret_dir(second.metro_dir(), &dir.0.join("secrets-two"));
+        let imported = second_keys.import(&exported).unwrap();
+        assert_eq!(imported.id, generated.id);
+        assert!(imported.created);
+        assert_eq!(
+            imported.public_path,
+            second_keys.public_path(&generated.id),
+            "the key must land at .metro/keys/<id>.pub"
+        );
+        assert_eq!(
+            second_keys.public_key(&generated.id).unwrap(),
+            first_keys.public_key(&generated.id).unwrap()
+        );
+
+        // Importing the identical file again is a no-op, not an error.
+        let again = second_keys.import(&exported).unwrap();
+        assert!(!again.created);
+        assert_eq!(again.id, generated.id);
+
+        let trusted = second_keys.trust(&generated.id, "alice").unwrap();
+        assert!(trusted.trusted);
+        assert_eq!(trusted.owner, "alice");
+        assert_eq!(
+            trusted.public,
+            first_keys.public_key(&generated.id).unwrap()
+        );
+    }
+
+    #[test]
+    fn import_refuses_to_replace_a_different_key_file() {
+        let dir = TestDir::new();
+        let repo = repo(&dir);
+        let keys = store(&repo, &dir);
+        let generated = keys.generate().unwrap();
+        let exported = dir.0.join("alice.pub");
+        fs::copy(&generated.public_path, &exported).unwrap();
+        // A damaged / unrelated file stored under the same id must not be
+        // overwritten silently.
+        fs::write(keys.public_path(&generated.id), [0u8; 32]).unwrap();
+        let error = keys.import(&exported).unwrap_err();
+        assert!(
+            error.to_string().contains("refusing to overwrite"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(keys.public_path(&generated.id)).unwrap(),
+            vec![0u8; 32]
+        );
+
+        let short = dir.0.join("short.pub");
+        fs::write(&short, [1u8; 31]).unwrap();
+        let error = keys.import(&short).unwrap_err();
+        assert!(error.to_string().contains("not 32 bytes"), "{error}");
     }
 
     #[test]
