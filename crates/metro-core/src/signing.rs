@@ -276,7 +276,6 @@ impl KeyStore {
         })?;
         let id = metro_sign::key_id(&public);
         let public_path = self.public_path(&id);
-        fs::create_dir_all(self.keys_dir())?;
         match fs::read(&public_path) {
             Ok(existing) if existing == public => Ok(ImportedKey {
                 id,
@@ -288,7 +287,7 @@ impl KeyStore {
                 public_path.display()
             ))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                atomic_write(&public_path, &public)?;
+                metro_vrw::write_internal_file(&public_path, &public)?;
                 Ok(ImportedKey {
                     id,
                     public_path,
