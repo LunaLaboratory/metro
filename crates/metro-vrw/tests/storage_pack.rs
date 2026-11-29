@@ -82,6 +82,94 @@ fn write(store: &ObjectStore, ids: &[ObjectId]) -> metro_vrw::pack::WrittenPack 
 }
 
 #[test]
+fn pack_index_v1_and_v2_roundtrip() {
+    let id = ObjectId::from_bytes([1u8; 32]);
+    let base = ObjectId::from_bytes([2u8; 32]);
+    let v1 = PackIndex {
+        version: INDEX_VERSION_V1,
+        pack_checksum: [3u8; CHECKSUM_LEN],
+        entries: vec![PackEntry {
+            id,
+            offset: PACK_HEADER_LEN,
+            stored_len: 100,
+            object_type: ObjectType::Blob,
+            object_version: 1,
+            payload_len: 90,
+            flags: 0,
+            base_id: ObjectId::ZERO,
+        }],
+    };
+    let decoded = PackIndex::decode(&v1.encode(), 10_000).unwrap();
+    assert_eq!(decoded, v1);
+
+    let v2 = PackIndex {
+        version: INDEX_VERSION_V2,
+        pack_checksum: [3u8; CHECKSUM_LEN],
+        entries: vec![PackEntry {
+            id,
+            offset: PACK_HEADER_LEN,
+            stored_len: 100,
+            object_type: ObjectType::Blob,
+            object_version: 1,
+            payload_len: 90,
+            flags: FLAG_DELTA,
+            base_id: base,
+        }],
+    };
+    let decoded = PackIndex::decode(&v2.encode(), 10_000).unwrap();
+    assert_eq!(decoded, v2);
+    assert!(decoded.entries[0].is_delta());
+    assert_eq!(decoded.entries[0].base_id, base);
+}
+
+#[test]
+fn delta_pack_v2_roundtrips_and_uses_a_delta() {
+    let dir = TestDir::new();
+    let store = store(&dir);
+    let mut base = vec![0u8; 64 * 1024];
+    let mut state = 0x1234_5678_9abc_def0u64;
+    for byte in &mut base {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        *byte = (state >> 33) as u8;
+    }
+    let mut changed = base.clone();
+    for byte in &mut changed[1000..1100] {
+        *byte ^= 0x5a;
+    }
+    let first = store.write(&Object::Blob(Blob::new(base.clone()))).unwrap();
+    let second = store
+        .write(&Object::Blob(Blob::new(changed.clone())))
+        .unwrap();
+
+    let source = metro_vrw::pack::LooseSource::new(&store, vec![first, second]);
+    let written = metro_vrw::pack::write_pack_from(
+        &store.packs_dir(),
+        &source,
+        metro_vrw::pack::PackWriteOptions {
+            delta: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let index =
+        PackIndex::decode(&fs::read(&written.index_path).unwrap(), written.pack_bytes).unwrap();
+    assert_eq!(index.version, INDEX_VERSION_V2);
+    assert!(
+        index.entries.iter().any(PackEntry::is_delta),
+        "expected at least one delta entry"
+    );
+
+    let packs = PackSet::load(store.metro_dir(), LockMode::None).unwrap();
+    for (id, expected) in [(first, &base), (second, &changed)] {
+        let loose = packs.read(id).unwrap().expect("packed object");
+        let payload = zstd::stream::decode_all(&loose[metro_format::HEADER_LEN..]).unwrap();
+        assert_eq!(&payload, expected);
+    }
+}
+
+#[test]
 fn roundtrip_through_a_pack() {
     let dir = TestDir::new();
     let store = store(&dir);
@@ -325,6 +413,7 @@ fn batch_bounds_are_respected() {
         batch_objects: 13,
         batch_bytes: u64::MAX,
         verify_entries: true,
+        delta: false,
     };
     let mut start = 0;
     let mut batches = 0;

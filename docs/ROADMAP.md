@@ -51,9 +51,9 @@
 
 ### 2026-11-26 現在地（v0.3.0）
 
-- v0.1.x / v0.2 / v0.3 の機能実装は完了。`metro 0.3.6` の配布物を
-  `release/metro/v0.3.6/` に作成した（ARM64 同梱）。0.3.4 で P0、
-  0.3.5 で P1-1/2/5/7、0.3.6 で P1-3/6 を反映した。
+- v0.1.x / v0.2 / v0.3 の機能実装は完了。`metro 0.3.7` の配布物を
+  `release/metro/v0.3.7/` に作成した（ARM64 同梱）。0.3.7 で pack v2 delta と
+  format freeze candidate を追加した。
 - 2026-11-21 レビューの M-1〜M-27、O-1（push 側 lock）、`metro index rebase` まで対応済み。
 - 2026-11-29: 実用性レビューの P0-1〜P0-5 に対応（未リリース）。
   ignore / `.git` 除外、symlink skip、Windows case-only rename、
@@ -433,7 +433,7 @@ v0.2.0 line 基本
 | 100k durability 比較（WSL / NTFS） | 完了 | WSL 3 反復、NTFS 3 反復 interleaved |
 | unsafe × 電源断 VM | 完了（危険性を確認） | 10 ラウンド、critical baseline 10/10、unsafe HEAD 0/10 |
 | 壊れた HEAD の復旧 | 実装済み（未リリース） | `recover --list` / `--to` / `fsck --prune-corrupt` |
-| 配布（x86_64 / ARM64） | 0.3.6 まで完了 | `v0-3-6.tar.gz`、glibc 2.17、ARM64 は cross-build + RPi4 smoke 済み |
+| 配布（x86_64 / ARM64） | 0.3.7 まで完了 | `v0-3-7.tar.gz`、glibc 2.17、ARM64 は cross-build + RPi4 smoke 済み |
 | 公式サイト公開 | **package 配信開始（2026-11-28）** | `https://nekomakura.space/metro`、0.3.3 公開（クライアント URL も新ホスト）。addon index の 4 未決は残る |
 | v1.0 format freeze | 未着手 | 前提タスクが残る |
 
@@ -453,17 +453,19 @@ v0.2.0 line 基本
    - **0.3.4（2026-11-29）**: 実用性 P0-1〜P0-5。公開済み
    - **0.3.5（2026-11-29）**: P1-1 / P1-2 / P1-5 / P1-7。公開済み
    - **0.3.6（2026-11-29）**: official key、addon fetch --fetch、D34（非暗号化 / 非 sandbox）。公開済み
+   - **0.3.7（2026-11-29）**: pack v2 delta（opt-in）、`FORMAT-FREEZE.md` candidate。公開済み
 
 **P1: v0.4（協調・自動化）**
 
 3. addon daemon / 自動実行（D25。現状は `addon run` のみ）
 4. `metro-sync`（op log の同期）
-5. pack の delta 圧縮（M-6。format 変更を伴うため freeze 前に判断）
+5. pack の delta 圧縮（M-6）: **実装済み（0.3.7、opt-in）**。`gc --pack --delta`、pack v2、zstd dictionary、chain 1
 6. `index rebase` の mount 対応
 
 **P2: v1.0 前提**
 
 7. format freeze の宣言（object / tree / index / ref / config / Mount / chunklist / signature）
+   - `docs/FORMAT-FREEZE.md` に candidate を固定。宣言は v1.0 まで行わない
 8. 100k / 10 GB の性能保証と再現手順
    - 現状: status 0.255 s、commit 0.73 s、fsck 1.56 s、add 55.9 s（100k、pack 後）
    - stretch の status < 200 ms は未達（walk 下限）
@@ -479,8 +481,8 @@ v0.2.0 line 基本
 ### 7.3 クリティカルパス
 
 - **0.3.2 → 公式サイト公開**が現在のリリースクリティカルパス。
-- **format freeze は delta pack（M-6）と `index rebase` mount の判断後**。
-  先に freeze すると pack / index の変更で移行が必要になる。
+- **format freeze は delta pack（M-6、opt-in 実装済み）と `index rebase` mount の判断後**。
+  `FORMAT-FREEZE.md` は candidate であり、宣言は v1.0 まで行わない。
 - v0.4 の daemon は addon session / GC root / capability が揃っているため、
   設計と実装を開始できる状態。
 - v1.0 の性能保証は「critical を退行させない」が前提。unsafe は保証対象外。

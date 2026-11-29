@@ -419,6 +419,20 @@
     非暗号化・非 sandbox を明記する。
 - 詳細: `docs/VRW.md` §7.9、README「セキュリティと暗号化」。
 
+### D35. pack v2 / delta compression（決定済み 2026-11-29）
+
+- **決定**:
+  - pack v2 を追加し、`gc --pack --delta` の opt-in でのみ生成する。
+  - delta は zstd raw dictionary（base payload を辞書）で、chain 深さ1。
+    base は同一 pack 内の plain record に限る。
+  - 既定の `gc --pack` は v1 のまま。v2 reader は v1/v2 の両方を読む。
+  - v1 reader は v2 を拒否する（誤読しない）。
+  - 圧縮率が 5% 未満なら plain に戻す。
+  - `gc --compact` は v2 を読めるが、既定では v1 を書く。
+- 背景: M-6。delta は format freeze 前に判断する必要があった。
+- 未決: base 選択の path hint、実運用の圧縮率・read CPU、v2 を default にするか。
+- 詳細: `PACK.md` §13、`FORMAT-FREEZE.md`。freeze は A7 のとおり v1.0。
+
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
 
 - **決定**:

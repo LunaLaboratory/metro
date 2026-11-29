@@ -81,7 +81,7 @@ commands:
   close <name|id>
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
-  gc [--dry-run] [--pack | --prune-packed | --compact]
+  gc [--dry-run] [--pack [--delta] | --prune-packed | --compact]
   merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
   view set|add <name> <path>... | view list | view show <name>
   view apply <name> | view clear | view delete <name>
@@ -1014,6 +1014,7 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut pack = false;
     let mut prune_packed = false;
     let mut compact = false;
+    let mut delta = false;
     let mut json = global.json;
     for arg in args {
         match arg.as_str() {
@@ -1021,9 +1022,13 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "--pack" => pack = true,
             "--prune-packed" => prune_packed = true,
             "--compact" => compact = true,
+            "--delta" => delta = true,
             "--json" => json = true,
             other => return Err(usage(format!("unknown gc option: {other}"))),
         }
+    }
+    if delta && !pack {
+        return Err(usage("--delta requires --pack"));
     }
     if usize::from(pack) + usize::from(prune_packed) + usize::from(compact) > 1 {
         return Err(usage(
@@ -1118,16 +1123,17 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
         return Ok(EXIT_OK);
     }
     if pack {
-        let report = repo.pack_all(dry_run)?;
+        let report = repo.pack_all_with_delta(dry_run, delta)?;
         if json {
             println!(
-                "{{\"pack\":{{\"loose_objects\":{},\"packed_objects\":{},\"pack_id\":{},\"pack_bytes\":{},\"index_bytes\":{},\"dry_run\":{}}}}}",
+                "{{\"pack\":{{\"loose_objects\":{},\"packed_objects\":{},\"pack_id\":{},\"pack_bytes\":{},\"index_bytes\":{},\"dry_run\":{},\"delta\":{}}}}}",
                 report.loose_objects,
                 report.packed_objects,
                 json_string(&report.pack_id),
                 report.pack_bytes,
                 report.index_bytes,
-                dry_run
+                dry_run,
+                report.delta
             );
         } else if dry_run {
             println!(

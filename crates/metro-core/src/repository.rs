@@ -156,6 +156,7 @@ pub struct PackReport {
     pub pack_bytes: u64,
     pub index_bytes: u64,
     pub dry_run: bool,
+    pub delta: bool,
 }
 
 /// Result of `gc --prune-packed` (D14-F). Loose copies whose content is
@@ -4513,6 +4514,11 @@ impl Repository {
     /// phase. The repository-wide lock excludes `gc` (which deletes objects)
     /// while leaving normal `add` / `commit` (line lock) unaffected.
     pub fn pack_all(&self, dry_run: bool) -> Result<PackReport, CoreError> {
+        self.pack_all_with_delta(dry_run, false)
+    }
+
+    /// `gc --pack --delta`: write pack v2 and try zstd-dictionary deltas.
+    pub fn pack_all_with_delta(&self, dry_run: bool, delta: bool) -> Result<PackReport, CoreError> {
         let _repo = self.repo_lock()?;
         let _locks = self.lock_all_lines()?;
         let loose = self.store.list_loose_object_ids()?;
@@ -4533,6 +4539,7 @@ impl Repository {
                 pack_bytes: 0,
                 index_bytes: 0,
                 dry_run,
+                delta,
             });
         }
         let store = &self.store;
@@ -4542,6 +4549,7 @@ impl Repository {
             &source,
             metro_vrw::pack::PackWriteOptions {
                 workers: self.pack_workers(),
+                delta,
                 ..Default::default()
             },
         )?;
@@ -4555,6 +4563,7 @@ impl Repository {
             pack_bytes: written.pack_bytes,
             index_bytes: written.index_bytes,
             dry_run,
+            delta,
         })
     }
 

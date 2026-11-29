@@ -1355,6 +1355,49 @@ fn gc_prune_packed_removes_loose_duplicates() {
 }
 
 #[test]
+fn gc_pack_delta_writes_a_v2_pack_and_reads_after_prune() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let base: Vec<u8> = (0..16 * 1024)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as u8
+        })
+        .collect();
+    let mut changed = base.clone();
+    for byte in &mut changed[100..300] {
+        *byte ^= 0x5a;
+    }
+    fs::write(dir.path().join("big.bin"), &base).unwrap();
+    metro(&dir, &["add", "big.bin"]);
+    metro(&dir, &["commit", "-m", "one"]);
+    fs::write(dir.path().join("big.bin"), &changed).unwrap();
+    metro(&dir, &["add", "big.bin"]);
+    metro(&dir, &["commit", "-m", "two"]);
+
+    let without_pack = metro(&dir, &["gc", "--delta"]);
+    assert_eq!(without_pack.status.code(), Some(2));
+
+    let output = metro(&dir, &["gc", "--pack", "--delta", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\"delta\":true"),
+        "{}",
+        stdout(&output)
+    );
+
+    let prune = metro(&dir, &["gc", "--prune-packed"]);
+    assert!(prune.status.success(), "{}", stderr(&prune));
+    let status = metro(&dir, &["status", "--short"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let fsck = metro(&dir, &["fsck"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
+}
+
+#[test]
 fn gc_rejects_pack_and_prune_packed_together() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

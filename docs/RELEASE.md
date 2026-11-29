@@ -258,6 +258,24 @@ b3sum v0-3-0.tar.gz
 - 契約: `OFFICIAL-SITE.md` §13（v1.4）で `linux-aarch64/metro` を追加。
 - 詳細: `docs/V0.3-RELEASE.md` の 0.3.1 節。
 
+## 0.3.7 リリース記録（2026-11-29）
+
+- 版: `0.3.7`（pack v2 delta / freeze candidate。0.3.6 の成果物・tag は変更しない）。
+- tag: `releases/metro/v0.3.7`。
+- 成果物: `release/metro/v0.3.7/v0-3-7.tar.gz`（9,692,348 bytes）
+  - `windows-x86_64/metro.exe` 8,383,488 bytes
+  - `linux-x86_64/metro` 8,148,824 bytes / glibc 2.17 / 0755
+  - `linux-aarch64/metro` 6,637,256 bytes / glibc 2.17 / 0755
+  - BLAKE3 `85d2ee099e6af85febaf5855132f15b81cbbfbcd60796565e9fe4d949ce12cdc`
+  - SHA256 `e6d4dc175e02e23e7ccfc10f0815c93f793bcfcdf721c0c36c77d48d2b00e89d`
+- 内容: pack v2 delta（zstd dictionary、chain 1、opt-in）、`FORMAT-FREEZE.md` candidate。
+- 確認: Windows / Linux の `--version` は `metro 0.3.7`。Linux で delta pack を作成し、
+  `--prune-packed` 後も fsck / status / 再読が成功。WSL full CI green。
+- 公開: `https://nekomakura.space/metro/v1/package/v0-3-7.tar.gz`。index `latest` 0.3.7、
+  checksum `blake3:6aa84e8c37dd49190ca9fcd018aded9a29bd899c06702d0853932190fb78a5d3`。
+- aarch64: RPi4（<rpi-host>）で公開 tar を smoke。pack version 2 / 33,495 bytes、
+  prune 後 fsck 0、delta 再読成功。SHA256 一致。
+
 ## 0.3.6 リリース記録（2026-11-29）
 
 - 版: `0.3.6`（P1-3 / P1-6。0.3.5 の成果物・tag は変更しない）。

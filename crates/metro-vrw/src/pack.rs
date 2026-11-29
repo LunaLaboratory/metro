@@ -14,11 +14,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use metro_domain::ObjectId;
+use metro_domain::{ObjectId, ObjectType};
 use metro_format::{decode_header, HEADER_LEN};
 use metro_storage::pack::{
-    PackEntry, PackFile, PackIndex, PackSet, CHECKSUM_LEN, MAX_PACK_OBJECTS, PACK_MAGIC,
-    PACK_VERSION,
+    PackEntry, PackFile, PackIndex, PackSet, CHECKSUM_LEN, FLAG_DELTA, INDEX_VERSION_V1,
+    INDEX_VERSION_V2, MAX_PACK_OBJECTS, PACK_MAGIC, PACK_VERSION_V1, PACK_VERSION_V2,
 };
 use metro_storage::{ObjectStore, StorageError};
 
@@ -62,6 +62,9 @@ pub struct PackWriteOptions {
     /// Re-read every entry after publishing. Off by default: entries are
     /// checked while writing; `fsck` re-reads them all anyway.
     pub verify_entries: bool,
+    /// Write pack v2 and try zstd-dictionary deltas. Off by default, so the
+    /// existing v1 format remains the default.
+    pub delta: bool,
 }
 
 impl Default for PackWriteOptions {
@@ -71,6 +74,7 @@ impl Default for PackWriteOptions {
             batch_objects: 256,
             batch_bytes: 8 * 1024 * 1024,
             verify_entries: false,
+            delta: false,
         }
     }
 }
@@ -237,6 +241,11 @@ pub fn write_pack_from(
     }
 
     let index = PackIndex {
+        version: if options.delta {
+            INDEX_VERSION_V2
+        } else {
+            INDEX_VERSION_V1
+        },
         pack_checksum: checksum,
         entries,
     };
@@ -312,11 +321,18 @@ fn build_pack_file(
 ) -> Result<(Vec<PackEntry>, [u8; CHECKSUM_LEN], u64), StorageError> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut hasher = blake3::Hasher::new();
+    let version = if options.delta {
+        PACK_VERSION_V2
+    } else {
+        PACK_VERSION_V1
+    };
     put(&mut file, &mut hasher, PACK_MAGIC)?;
-    put(&mut file, &mut hasher, &PACK_VERSION.to_le_bytes())?;
+    put(&mut file, &mut hasher, &version.to_le_bytes())?;
     put(&mut file, &mut hasher, &(ids.len() as u32).to_le_bytes())?;
     let mut offset = PACK_HEADER_LEN;
     let mut entries = Vec::with_capacity(ids.len());
+    let mut candidates: Vec<DeltaCandidate> = Vec::new();
+    let mut candidate_bytes = 0usize;
     let mut start = 0;
     while start < ids.len() {
         let end = batch_end(ids, start, source, options);
@@ -325,16 +341,62 @@ fn build_pack_file(
         for (id, bytes) in batch.iter().zip(loaded) {
             validate_stored(*id, &bytes)?;
             let header = decode_header(&bytes, u32::MAX)?;
-            put(&mut file, &mut hasher, &bytes)?;
+            let mut flags = 0u8;
+            let mut base_id = ObjectId::ZERO;
+            let mut candidate_payload = None;
+            let record = if options.delta {
+                let mut payload = None;
+                let mut delta = None;
+                if header.object_type == ObjectType::Blob && header.payload_len >= MIN_DELTA_PAYLOAD
+                {
+                    let decoded = decode_payload(&bytes, header.payload_len)?;
+                    if let Some((base, compressed)) = choose_delta(&candidates, &decoded) {
+                        let save_limit = bytes.len() - bytes.len() * DELTA_SAVING_PERCENT / 100;
+                        if compressed.len() + DELTA_FIXED_LEN < save_limit {
+                            base_id = base;
+                            delta = Some(compressed);
+                        }
+                    }
+                    payload = Some(decoded);
+                }
+                let mut record = Vec::new();
+                if let Some(delta) = delta {
+                    flags = FLAG_DELTA;
+                    record.push(1);
+                    record.extend_from_slice(base_id.as_bytes());
+                    record.push(header.object_type.as_u8());
+                    record.push(header.version);
+                    record.extend_from_slice(&header.payload_len.to_le_bytes());
+                    record.extend_from_slice(&(delta.len() as u32).to_le_bytes());
+                    record.extend_from_slice(&delta);
+                } else {
+                    record.push(0);
+                    record.extend_from_slice(&bytes);
+                    // Only plain records may become a delta base: the format
+                    // intentionally allows a chain depth of one.
+                    candidate_payload = payload;
+                }
+                record
+            } else {
+                bytes
+            };
+            let stored_len = u32::try_from(record.len())
+                .map_err(|_| corrupt(format!("object {id} is too large for a pack")))?;
+            put(&mut file, &mut hasher, &record)?;
             entries.push(PackEntry {
                 id: *id,
                 offset,
-                stored_len: bytes.len() as u32,
+                stored_len,
                 object_type: header.object_type,
                 object_version: header.version,
                 payload_len: header.payload_len,
+                flags,
+                base_id,
             });
-            offset += bytes.len() as u64;
+            offset += u64::from(stored_len);
+            if let Some(payload) = candidate_payload {
+                add_candidate(*id, payload, &mut candidates, &mut candidate_bytes);
+            }
         }
         start = end;
     }
@@ -342,6 +404,78 @@ fn build_pack_file(
     file.write_all(&checksum)?;
     file.sync_all()?;
     Ok((entries, checksum, offset + CHECKSUM_LEN as u64))
+}
+
+const MIN_DELTA_PAYLOAD: u32 = 4096;
+const MAX_DICT_PAYLOAD: usize = 8 * 1024 * 1024;
+const MAX_DICT_CANDIDATES: usize = 64;
+const MAX_DICT_BYTES: usize = 64 * 1024 * 1024;
+const DELTA_LEVEL: i32 = 3;
+const DELTA_SAVING_PERCENT: usize = 5;
+/// `kind + base_id + type + version + payload_len + delta_len`.
+const DELTA_FIXED_LEN: usize = 43;
+
+struct DeltaCandidate {
+    id: ObjectId,
+    payload: Vec<u8>,
+}
+
+fn decode_payload(bytes: &[u8], payload_len: u32) -> Result<Vec<u8>, StorageError> {
+    let payload = zstd::stream::decode_all(&bytes[HEADER_LEN..])
+        .map_err(|_| corrupt("object payload is corrupt"))?;
+    if payload.len() != payload_len as usize {
+        return Err(corrupt("object payload length mismatch"));
+    }
+    Ok(payload)
+}
+
+fn choose_delta(candidates: &[DeltaCandidate], payload: &[u8]) -> Option<(ObjectId, Vec<u8>)> {
+    let mut best: Option<(ObjectId, Vec<u8>)> = None;
+    let mut tested = 0;
+    for candidate in candidates.iter().rev() {
+        let base_len = candidate.payload.len();
+        if base_len == 0 {
+            continue;
+        }
+        let ratio = base_len as f64 / payload.len().max(1) as f64;
+        if !(0.5..=2.0).contains(&ratio) {
+            continue;
+        }
+        let mut compressor =
+            zstd::bulk::Compressor::with_dictionary(DELTA_LEVEL, &candidate.payload).ok()?;
+        let compressed = compressor.compress(payload).ok()?;
+        if best
+            .as_ref()
+            .map(|(_, bytes)| compressed.len() < bytes.len())
+            .unwrap_or(true)
+        {
+            best = Some((candidate.id, compressed));
+        }
+        tested += 1;
+        if tested >= 4 {
+            break;
+        }
+    }
+    best
+}
+
+fn add_candidate(
+    id: ObjectId,
+    payload: Vec<u8>,
+    candidates: &mut Vec<DeltaCandidate>,
+    candidate_bytes: &mut usize,
+) {
+    if payload.len() > MAX_DICT_PAYLOAD {
+        return;
+    }
+    while !candidates.is_empty()
+        && (candidates.len() >= MAX_DICT_CANDIDATES
+            || *candidate_bytes + payload.len() > MAX_DICT_BYTES)
+    {
+        *candidate_bytes -= candidates.remove(0).payload.len();
+    }
+    *candidate_bytes += payload.len();
+    candidates.push(DeltaCandidate { id, payload });
 }
 
 /// End index of the next batch: bounded by object count and estimated bytes.

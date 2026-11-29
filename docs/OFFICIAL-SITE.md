@@ -1,6 +1,6 @@
 # nekomakura.space/metro 公式サイト構成（実装引継ぎ）
 
-- 版: 1.9
+- 版: 1.10
 - 状態: **起案（2026-11-22）**。package 配信は稼働中（2026-11-28）。addon の配信・公開運用は未決
 - 目的: `https://nekomakura.space/metro` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 旧ホスト: `https://metro.nekomakura.space`（301 で新 URL へ）
@@ -721,3 +721,18 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
   `metro 0.3.6`、official key、HTTPS fetch 404、ignore、recover 時刻、line 表示、
   init/add/commit/status/fsck、prune dry-run 成功。SHA256 一致。
 - 2026-11-29: v1.9 §19 に 0.3.6 の公開情報を追記。
+
+## 20. 0.3.7 の公開（v1.10 / 2026-11-29）
+
+0.3.7 を公開した。クライアント定数は変更していない。
+
+- `/metro/v1/package/index`: `latest` 0.3.7、`file` `v0-3-7.tar.gz`、
+  `checksum` `blake3:6aa84e8c37dd49190ca9fcd018aded9a29bd899c06702d0853932190fb78a5d3`。
+- `/metro/v1/package/v0-3-7.tar.gz`: 9,593,099 bytes、3 エントリ。
+  0.3.2〜0.3.6 も `versions` に残る。
+- 0.3.7 は pack v2 delta（`gc --pack --delta`、zstd dictionary、chain 1）と
+  `FORMAT-FREEZE.md` candidate を含む。既定の `gc --pack` は v1。
+- RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar の aarch64 を smoke。
+  `metro 0.3.7`、delta pack が version 2 / 33,495 bytes、prune 後 fsck 0、
+  delta から再読成功。SHA256 一致。
+- 2026-11-29: v1.10 §20 に 0.3.7 の公開情報を追記。

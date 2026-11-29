@@ -1,0 +1,2 @@
+blake3:85d2ee099e6af85febaf5855132f15b81cbbfbcd60796565e9fe4d949ce12cdc  v0-3-7.tar.gz
+sha256:e6d4dc175e02e23e7ccfc10f0815c93f793bcfcdf721c0c36c77d48d2b00e89d  v0-3-7.tar.gz

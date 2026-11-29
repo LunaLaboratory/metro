@@ -252,7 +252,7 @@ index 生成 → atomic publish → 再検証
 
 ## 11. 未決事項
 
-- delta compression（v0.3 後半で再評価）。
+- delta compression: v2 として opt-in 実装（§13）。実運用の計測は継続。
 - pack の最大サイズ / 分割単位。
 - 削除フェーズの安全規則（reader との競合）。
 - format v1 freeze 時の pack version の扱い。
@@ -280,3 +280,32 @@ index 生成 → atomic publish → 再検証
   `sync_packs`）。
 - wire format・publish 順序（pack → fsync → rename → dir fsync → index → …）・
   checksum・再検証は変えない。
+
+## 13. pack v2 / delta（2026-11-29）
+
+`gc --pack --delta` でのみ v2 を生成する opt-in。既定の `gc --pack` は v1 のまま。
+
+```text
+pack v2 record:
+  kind u8
+    0 = plain: loose object file
+    1 = delta: base_id[32] || type u8 || version u8
+               || payload_len u32 || delta_len u32 || delta
+
+index v2 entry:
+  v1 entry（id / offset / stored_len / type / version / payload_len）
+  || flags u8 || base_id[32]
+```
+
+- delta は zstd の raw dictionary 圧縮。base の **payload** を辞書にする。
+- chain 深さは 1。base は同一 pack 内の plain record のみ。
+- 圧縮後に 5% 以上小さくならなければ plain に戻す。
+- v1 reader は v2 pack を `unsupported pack version` で拒否する。
+- v2 reader は v1 / v2 の両方を読む。idx と pack の版が違う組は無効。
+- reader は delta を復元して通常の loose object bytes に再構成する
+  （最初の実装。payload 直返しは計測後の最適化）。
+- fsck は delta を復元して object hash を検証し、base の存在・非 delta・
+  同一 index 内を確認する。
+- `gc --compact` は v2 を読めるが、既定では v1 を書き直す。
+- freeze の扱いは `FORMAT-FREEZE.md`。v1.0 まで freeze しない。
+
