@@ -129,23 +129,25 @@ metro init
 metro add .                 # ディレクトリは再帰（.gitignore / .metroignore を適用）
 metro add -f ignored.log    # ignore された file を明示的に追加
 metro add -A                # tracked の変更・削除を stage
-metro commit -m "message" [--sign <key-id>]
+metro commit -m "message" [--amend] [--sign <key-id>]
 metro status [--short] [--json]
-metro log [-n <count>] [--oneline]
-metro diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
+metro log [-n <count>] [--oneline] [<rev>|A..B]
+metro diff [--staged] [--all] [<rev>] [<rev1> <rev2>] [-- <path>...]
 metro show <rev>
 metro checkout [--force] <rev>
 metro reset --soft|--mixed|--hard <rev>
 metro fsck [--rebuild-index] [--prune-temp] [--orphans]
 metro recover
-metro gc [--dry-run] [--pack | --prune-packed | --compact] [--delta | --no-delta]
+metro gc [--dry-run] [--prune-now] [--grace-days <N>] [--force]
+         [--pack | --prune-packed | --compact] [--delta | --no-delta]
 metro tag [<name>] [<rev>] | metro tag -d <name>
 metro line add <name> [--from <rev>] | metro line list | metro line show <name>
 metro change <name|id> | metro end <name|id> [--reason <text>]
 metro merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
 metro view set|add <name> <path>... | metro view apply <name> | metro view clear
 metro pin add <name> <rev|id> | metro pin list | metro pin remove <name>
-metro key generate | metro key trust <id> --owner <name> | metro verify
+metro key generate | metro key import <file> | metro key trust <id> [--pub <file>] | metro verify
+metro fetch | metro push | metro pull [--sign <key-id>]
 metro addon build <dir> --key <id> --out <file>
 metro addon install <file> | metro addon run <name> -- <args>...
 metro index migrate [--force] | metro index rebase [--from <rev>] [--ours|--theirs]
@@ -156,6 +158,11 @@ metro migrate [--check]
 - pack は増分で溜まるため、必要に応じて `metro gc --compact` で 1 つにまとめる。
   v2 delta pack をまとめるときは v2 + delta を再試行する（`--no-delta` で v1 に落とせる）。
 - `metro recover --list` / `--to <commit>` と `metro fsck --prune-corrupt` で、壊れた HEAD と到達不能な破損 object を復旧できる。
+- `metro log <rev>` / `log A..B` / `HEAD~N` / `HEAD^N` が使える。`commit --amend` は HEAD を置き換える。
+- `metro gc` は既定で報告のみ。`--prune-now` で削除（`--grace-days` 既定 14、`--force` で age 無視）。
+- `metro diff` は既定で tracked のみ。`--all` で untracked / ignored を含める。
+- `metro checkout <rev>` は HEAD を動かさない（注記を表示）。戻すには `metro checkout HEAD`。
+- `metro key import <file>` / `key trust <id> --pub <file>` で署名鍵を取り込む。`pull --sign` で merge に署名。
 - `metro index rebase` は外部 push で index の base がずれたとき、staged を保ったまま載せ替える。
   conflict は `--ours` / `--theirs`、v1 index の base は `--from <commit>`、破棄は `--discard-staged`。
 - `<rev>` は `HEAD` / `@` / `b3:<hex>` / 8 文字以上の一意な hex 省略形。

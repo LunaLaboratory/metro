@@ -1,7 +1,7 @@
 # metro v1.1 改善計画（第 1 弾）
 
-対象: `docs/IMPROVEMENTS-V1.1.md` の A / B / C。3 本の作業ブランチを並行で作り、
-検証後に統合する。format freeze の対象外（CLI / UX / 鍵導線のみ）。
+対象: `docs/IMPROVEMENTS-V1.1.md` の A〜E。5 本の作業ブランチを並行で作り、
+検証後に統合する。実施済み（2026-11-30）。format freeze の対象外（CLI / UX / 鍵導線のみ）。
 
 ## 1. 作業パッケージ
 
