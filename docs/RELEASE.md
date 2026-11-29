@@ -258,6 +258,23 @@ b3sum v0-3-0.tar.gz
 - 契約: `OFFICIAL-SITE.md` §13（v1.4）で `linux-aarch64/metro` を追加。
 - 詳細: `docs/V0.3-RELEASE.md` の 0.3.1 節。
 
+## 0.3.8 リリース記録（2026-11-29）
+
+- 版: `0.3.8`（index rebase mount。0.3.7 の成果物・tag は変更しない）。
+- tag: `releases/metro/v0.3.8`。
+- 成果物: `release/metro/v0.3.8/v0-3-8.tar.gz`（9,689,679 bytes）
+  - `windows-x86_64/metro.exe` 8,355,840 bytes
+  - `linux-x86_64/metro` 8,143,064 bytes / glibc 2.17 / 0755
+  - `linux-aarch64/metro` 6,638,120 bytes / glibc 2.17 / 0755
+  - BLAKE3 `cb41960d2c21013452d0dd3644c317c973f8a9f13557fd922029a94ec5081f0a`
+  - SHA256 `ad6685d0247259ec9f716e5f3bf0cc0ed8a06a0e7d9266b97eaebc04bc291363`
+- 内容: `index rebase` の mount 追加・削除・head 変更対応。
+- 確認: 全 workspace tests、WSL full CI（11 spec、remote 29/29）green。
+- 公開: `https://nekomakura.space/metro/v1/package/v0-3-8.tar.gz`。index `latest` 0.3.8、
+  checksum `blake3:6dda46ef8016e825032c06004a0214318ec3260ee161d233c3bfe5debdb1dfe4`。
+- aarch64: RPi4（<rpi-host>）で公開 tar を smoke。0.3.8、init/add/commit/fsck、
+  `index rebase`（up to date）成功。SHA256 一致。
+
 ## 0.3.7 リリース記録（2026-11-29）
 
 - 版: `0.3.7`（pack v2 delta / freeze candidate。0.3.6 の成果物・tag は変更しない）。

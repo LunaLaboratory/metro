@@ -275,16 +275,16 @@ Start-VM -Name metro-test
 
 ### 状態
 
-- 版: **v0.3.7**（tag `releases/metro/v0.3.0`〜`v0.3.7`、`metro --version` = `metro 0.3.7`）
+- 版: **v0.3.8**（tag `releases/metro/v0.3.0`〜`v0.3.8`、`metro --version` = `metro 0.3.8`）
 - branch: `metro`（upstream なし。push はまだ）
 - 最新の計画: `docs/ROADMAP.md`、決定: `docs/DECISIONS.md`、リリース: `docs/V0.3-RELEASE.md`
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0 を npm 公開済み
-- 配布物: `release/metro/v0.3.7/v0-3-7.tar.gz`（Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
+- 配布物: `release/metro/v0.3.8/v0-3-8.tar.gz`（Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
-  0.3.7 の package を公開済み（index `latest` 0.3.7）。
+  0.3.8 の package を公開済み（index `latest` 0.3.8）。
 - 公開ゲート: 0.3.1 は native gate green。0.3.2〜0.3.7 の aarch64 は cross-build。
   glibc 2.17。pack v2 delta は `gc --pack --delta` の opt-in。
-  0.3.7 の公開 tar は RPi4（<rpi-host>）で delta pack を含めて smoke 済み。
+  0.3.8 の公開 tar は RPi4（<rpi-host>）で smoke 済み。
 
 ### v0.1 以降の主な追加
 
@@ -309,7 +309,7 @@ Start-VM -Name metro-test
 2. P1-1 / P1-2 / P1-5 / P1-7 を 0.3.5、P1-3 / P1-6 を 0.3.6 で対応済み
 3. 公式サイトの未決 4 件（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
 4. v0.4 daemon / addon 自動実行（D25）
-5. `metro index rebase` の mount 対応、`metro-sync`。delta pack は 0.3.7 で opt-in 実装済み
+5. `metro-sync`。`index rebase` mount は 0.3.8、delta pack は 0.3.7 で実装済み
 
 ### 触る前に読むもの
 

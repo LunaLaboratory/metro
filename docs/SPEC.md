@@ -456,7 +456,9 @@ ref は動かさない。
 - worktree は「現在のファイルが index と一致する」path だけ更新する。
   unstaged edit / untracked file は上書きせず `DirtyWorktree` /
   `UntrackedConflict` で停止する。sparse view の外は materialize しない。
-- mount が base と HEAD で異なる場合は対象外（`checkout` / `line sideline` を使う）。
+- mount が base / HEAD で追加・削除・head 変更された場合も rebase する。
+  HEAD で mount になる path は base から除外し、新 mount 配下に staged entry があれば
+  `Config` エラーで停止する。mount 自体は index に載せない（nested sideline が保持）。
 - `--discard-staged` は index を HEAD から再構築する（staged は捨てる。
   worktree は触らないので、内容は unstaged として残る）。
 - 成功時は index v2 を base = `ref.head` / generation = ref generation で書き、

@@ -4990,14 +4990,26 @@ impl Repository {
             None => index.head,
         };
 
-        let (base_entries, base_mounts) = self.tree_entries_and_mounts_at(base_head)?;
+        let (base_entries, _base_mounts) = self.tree_entries_and_mounts_at(base_head)?;
         let (head_entries, head_mounts) = self.tree_entries_and_mounts_at(ref_state.head)?;
-        if base_mounts != head_mounts {
-            return Err(CoreError::Config(
-                "mounts differ between the index base and HEAD; use `metro checkout <rev>` or `line sideline restore` instead"
-                    .to_owned(),
-            ));
+        // A mount is not part of the index: its contents live in the nested
+        // sideline repository. Files that became a mount in HEAD are dropped
+        // from the base side, and staged files under a new mount are rejected
+        // instead of silently disappearing.
+        if let Some(entry) = index
+            .entries()
+            .iter()
+            .find(|entry| path_under_mount(&entry.path, &head_mounts))
+        {
+            return Err(CoreError::Config(format!(
+                "staged path {} is under a mount in HEAD; commit or unstage it before rebasing",
+                entry.path
+            )));
         }
+        let base_entries: Vec<IndexEntry> = base_entries
+            .into_iter()
+            .filter(|entry| !path_under_mount(&entry.path, &head_mounts))
+            .collect();
 
         let base_map: BTreeMap<&str, RebaseKey> = base_entries
             .iter()
@@ -6341,6 +6353,59 @@ mod tests {
             .iter()
             .any(|existing| existing.path == "sub" && existing.head == head));
         assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn index_rebase_allows_a_mount_head_change() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+        let base = repo.head().unwrap();
+
+        let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        fs::write(dir.0.join("sub/b.txt"), b"two\n").unwrap();
+        nested.add_paths(&["b.txt".to_owned()]).unwrap();
+        let nested_head = nested.commit("second").unwrap();
+
+        let (entries, mut mounts) = repo.tree_entries_and_mounts_at(base).unwrap();
+        mounts[0].head = nested_head;
+        let tree = write_tree_with_limits(
+            &TestWriter(repo.store()),
+            &entries,
+            &mounts,
+            repo.config().max_path_bytes,
+        )
+        .unwrap();
+        let identity = Identity::new("Other", "other@example.com", 0, 0);
+        let commit = Commit::new(
+            vec![base],
+            tree,
+            identity.clone(),
+            identity,
+            "mount head",
+            repo.line_id(),
+        )
+        .unwrap();
+        let new_head = repo.store().write(&Object::Commit(commit)).unwrap();
+        let current = repo.ref_state().unwrap();
+        repo.refs()
+            .update(current.generation, new_head.into())
+            .unwrap();
+
+        // The index still points at the old mount head; rebase must accept the
+        // mount-only change and retarget the index to the new commit.
+        let report = repo.rebase_index(IndexRebaseOptions::default()).unwrap();
+        assert_eq!(report.head, new_head);
+        assert_eq!(repo.read_index().unwrap().head, new_head);
+        assert!(repo
+            .status()
+            .unwrap()
+            .mounts
+            .iter()
+            .any(|mount| mount.path == "sub" && mount.head == nested_head));
     }
 
     #[test]

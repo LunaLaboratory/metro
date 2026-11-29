@@ -1,6 +1,6 @@
 # nekomakura.space/metro 公式サイト構成（実装引継ぎ）
 
-- 版: 1.10
+- 版: 1.11
 - 状態: **起案（2026-11-22）**。package 配信は稼働中（2026-11-28）。addon の配信・公開運用は未決
 - 目的: `https://nekomakura.space/metro` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 旧ホスト: `https://metro.nekomakura.space`（301 で新 URL へ）
@@ -736,3 +736,16 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
   `metro 0.3.7`、delta pack が version 2 / 33,495 bytes、prune 後 fsck 0、
   delta から再読成功。SHA256 一致。
 - 2026-11-29: v1.10 §20 に 0.3.7 の公開情報を追記。
+
+## 21. 0.3.8 の公開（v1.11 / 2026-11-29）
+
+0.3.8 を公開した。クライアント定数は変更していない。
+
+- `/metro/v1/package/index`: `latest` 0.3.8、`file` `v0-3-8.tar.gz`、
+  `checksum` `blake3:6dda46ef8016e825032c06004a0214318ec3260ee161d233c3bfe5debdb1dfe4`。
+- `/metro/v1/package/v0-3-8.tar.gz`: 9,587,864 bytes、3 エントリ。
+  0.3.2〜0.3.7 も `versions` に残る。
+- 0.3.8 は `index rebase` の mount 対応（head 変更 / 新 mount 配下の staged entry 拒否）。
+- RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar の aarch64 を smoke。
+  `metro 0.3.8`、init/add/commit/fsck、`index rebase`（up to date）成功。SHA256 一致。
+- 2026-11-29: v1.11 §21 に 0.3.8 の公開情報を追記。
