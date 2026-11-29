@@ -1788,7 +1788,7 @@ fn addon_v2_repo_apply_and_rollback() {
     fs::create_dir_all(source.join("bin")).unwrap();
     fs::write(
         source.join("metro.toml"),
-        "manifest = 2\n[package]\nname = \"apply-addon\"\nversion = \"1.0.0\"\n[package.compat]\nmetro = \">=0.1.0,<1.0.0\"\n[addon]\napi = 2\nruntime = \"node\"\n[addon.capabilities]\nallow = [\"worktree.write\", \"repo.stage\"]\n[addon.entry]\nany = \"bin/addon.js\"\n",
+        "manifest = 2\n[package]\nname = \"apply-addon\"\nversion = \"1.0.0\"\n[package.compat]\nmetro = \">=0.1.0,<2.0.0\"\n[addon]\napi = 2\nruntime = \"node\"\n[addon.capabilities]\nallow = [\"worktree.write\", \"repo.stage\"]\n[addon.entry]\nany = \"bin/addon.js\"\n",
     )
     .unwrap();
     fs::write(
@@ -1918,7 +1918,7 @@ fn addon_v2_capabilities_require_a_matching_grant() {
     fs::create_dir_all(source.join("bin")).unwrap();
     fs::write(
         source.join("metro.toml"),
-        "manifest = 2\n[package]\nname = \"cap-addon\"\nversion = \"1.0.0\"\n[package.compat]\nmetro = \">=0.1.0,<1.0.0\"\n[addon]\napi = 2\nruntime = \"node\"\n[addon.capabilities]\nallow = [\"worktree.write\", \"repo.stage\"]\n[addon.entry]\nany = \"bin/addon.js\"\n",
+        "manifest = 2\n[package]\nname = \"cap-addon\"\nversion = \"1.0.0\"\n[package.compat]\nmetro = \">=0.1.0,<2.0.0\"\n[addon]\napi = 2\nruntime = \"node\"\n[addon.capabilities]\nallow = [\"worktree.write\", \"repo.stage\"]\n[addon.entry]\nany = \"bin/addon.js\"\n",
     )
     .unwrap();
     fs::write(

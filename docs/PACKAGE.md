@@ -126,7 +126,7 @@ authors = ["alice <alice@example.com>"]
 license = "MIT"
 
 [package.compat]
-metro = ">=0.3.0,<1.0.0"
+metro = ">=0.3.0,<2.0.0"
 
 [package.dependencies]
 # name = "semver requirement"（初期実装では解決のみ。自動 install はしない）

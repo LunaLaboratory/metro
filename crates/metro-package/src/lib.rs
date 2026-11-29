@@ -415,7 +415,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const MANIFEST: &str = "manifest = 1\n[package]\nname = \"demo\"\nversion = \"1.2.3\"\n[package.compat]\nmetro = \">=0.3.0,<1.0.0\"\n";
+    const MANIFEST: &str = "manifest = 1\n[package]\nname = \"demo\"\nversion = \"1.2.3\"\n[package.compat]\nmetro = \">=0.3.0,<2.0.0\"\n";
 
     fn manifest() -> Manifest {
         Manifest::parse(MANIFEST).unwrap()

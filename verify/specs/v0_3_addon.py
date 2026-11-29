@@ -151,7 +151,7 @@ def addon_manifest(name="smoke-addon", permissions=("repo.read", "worktree.read"
         f'name = "{name}"\n'
         'version = "1.0.0"\n'
         "[package.compat]\n"
-        'metro = ">=0.1.0,<1.0.0"\n'
+        'metro = ">=0.1.0,<2.0.0"\n'
         "[addon]\n"
         "api = 1\n"
         'runtime = "node"\n'
@@ -319,7 +319,7 @@ def addon_manifest_v2(name="cap-addon", capabilities=("worktree.write", "repo.st
         f'name = "{name}"\n'
         'version = "1.0.0"\n'
         "[package.compat]\n"
-        'metro = ">=0.1.0,<1.0.0"\n'
+        'metro = ">=0.1.0,<2.0.0"\n'
         "[addon]\n"
         "api = 2\n"
         'runtime = "node"\n'

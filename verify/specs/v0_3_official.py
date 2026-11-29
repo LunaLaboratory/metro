@@ -123,7 +123,7 @@ def manifest(name, official=True, capabilities=("worktree.write", "repo.stage", 
         f'name = "{name}"\n'
         'version = "1.0.0"\n'
         "[package.compat]\n"
-        'metro = ">=0.1.0,<1.0.0"\n'
+        'metro = ">=0.1.0,<2.0.0"\n'
         "[addon]\n"
         "api = 2\n"
         'runtime = "exec"\n'
