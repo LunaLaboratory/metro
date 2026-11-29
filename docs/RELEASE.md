@@ -208,6 +208,28 @@ b3sum v0-3-0.tar.gz
 
 公開順序・ヘッダ・受け入れ条件は `docs/OFFICIAL-SITE.md` §12 を参照。
 
+## 1.0.0 リリース記録（2026-11-30）
+
+- 版: `1.0.0`（format freeze 宣言。0.3.8 からの delta path hint / compact v2 保持 /
+  `index rebase` mount を含む）。
+- tag: `releases/metro/v1.0.0`。
+- 成果物: `release/v1.0.0/v1-0-0.tar.gz`（9,725,543 bytes）
+  - `windows-x86_64/metro.exe` 8,380,416 bytes
+  - `linux-x86_64/metro` 8,173,056 bytes / glibc 2.17 / 0755
+  - `linux-aarch64/metro` 6,652,024 bytes / glibc 2.17 / 0755
+  - BLAKE3 `9158c2a91b0901d5f68ef2ff9c7a1d0c92a3665433edf89d8a09a731d0c13dad`
+  - SHA256 `e09f4dd3df04fc0647603d594704a764434ffdc0b8cb1d8920fc678f4540f4b1`
+- 内容: `docs/FORMAT-FREEZE.md` の v1.0 宣言、`docs/PERF-V1.md`、
+  `docs/RELIABILITY-V1.md`。
+- 確認: WSL full CI（11 spec、remote 29/29）、`cargo test --workspace`、clippy。
+  Windows / Linux の `--version` は `metro 1.0.0`。
+- 公開: `https://nekomakura.space/metro/v1/package/v1-0-0.tar.gz`。
+  index `latest` 1.0.0、site tar 9,623,580 bytes、
+  BLAKE3 `d4222ff6f2611921192ed5eea7c610d6e89997e4804dad4908d559bd6d77dd76`。
+- aarch64: RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar を smoke。
+  `metro 1.0.0`、delta pack version 2 / 33,497 bytes、prune 後 fsck 0、SHA256 一致。
+
+
 ## v0.3.0 リリース記録（2026-11-26）
 
 - 版: `0.3.0`（workspace `Cargo.toml` / `Cargo.lock` を bump）。

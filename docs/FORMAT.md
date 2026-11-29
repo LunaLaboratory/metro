@@ -165,7 +165,7 @@ id:   ObjectId
 
 ```text
 chunk_count: u32
-chunks:      [ObjectId; chunk_count] + [u64 length; chunk_count]
+chunks:      (ObjectId id || u64 length) * chunk_count   # id と length を交互に
 ```
 
 - `type=5`、version=2。
@@ -200,7 +200,7 @@ size:       u64
 mtime_ns:   i64
 ctime_ns:   i64      # Unix: ctime。Windows: creation time（無ければ 0）
 file_id:    [u8; 24] # platform-specific file identity
-flags:      u32      # v0.1 は 0
+flags:      u32      # bit0 = chunked（v0.3+）。bit1..31 は予約（0）
 ```
 
 `file_id` のエンコード:
@@ -213,7 +213,7 @@ flags:      u32      # v0.1 は 0
 - `checksum` が不一致なら `CorruptIndex`。
 - `entry_count` は最大 1,000,000。
 - entries は `path` の UTF-8 バイト列で**厳密に昇順**。重複・未ソートは `CorruptIndex`。
-- `flags` は v0.1 では 0。0 以外は `CorruptIndex`。
+- `flags` は bit0 = chunked。bit1..31 は予約で 0。未知 bit は `CorruptIndex`。
 - path は repo root 相対、`/` 区切り、UTF-8。
 - `.metro` で始まる path は含めない。
 
@@ -257,6 +257,8 @@ email = "..."
 ```
 
 - `format_version` が未知なら `UnsupportedRepositoryFormat` で拒否する。v0.2 は 1 または 2 を読む。
+- `format_version` は**機能ゲート**であり、保存形式の版ではない。`1` は Mount / sideline を作らない（`metro migrate` で `2` に上げる）。object は v0.2 以降、常に tree v2 / commit v2 / index v2 で書くため、`format_version = 1` の repo でも 保存形式は v2 である。
+- v1.0 の `metro init` は `1` を書き、`line sideline add` が自動で `2` に上げる。 これは互換のための遅延移行であり、wire の変更ではない。
 - v2 は Mount（tree kind=3）を許す。既存の v1 tree はそのまま読める。
 - `metro migrate` は `format_version` を 2 に上げる（lazy migration。tree を書き換えない）。
 - `line_id` は 32 hex。v0.1 は 1 line。

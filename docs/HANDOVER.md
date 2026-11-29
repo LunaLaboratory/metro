@@ -275,14 +275,19 @@ Start-VM -Name metro-test
 
 ### 状態
 
-- 版: **v0.3.8**（tag `releases/metro/v0.3.0`〜`v0.3.8`、`metro --version` = `metro 0.3.8`）
-- branch: `metro`（upstream なし。push はまだ）
-- 最新の計画: `docs/ROADMAP.md`、決定: `docs/DECISIONS.md`、リリース: `docs/V0.3-RELEASE.md`
+- 版: **v1.0.0**（tag `releases/metro/v0.3.0`〜`v1.0.0`、`metro --version` = `metro 1.0.0`）
+- branch: `metro`（standalone repo。`E:\metro`）
+- 最新の計画: `docs/ROADMAP.md`、決定: `docs/DECISIONS.md`、
+  リリース: `docs/V1.0-RELEASE.md`、freeze: `docs/FORMAT-FREEZE.md`
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0 を npm 公開済み
-- 配布物: `release/v0.3.8/v0-3-8.tar.gz`（Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
+- 配布物: `release/v1.0.0/v1-0-0.tar.gz`
+  （Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
-  0.3.8 の package を公開済み（index `latest` 0.3.8）。
-- 公開ゲート: 0.3.1 は native gate green。0.3.2〜0.3.7 の aarch64 は cross-build。
+  1.0.0 の package を公開済み（index `latest` 1.0.0）。
+- 公開ゲート: 0.3.1 は native gate green。0.3.2〜1.0.0 の aarch64 は cross-build。
+  glibc 2.17。pack v2 delta は `gc --pack --delta` の opt-in。
+  1.0.0 の公開 tar は RPi4（<rpi-host>）で smoke 済み。
+- 信頼性: `docs/RELIABILITY-V1.md`、性能: `docs/PERF-V1.md`。
   glibc 2.17。pack v2 delta は `gc --pack --delta` の opt-in。
   0.3.8 の公開 tar は RPi4（<rpi-host>）で smoke 済み。
 
@@ -304,12 +309,11 @@ Start-VM -Name metro-test
 
 ### 次にやる候補
 
-1. 実用性レビューの P0-1〜P0-5 は 2026-11-29 に対応（未リリース）。
-   remote CLI は有効化し、`v0.3-remote` を CI の必須 spec に戻した
-2. P1-1 / P1-2 / P1-5 / P1-7 を 0.3.5、P1-3 / P1-6 を 0.3.6 で対応済み
-3. 公式サイトの未決 4 件（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
-4. v0.4 daemon / addon 自動実行（D25）
-5. `metro-sync`。`index rebase` mount は 0.3.8、delta pack は 0.3.7 で実装済み
+1. v1.1: addon daemon / 自動実行（D25）、`metro-sync`（op log 同期）
+2. 信頼性の残り: backup/restore の drill 自動化、pack / TOML / remote の fuzz
+3. 性能: `status < 200 ms`（walk 下限）、pack への直接 add、Incremental Filesystem Scanning
+4. 公式サイトの未決（`api` フィールド / `_latest.maps` / 版保持 / 承認フロー）
+5. freeze 後は format 変更を major bump + migration のみ許可する
 
 ### 触る前に読むもの
 

@@ -51,18 +51,13 @@
 
 ### 2026-11-26 現在地（v0.3.0）
 
-- v0.1.x / v0.2 / v0.3 の機能実装は完了。`metro 0.3.8` の配布物を
-  `release/v0.3.8/` に作成した（ARM64 同梱）。0.3.8 で `index rebase` の
-  mount 対応を追加した。
+- v0.1.x / v0.2 / v0.3 / v1.0 の機能実装は完了。`metro 1.0.0` の配布物を
+  `release/v1.0.0/` に作成した（ARM64 同梱）。v1.0 で on-disk format を freeze した。
 - 2026-11-21 レビューの M-1〜M-27、O-1（push 側 lock）、`metro index rebase` まで対応済み。
-- 2026-11-29: 実用性レビューの P0-1〜P0-5 に対応（未リリース）。
-  ignore / `.git` 除外、symlink skip、Windows case-only rename、
-  remote CLI の有効化（clone / push / pull / fetch、`v0.3-remote` 29 checks）、
-  branchline の相対パス化（コピーした repo が元 repo を書き換えない）を追加した。
-- 2026-11-29: P1-1 / P1-2 / P1-5 / P1-7 を修正（未リリース）。
-  `recover --to` の ref 破損対応と時刻表示、line 名表示、到達可能 corrupt object の
-  fsck 分類、glibc 2.17 固定。P1-3 / P1-6 は docs / サイト表記を実装状態に合わせた。
-- 未完了: 公式サイトの公開と未決 4 件、v0.4 daemon / addon 自動実行、`metro-sync`、
+- 2026-11-29: 実用性レビューの P0-1〜P0-5、P1-1 / P1-2 / P1-5 / P1-7 に対応。
+- 2026-11-30: delta path hint、`gc --compact` の v2 保持、`index rebase` mount を 1.0.0 として公開。
+- 未完了（v1.1 以降）: v0.4 daemon / addon 自動実行、`metro-sync`、backup/restore の
+  自動化、pack / TOML / remote の fuzz。
   pack delta。
 - 実装済み（未リリース）: unsafe 電源断後の `recover --list` / `recover --to` と
   `fsck --prune-corrupt` による明示復旧。
@@ -455,7 +450,7 @@ v0.2.0 line 基本
    - **0.3.6（2026-11-29）**: official key、addon fetch --fetch、D34（非暗号化 / 非 sandbox）。公開済み
    - **0.3.7（2026-11-29）**: pack v2 delta（opt-in）、`FORMAT-FREEZE.md` candidate。公開済み
    - **0.3.8（2026-11-29）**: `index rebase` の mount 対応。公開済み
-   - **0.3.9（2026-11-29）**: delta の path hint、`gc --compact` の v2 保持。
+   - **1.0.0（2026-11-30）**: format freeze 宣言。delta path hint、`gc --compact` の v2 保持、`index rebase` mount を含む。公開済み
 
 **P1: v0.4（協調・自動化）**
 
@@ -467,12 +462,14 @@ v0.2.0 line 基本
 
 **P2: v1.0 前提**
 
-7. format freeze の宣言（object / tree / index / ref / config / Mount / chunklist / signature）
+7. format freeze の宣言: **完了（1.0.0）**。`docs/FORMAT-FREEZE.md` に版表と変更規則を固定
    - `docs/FORMAT-FREEZE.md` に candidate を固定。宣言は v1.0 まで行わない
-8. 100k / 10 GB の性能保証と再現手順
+8. 100k / 10 GB の性能保証と再現手順: **完了（`docs/PERF-V1.md`）**
+   - 基準値: status 0.255 s、commit 0.73 s、fsck 1.21〜1.56 s、add 55.9 s（100k、pack 後）
+   - stretch の status < 200 ms は未達（walk 下限）
    - 現状: status 0.255 s、commit 0.73 s、fsck 1.56 s、add 55.9 s（100k、pack 後）
    - stretch の status < 200 ms は未達（walk 下限）
-9. バックアップ / 復元手順、malicious repo、長期 fuzz / 電源断
+9. バックアップ / 復元手順、malicious repo、長期 fuzz / 電源断: **範囲を明記（`docs/RELIABILITY-V1.md`）**。自動化は v1.1
 10. nightly bench の cron 登録（現在は手動）
 11. Windows NTFS の性能基準を継続計測に組み込む
 
@@ -484,7 +481,7 @@ v0.2.0 line 基本
 ### 7.3 クリティカルパス
 
 - **0.3.2 → 公式サイト公開**が現在のリリースクリティカルパス。
-- **format freeze は delta pack（M-6、opt-in 実装済み）と `index rebase` mount（0.3.8）の後**。
+- **format freeze は 1.0.0 で宣言済み**。以降の形式変更は major bump + migration のみ。
   `FORMAT-FREEZE.md` は candidate であり、宣言は v1.0 まで行わない。
 - v0.4 の daemon は addon session / GC root / capability が揃っているため、
   設計と実装を開始できる状態。

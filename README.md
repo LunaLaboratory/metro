@@ -4,7 +4,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 ## 状態
 
-**v0.3.9**（2026-11-29）。v0.1 の最小核から v0.3 の collaboration / addon / remote / delta pack まで実装済みです。
+**v1.0.0**（2026-11-30）。v0.1 の最小核から v0.3 の collaboration / addon / remote / delta pack まで実装済みで、v1.0 で on-disk format を freeze しました。
 
 サポート対象は **Windows 11 NTFS** と **WSL2 Ubuntu x86_64（ext4）** です。ARM64 はリリース前の cross-check と RPI4 実機 smoke のみ対象です（`docs/DECISIONS.md` D27 / `docs/RELEASE.md`）。
 
@@ -20,7 +20,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 - `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
 - `addon/` / `package/`: addon / package の設計メモ（daemon は v0.4）
 - `sdk/`: `@neko-makura/metro-addon-sdk` 0.3.0（TypeScript、Timetable v0.1 / MetroAPI v1・v2 クライアント）
-- `release/v0.3.9/`: 配布用 `v0-3-9.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
+- `release/v1.0.0/`: 配布用 `v1-0-0.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
 
 ## ドキュメント
 
@@ -53,11 +53,14 @@ v0.1 の規範:
 - `docs/bench/2026-11-08-D13-D14.md`: D13 / D14 判断材料
 - `docs/PACK.md`: packfile v1 の形式・公開・検証・prune（D14）
 - `docs/GC.md`: 到達可能性 GC の仕様（root 集合・repack 削除・D19 決定済み）
-- `docs/FORMAT-FREEZE.md`: v1.0 の format freeze candidate（現時点は未 freeze）
+- `docs/FORMAT-FREEZE.md`: v1.0 の format freeze 宣言（版表・変更規則）
+- `docs/PERF-V1.md`: v1.0 の性能基準値と回帰ゲート
+- `docs/RELIABILITY-V1.md`: v1.0 の信頼性保証・backup/restore・復旧
 - `docs/REMOTE.md`: remote プロトコル v1（SSH / fetch / push / pull / clone、D12）
 - `docs/CI.md`: CI/CD（local runner / PR CI / nightly benchmark）
 - `docs/RELEASE.md`: リリース手順（ARM64 cross-check / RPI4 smoke / SDK publish、D27-D29）
-- `docs/V0.3-RELEASE.md`: v0.3（0.3.0〜0.3.9）のリリースノート・成果物・checksum・既知の制限
+- `docs/V0.3-RELEASE.md`: v0.3（0.3.0〜0.3.8）のリリースノート・成果物・checksum
+- `docs/V1.0-RELEASE.md`: v1.0.0 のリリースノート・成果物・checksum・既知の制限
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
 - `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1-P4 実装済み）
 - `docs/VRW.md`: VRW / unsafe / addon capability / official native の仕様（D30–D33、V3 実装中）
@@ -172,7 +175,7 @@ cargo run --release -p metro-fuzz -- 1000000
 ```
 
 WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + deny/audit を実行する。
-リリース手順は `docs/RELEASE.md`、v0.3.9 の成果物は `docs/V0.3-RELEASE.md`。
+リリース手順は `docs/RELEASE.md`、v1.0.0 の成果物は `docs/V1.0-RELEASE.md`。
 
 ## セキュリティと暗号化
 
@@ -195,14 +198,14 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
 
 ## リリース
 
-- 現在: **v0.3.9**（2026-11-29）。`metro --version` は `metro 0.3.9`。
-- 配布物: `release/v0.3.9/v0-3-9.tar.gz`
+- 現在: **v1.0.0**（2026-11-30）。`metro --version` は `metro 1.0.0`。
+- 配布物: `release/v1.0.0/v1-0-0.tar.gz`
   （`windows-x86_64/metro.exe` / `linux-x86_64/metro` / `linux-aarch64/metro`）。
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
-  0.3.9 で delta pack の path hint（同じ path の旧版を base に優先）と
-  `gc --compact` の v2 保持（`--delta` / `--no-delta`）を追加した。
-- checksum と公開手順: `docs/V0.3-RELEASE.md` / `docs/OFFICIAL-SITE.md` §12。
+  1.0.0 で format freeze を宣言し、delta pack の path hint、
+  `gc --compact` の v2 保持、`index rebase` の mount 対応を含む。
+- checksum と公開手順: `docs/V1.0-RELEASE.md` / `docs/OFFICIAL-SITE.md` §22。
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0（npm 公開済み）。
-- ARM64 / RPi4 の release gate は 2026-11-27 に green。0.3.9 の aarch64 は Zig cross-build で、
-  2026-11-29 に公開 tar を RPi4（<rpi-host>）で smoke 済み。
-- 0.3.9 は公式サイトに公開済み（2026-11-29、index `latest` 0.3.9）。
+- ARM64 / RPi4 の release gate は 2026-11-27 に green。1.0.0 の aarch64 は Zig cross-build で、
+  2026-11-30 に公開 tar を RPi4（<rpi-host>）で smoke 済み。
+- 1.0.0 は公式サイトに公開済み（2026-11-30、index `latest` 1.0.0）。

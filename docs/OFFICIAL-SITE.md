@@ -1,6 +1,6 @@
 # nekomakura.space/metro 公式サイト構成（実装引継ぎ）
 
-- 版: 1.11
+- 版: 1.12
 - 状態: **起案（2026-11-22）**。package 配信は稼働中（2026-11-28）。addon の配信・公開運用は未決
 - 目的: `https://nekomakura.space/metro` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 旧ホスト: `https://metro.nekomakura.space`（301 で新 URL へ）
@@ -749,3 +749,16 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
 - RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar の aarch64 を smoke。
   `metro 0.3.8`、init/add/commit/fsck、`index rebase`（up to date）成功。SHA256 一致。
 - 2026-11-29: v1.11 §21 に 0.3.8 の公開情報を追記。
+
+## 22. 1.0.0 の公開（v1.12 / 2026-11-30）
+
+1.0.0 を公開した。クライアント定数は変更していない。
+
+- `/metro/v1/package/index`: `latest` 1.0.0、`file` `v1-0-0.tar.gz`、
+  `checksum` `blake3:d4222ff6f2611921192ed5eea7c610d6e89997e4804dad4908d559bd6d77dd76`。
+- `/metro/v1/package/v1-0-0.tar.gz`: 9,623,580 bytes、3 エントリ。
+  0.3.2〜0.3.8 も `versions` に残る。
+- 1.0.0 は format freeze 宣言（`FORMAT-FREEZE.md`）。delta path hint、
+  `gc --compact` の v2 保持、`index rebase` mount を含む。
+- RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar の aarch64 を smoke。
+  `metro 1.0.0`、delta pack v2 33,497 bytes、prune 後 fsck 0、SHA256 一致。
