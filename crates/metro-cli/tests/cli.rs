@@ -1573,6 +1573,60 @@ fn gc_dry_run_and_delete() {
 }
 
 #[test]
+fn gc_sidelines_dry_run_reports_and_deletes_nothing() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub").join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "first"]);
+    let output = metro(&dir, &["line", "sideline", "add", "sub"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // Make one object in the sideline store unreachable. The CLI has no
+    // nested-repository entry point, so the fixture uses the core API.
+    let nested = metro_core::Repository::open_named(
+        dir.path().join("sub"),
+        metro_core::sideline::SIDELINE_DIR,
+    )
+    .unwrap();
+    let base = nested.head().unwrap();
+    fs::write(dir.path().join("sub").join("b.txt"), b"orphan\n").unwrap();
+    nested.add_paths(&["b.txt".to_owned()]).unwrap();
+    let orphan = nested.commit("orphan").unwrap();
+    nested.reset_hard(&base.to_hex()).unwrap();
+
+    let output = metro(&dir, &["gc", "--sidelines", "--dry-run", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("\"gc_sidelines\":{\"sidelines\":["), "{body}");
+    assert!(body.contains("\"dry_run\":true"), "{body}");
+    assert!(body.contains("\"removed\":0"), "{body}");
+    assert!(body.contains(&orphan.to_hex()), "{body}");
+    assert!(
+        nested.store().exists(orphan),
+        "gc --sidelines --dry-run deleted an object"
+    );
+
+    let output = metro(&dir, &["gc", "--sidelines"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !nested.store().exists(orphan),
+        "gc --sidelines kept an unreachable object"
+    );
+
+    for option in ["--pack", "--prune-packed", "--compact", "--prune-now"] {
+        let output = metro(&dir, &["gc", "--sidelines", option]);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "--sidelines {option}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn gc_defaults_to_report_only_and_prune_now_honours_grace() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);
