@@ -1,7 +1,7 @@
 # metro v1.2 計画（lines complete）
 
 `docs/LINES.md` の設計と実装の差を埋める。対象は branchline / sideline の
-「壊れない・履歴が残る・検証できる」に関わる 6 項目。format freeze の対象外
+「壊れない・履歴が残る・検証できる」に関わる 6 項目。実施済み（2026-11-30）。format freeze の対象外
 （新形式は追加しない。既存 object / tree / pack を再利用する）。
 
 ## 1. 現状の差（2026-11-30 監査）

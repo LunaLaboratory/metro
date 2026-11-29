@@ -102,7 +102,7 @@ v0.1 の規範:
 - 基本: `init` / `add` / `commit` / `status` / `log` / `diff` / `show` / `checkout` / `reset --soft|--mixed|--hard` / `fsck` / `recover`
 - line: `tag` / `line add|list|show|rename` / `change` / `end` / `close`
 - branchline: `line branchline add|list|remove`
-- sideline: `line sideline add|list|merge|restore|remove`（Mount tree entry）
+- sideline: `line sideline add|list|merge|restore|remove|import`（Mount tree entry）
 - ストレージ: chunking（閾値は repo 単位） / pack / `gc --pack|--prune-packed|--compact` / 到達可能性 GC
 - 署名: `key generate|list|trust|revoke` / `verify` / commit v2 / owners / policy / audit hash chain
 - 協調: `merge`（3-way、`--abort`） / view（sparse） / pin（GC root）
@@ -139,7 +139,7 @@ metro reset --soft|--mixed|--hard <rev>
 metro fsck [--rebuild-index] [--prune-temp] [--orphans]
 metro recover
 metro gc [--dry-run] [--prune-now] [--grace-days <N>] [--force]
-         [--pack | --prune-packed | --compact] [--delta | --no-delta]
+         [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta]
 metro tag [<name>] [<rev>] | metro tag -d <name>
 metro line add <name> [--from <rev>] | metro line list | metro line show <name>
 metro change <name|id> | metro end <name|id> [--reason <text>]
@@ -160,6 +160,9 @@ metro migrate [--check]
 - `metro recover --list` / `--to <commit>` と `metro fsck --prune-corrupt` で、壊れた HEAD と到達不能な破損 object を復旧できる。
 - `metro log <rev>` / `log A..B` / `HEAD~N` / `HEAD^N` が使える。`commit --amend` は HEAD を置き換える。
 - `metro gc` は既定で報告のみ。`--prune-now` で削除（`--grace-days` 既定 14、`--force` で age 無視）。
+- `metro gc --sidelines` は sideline の store の到達不能 object を削除する（`--dry-run` / `--json`）。
+- `metro line sideline import <path> --from <pack-dir>` で sideline を別 repo から取り込める。
+- `line end` / `close` は branchline checkout を安全に処理する（未 merge の fork sideline は `--force` が必要）。
 - `metro diff` は既定で tracked のみ。`--all` で untracked / ignored を含める。
 - `metro checkout <rev>` は HEAD を動かさない（注記を表示）。戻すには `metro checkout HEAD`。
 - `metro key import <file>` / `key trust <id> --pub <file>` で署名鍵を取り込む。`pull --sign` で merge に署名。
