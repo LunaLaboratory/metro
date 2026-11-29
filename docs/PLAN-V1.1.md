@@ -10,8 +10,11 @@
 | A | 実行時エラーで usage を出さない。per-command の短い usage | `crates/metro-cli/src/main.rs`, `crates/metro-cli/tests/cli.rs` | `improve/error-ux` |
 | B | `HEAD~N` / `HEAD^` / `rev~N` / `rev^N`、`log <rev>`、`commit --amend` | `crates/metro-core/src/repository.rs`, `crates/metro-cli/src/main.rs`, tests | `improve/revisions` |
 | C | `key import`、`key trust --pub`、merge / pull の `--sign` | `crates/metro-cli/src/main.rs`, `crates/metro-core/src/signing.rs`, `remote.rs`, tests | `improve/keys` |
+| D | `diff` の ignore / untracked 既定、`checkout` のヒント | `crates/metro-cli/src/main.rs`, `crates/metro-core/src/diff.rs`, tests | `improve/diff-checkout` |
+| E | `gc` の grace / 明示削除、`recover --to` の staged 保持 | `crates/metro-core/src/repository.rs`, `crates/metro-cli/src/main.rs`, tests | `improve/gc-recover` |
 
-worktree: `E:\metro-wt-err` / `E:\metro-wt-rev` / `E:\metro-wt-key`。
+worktree: `E:\metro-wt-err` / `E:\metro-wt-rev` / `E:\metro-wt-key` /
+`E:\metro-wt-diff` / `E:\metro-wt-gc`。
 
 ## 2. 受入条件
 
@@ -36,10 +39,25 @@ worktree: `E:\metro-wt-err` / `E:\metro-wt-rev` / `E:\metro-wt-key`。
 - 署名鍵が見つからない場合、`key import` を案内する。
 - `push` の unknown key エラーに「相手 repo で `key trust`」を案内。
 
+### D
+- `metro diff` の既定は tracked の変更のみ（status と同じ扱い）。ignored / untracked は
+  `--all` で含める。`--staged` / rev / range との組み合わせを壊さない。
+- `checkout <rev>` の非 JSON 出力に「HEAD は動いていない。戻すには `metro checkout HEAD`」を
+  1 行追加する。`--json` の形は変えない。
+
+### E
+- `metro gc` の既定は **grace**。到達不能 object を報告するだけで削除しない。
+  削除は `--prune-now`（明示）で行い、`--grace-days <N>`（既定 14）より新しい object は
+  `--prune-now` でも残す。`--prune-now --force` で age を無視する。
+- `gc --pack` / `--compact` / `--prune-packed` の挙動は変えない。
+- `metro recover --to <rev>` は staged を保持する: 現在の index の「HEAD との差分」を
+  target の tree に path 単位で重ね、staged として残す。worktree は触らない。
+- テスト: grace で残る / `--prune-now --force` で消える。staged が recover 後も staged のまま。
+
 ## 3. 手順
 
 1. 各エージェントは自分の worktree で実装し、対象テストを green にして commit（push しない）。
-2. 本体が A → B → C の順に merge し、conflict を解消。
+2. 本体が A → B → C → D → E の順に merge し、conflict を解消。
 3. 全 workspace tests / clippy / fmt / WSL full CI を 1 回実行。
 4. 1.1.0 としてビルド・公開・RPi smoke（別ターンでも可）。
 
@@ -52,6 +70,6 @@ worktree: `E:\metro-wt-err` / `E:\metro-wt-rev` / `E:\metro-wt-key`。
 
 ## 5. backlog（第 2 弾以降）
 
-- merge --continue、diff の ignore 既定、gc の grace、recover の staged 保持
+- merge --continue
 - Windows URL、remote add 検証、fsck の packed 検証、delta 上限
 - sideline add rollback、base_assumed、line end、capability 対話、policy strict
