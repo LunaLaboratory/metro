@@ -18,8 +18,8 @@ use metro_core::addon_index::{
 use metro_core::official::{official_allowlist, official_keys, verify_official, OfficialStatus};
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
-    unified_diff, AddonCache, CacheMetadata, CachedAddonView, ChangeKind, CoreError, DeltaMode,
-    DeviceConfig, DiffOutput, Durability, FsckReport, IndexEntry, IndexRebaseOptions,
+    unified_diff, worktree, AddonCache, CacheMetadata, CachedAddonView, ChangeKind, CoreError,
+    DeltaMode, DeviceConfig, DiffOutput, Durability, FsckReport, IndexEntry, IndexRebaseOptions,
     IndexRebaseStrategy, InstallOptions, InstallOutcome, InstalledPackageRecord, KeyRecord,
     LineMeta, LogEntry, MergeOutcome, PackageVerification, Repository, Status, StatusEntry,
 };
@@ -57,7 +57,7 @@ commands:
   config set chunk.threshold_bytes <bytes>
   status [--short]
   log [-n <count>] [--oneline]
-  diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
+  diff [--staged] [--all] [<rev>] [<rev1> <rev2>] [-- <path>...]
   show <rev>
   checkout [--force] <rev>
   reset --soft|--mixed|--hard <rev>
@@ -5715,6 +5715,9 @@ fn cmd_checkout(global: &Global, args: &[String]) -> Result<u8, CliError> {
         } else {
             println!("switched working tree to {revision}");
         }
+        println!(
+            "note: HEAD is unchanged; run `metro checkout HEAD` to return to the current commit"
+        );
     }
     Ok(EXIT_OK)
 }
@@ -5767,6 +5770,7 @@ enum Side {
 
 fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut staged = false;
+    let mut all = false;
     let mut positionals = Vec::new();
     let mut filters = Vec::new();
     let mut after_separator = false;
@@ -5777,6 +5781,7 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
         match arg.as_str() {
             "--staged" | "--cached" => staged = true,
+            "--all" => all = true,
             "--" => after_separator = true,
             value if value.starts_with('-') => {
                 return Err(usage(format!("unknown diff option: {value}")))
@@ -5831,8 +5836,8 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
     };
 
-    let left_map = side_map(&repo, &left, &snapshot)?;
-    let right_map = side_map(&repo, &right, &snapshot)?;
+    let left_map = side_map(&repo, &left, &snapshot, all)?;
+    let right_map = side_map(&repo, &right, &snapshot, all)?;
     let mut printed = 0;
     let mut read_total = 0u64;
     for path in union_keys(&left_map, &right_map) {
@@ -5888,15 +5893,14 @@ fn side_map(
     repo: &Repository,
     side: &Side,
     snapshot: &(metro_core::Ref, metro_core::Index),
+    all: bool,
 ) -> Result<DiffSide, CliError> {
     let entries: Vec<IndexEntry> = match side {
         Side::Head => repo.tree_entries_at_commit(snapshot.0.head)?,
         Side::Index => snapshot.1.entries().to_vec(),
         Side::Revision(revision) => repo.revision_tree_entries(revision)?,
         Side::Worktree => {
-            return Ok(DiffSide {
-                entries: repo.worktree_diff_state()?,
-            });
+            return worktree_side(repo, snapshot, all);
         }
     };
     let mut map = BTreeMap::new();
@@ -5904,6 +5908,39 @@ fn side_map(
         map.insert(entry.path, Some(entry.blob_id));
     }
     Ok(DiffSide { entries: map })
+}
+
+/// The worktree side of a diff.
+///
+/// The default is the same scope as `status`: tracked (index) paths only, so
+/// untracked and ignored files stay out of `metro diff`. `--all` adds both,
+/// re-including the files the status ignore rules would hide.
+fn worktree_side(
+    repo: &Repository,
+    snapshot: &(metro_core::Ref, metro_core::Index),
+    all: bool,
+) -> Result<DiffSide, CliError> {
+    let mut entries = repo.worktree_diff_state()?;
+    let index_paths: BTreeSet<String> = snapshot
+        .1
+        .entries()
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    if all {
+        // `worktree_diff_state` already has the non-ignored untracked files;
+        // walking again adds the ignored ones. Symlinks never enter a diff.
+        let mut scan = worktree::scan_worktree(repo.root())?;
+        worktree::adopt_index_case(&mut scan.files, &index_paths);
+        for (path, file) in scan.files {
+            if !file.is_symlink {
+                entries.entry(path).or_insert(None);
+            }
+        }
+    } else {
+        entries.retain(|path, _| index_paths.contains(path));
+    }
+    Ok(DiffSide { entries })
 }
 
 /// Read one side's bytes. Blobs are only read when the ids differ, and
