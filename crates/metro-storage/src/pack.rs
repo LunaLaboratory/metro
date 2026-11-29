@@ -692,6 +692,15 @@ impl PackSet {
         self.packs.iter().map(|pack| pack.file.len()).sum()
     }
 
+    /// True when any loaded pack is v2 (deltas allowed), regardless of whether
+    /// it currently holds a delta record. `gc --compact` uses this to preserve
+    /// the writer's format instead of silently downgrading to v1.
+    pub fn uses_delta(&self) -> bool {
+        self.packs
+            .iter()
+            .any(|pack| pack.index.version == INDEX_VERSION_V2)
+    }
+
     /// Read the raw loose-object bytes for `id` from a pack, resolving one
     /// delta level when necessary.
     pub fn read(&self, id: ObjectId) -> Result<Option<Vec<u8>>, StorageError> {

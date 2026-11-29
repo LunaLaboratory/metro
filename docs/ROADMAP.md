@@ -455,12 +455,14 @@ v0.2.0 line 基本
    - **0.3.6（2026-11-29）**: official key、addon fetch --fetch、D34（非暗号化 / 非 sandbox）。公開済み
    - **0.3.7（2026-11-29）**: pack v2 delta（opt-in）、`FORMAT-FREEZE.md` candidate。公開済み
    - **0.3.8（2026-11-29）**: `index rebase` の mount 対応。公開済み
+   - **0.3.9（2026-11-29）**: delta の path hint、`gc --compact` の v2 保持。
 
 **P1: v0.4（協調・自動化）**
 
 3. addon daemon / 自動実行（D25。現状は `addon run` のみ）
 4. `metro-sync`（op log の同期）
-5. pack の delta 圧縮（M-6）: **実装済み（0.3.7、opt-in）**。`gc --pack --delta`、pack v2、zstd dictionary、chain 1
+5. pack の delta 圧縮（M-6）: **実装済み（0.3.7、opt-in）**。`gc --pack --delta`、pack v2、zstd dictionary、chain 1。
+   path hint（同 path 優先）と `gc --compact` の v2 保持は 0.3.9
 6. `index rebase` の mount 対応: **実装済み（0.3.8、未リリース）**。mount head 変更 / 新 mount 配下の staged entry 拒否
 
 **P2: v1.0 前提**

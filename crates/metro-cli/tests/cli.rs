@@ -1395,6 +1395,34 @@ fn gc_pack_delta_writes_a_v2_pack_and_reads_after_prune() {
     assert!(status.status.success(), "{}", stderr(&status));
     let fsck = metro(&dir, &["fsck"]);
     assert!(fsck.status.success(), "{}", stderr(&fsck));
+
+    // A second delta pack exists; `gc --compact` must keep v2 instead of
+    // silently downgrading to v1.
+    fs::write(dir.path().join("other.bin"), &base).unwrap();
+    metro(&dir, &["add", "other.bin"]);
+    metro(&dir, &["commit", "-m", "three"]);
+    let second = metro(&dir, &["gc", "--pack", "--delta", "--json"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+
+    let compact = metro(&dir, &["gc", "--compact", "--json"]);
+    assert!(compact.status.success(), "{}", stderr(&compact));
+    assert!(
+        stdout(&compact).contains("\"delta\":true"),
+        "{}",
+        stdout(&compact)
+    );
+    let packs: Vec<_> = fs::read_dir(dir.path().join(".metro/packs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
+        .collect();
+    assert_eq!(packs.len(), 1, "{packs:?}");
+    let header = fs::read(&packs[0]).unwrap();
+    let version = u32::from_le_bytes(header[9..13].try_into().unwrap());
+    assert_eq!(version, 2, "compact wrote pack v{version}");
+    let fsck = metro(&dir, &["fsck"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
 }
 
 #[test]

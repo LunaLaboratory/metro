@@ -170,6 +170,82 @@ fn delta_pack_v2_roundtrips_and_uses_a_delta() {
 }
 
 #[test]
+fn delta_hints_prefer_the_same_path_version() {
+    let dir = TestDir::new();
+    let store = store(&dir);
+    let mut first = vec![0u8; 64 * 1024];
+    let mut state = 0x0f1e_2d3c_4b5a_6978u64;
+    for byte in &mut first {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        *byte = (state >> 33) as u8;
+    }
+    let mut second = first.clone();
+    for byte in &mut second[2000..2100] {
+        *byte ^= 0x33;
+    }
+    // Same-sized unrelated blobs would otherwise compete for the base slot.
+    let mut decoys = Vec::new();
+    for seed in 0..4u8 {
+        let mut decoy = vec![0u8; 64 * 1024];
+        let mut state = 0x1111_2222_3333_4444u64 + u64::from(seed);
+        for byte in &mut decoy {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            *byte = (state >> 33) as u8;
+        }
+        decoys.push(store.write(&Object::Blob(Blob::new(decoy))).unwrap());
+    }
+    let first_id = store
+        .write(&Object::Blob(Blob::new(first.clone())))
+        .unwrap();
+    let second_id = store
+        .write(&Object::Blob(Blob::new(second.clone())))
+        .unwrap();
+
+    let mut ids = decoys.clone();
+    ids.push(first_id);
+    ids.push(second_id);
+    let source = metro_vrw::pack::LooseSource::new(&store, ids);
+    let mut hints = metro_vrw::pack::DeltaHints::new();
+    hints.insert(first_id, 42);
+    hints.insert(second_id, 42);
+    let written = metro_vrw::pack::write_pack_from_hinted(
+        &store.packs_dir(),
+        &source,
+        metro_vrw::pack::PackWriteOptions {
+            delta: true,
+            ..Default::default()
+        },
+        Some(&hints),
+    )
+    .unwrap();
+
+    let index =
+        PackIndex::decode(&fs::read(&written.index_path).unwrap(), written.pack_bytes).unwrap();
+    let entry = index
+        .entries
+        .iter()
+        .find(|entry| entry.id == second_id)
+        .expect("second version packed");
+    assert!(
+        entry.is_delta(),
+        "same-path version should be stored as a delta"
+    );
+    assert_eq!(
+        entry.base_id, first_id,
+        "delta base must be the same-path version, not a size neighbour"
+    );
+
+    let packs = PackSet::load(store.metro_dir(), LockMode::None).unwrap();
+    let loose = packs.read(second_id).unwrap().expect("packed object");
+    let payload = zstd::stream::decode_all(&loose[metro_format::HEADER_LEN..]).unwrap();
+    assert_eq!(payload, second);
+}
+
+#[test]
 fn roundtrip_through_a_pack() {
     let dir = TestDir::new();
     let store = store(&dir);

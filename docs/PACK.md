@@ -299,6 +299,7 @@ index v2 entry:
 
 - delta は zstd の raw dictionary 圧縮。base の **payload** を辞書にする。
 - chain 深さは 1。base は同一 pack 内の plain record のみ。
+- delta base の選択は **path hint 優先**。`gc` は index と各 line の first-parent 履歴（最大 512 commit）から「同じ path の blob」を集め、同じ path の旧版をまず辞書に試す。見つからなければ直近 4 件のサイズ類似候補にフォールバックする。hint は圧縮率だけに影響し、保存バイト列は変えない。
 - 圧縮後に 5% 以上小さくならなければ plain に戻す。
 - v1 reader は v2 pack を `unsupported pack version` で拒否する。
 - v2 reader は v1 / v2 の両方を読む。idx と pack の版が違う組は無効。
@@ -306,6 +307,6 @@ index v2 entry:
   （最初の実装。payload 直返しは計測後の最適化）。
 - fsck は delta を復元して object hash を検証し、base の存在・非 delta・
   同一 index 内を確認する。
-- `gc --compact` は v2 を読めるが、既定では v1 を書き直す。
+- `gc --compact` は入力の版を引き継ぐ。v2 を含む pack をまとめるときは v2 + delta を再試行し、v1 のみなら v1 を書く。`gc --compact --delta` は v2 を強制、`--no-delta` は v1 を強制する。到達不能 object の掃除で pack を作り直す場合も同じ規則。
 - freeze の扱いは `FORMAT-FREEZE.md`。v1.0 まで freeze しない。
 

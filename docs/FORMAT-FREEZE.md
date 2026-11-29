@@ -49,9 +49,9 @@
 
 ## 4. まだ freeze しない理由
 
-- pack v2 の delta は 0.3.6 で opt-in 実装したばかりで、実運用の計測が足りない
-- delta の base 選択（path hint）と圧縮率の調整が残る
-- `index rebase` mount の形式が未決
+- pack v2 の delta は 0.3.7 で opt-in 実装したばかりで、実運用の計測が足りない
+- delta の base 選択（path hint）は 0.3.9 で入れたが、圧縮率と read CPU の調整が残る
+- `index rebase` mount は 0.3.8 で対応したが、形式の運用実績がまだ短い
 - collaboration / remote の format 判断が残る
 
 ## 5. pack v2 delta（候補）
@@ -59,7 +59,8 @@
 - `gc --pack --delta` でのみ生成する opt-in
 - zstd の raw dictionary 圧縮。base payload を辞書にする
 - delta chain は深さ1。base は同一 pack 内の plain record に限定
-- 既定の `gc --pack` は v1 のまま
+- base 選択は同じ path の旧版を優先（index + first-parent 履歴、最大 512 commit）
+- 既定の `gc --pack` は v1 のまま。`gc --compact` は入力の版を引き継ぐ
 - v1 reader は v2 pack を `unsupported pack version` で拒否する
 - v2 reader は v1 / v2 の両方を読む
 - 詳細は `PACK.md` §9

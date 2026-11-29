@@ -120,6 +120,45 @@ impl PackSource for LooseSource<'_> {
     }
 }
 
+/// "Same path across versions" keys for delta base selection.
+///
+/// The key is opaque to this module: callers derive it from the path a blob
+/// was committed at (for example `blake3(path)[..8]`). Two blobs with the same
+/// key are versions of the same file, so the writer prefers them as a delta
+/// pair before falling back to the recent-candidate heuristic.
+///
+/// Hints are advisory only. Missing or wrong keys change the compression
+/// ratio, never the bytes that are stored.
+#[derive(Clone, Debug, Default)]
+pub struct DeltaHints {
+    keys: std::collections::HashMap<ObjectId, u64>,
+}
+
+impl DeltaHints {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the path key for `id`. The first key wins: hints are collected
+    /// from newest to oldest, and the latest path a blob was seen at is the
+    /// most useful one.
+    pub fn insert(&mut self, id: ObjectId, key: u64) {
+        self.keys.entry(id).or_insert(key);
+    }
+
+    pub fn key(&self, id: ObjectId) -> Option<u64> {
+        self.keys.get(&id).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
 /// A `PackSource` over the objects already stored in a `PackSet`.
 pub struct PackSetSource<'a> {
     packs: &'a PackSet,
@@ -201,6 +240,19 @@ pub fn write_pack_from(
     source: &(dyn PackSource + Sync),
     options: PackWriteOptions,
 ) -> Result<WrittenPack, StorageError> {
+    write_pack_from_hinted(packs_dir, source, options, None)
+}
+
+/// [`write_pack_from`] with advisory delta hints (see [`DeltaHints`]).
+///
+/// Without `options.delta` the hints are ignored and the pack is v1, identical
+/// to `write_pack_from`.
+pub fn write_pack_from_hinted(
+    packs_dir: &Path,
+    source: &(dyn PackSource + Sync),
+    options: PackWriteOptions,
+    hints: Option<&DeltaHints>,
+) -> Result<WrittenPack, StorageError> {
     let mut ids = source.ids();
     ids.sort_unstable();
     ids.dedup();
@@ -214,7 +266,7 @@ pub fn write_pack_from(
     fs::create_dir_all(&tmp_dir)?;
     let nonce = PACK_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = tmp_dir.join(format!("{}-{nonce}.pack.tmp", std::process::id()));
-    let built = build_pack_file(&temp, &ids, source, options);
+    let built = build_pack_file(&temp, &ids, source, options, hints);
     let (entries, checksum, pack_bytes) = match built {
         Ok(value) => value,
         Err(error) => {
@@ -318,6 +370,7 @@ fn build_pack_file(
     ids: &[ObjectId],
     source: &(dyn PackSource + Sync),
     options: PackWriteOptions,
+    hints: Option<&DeltaHints>,
 ) -> Result<(Vec<PackEntry>, [u8; CHECKSUM_LEN], u64), StorageError> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut hasher = blake3::Hasher::new();
@@ -344,13 +397,15 @@ fn build_pack_file(
             let mut flags = 0u8;
             let mut base_id = ObjectId::ZERO;
             let mut candidate_payload = None;
+            let path_key = hints.and_then(|hints| hints.key(*id));
             let record = if options.delta {
                 let mut payload = None;
                 let mut delta = None;
                 if header.object_type == ObjectType::Blob && header.payload_len >= MIN_DELTA_PAYLOAD
                 {
                     let decoded = decode_payload(&bytes, header.payload_len)?;
-                    if let Some((base, compressed)) = choose_delta(&candidates, &decoded) {
+                    if let Some((base, compressed)) = choose_delta(&candidates, &decoded, path_key)
+                    {
                         let save_limit = bytes.len() - bytes.len() * DELTA_SAVING_PERCENT / 100;
                         if compressed.len() + DELTA_FIXED_LEN < save_limit {
                             base_id = base;
@@ -395,7 +450,13 @@ fn build_pack_file(
             });
             offset += u64::from(stored_len);
             if let Some(payload) = candidate_payload {
-                add_candidate(*id, payload, &mut candidates, &mut candidate_bytes);
+                add_candidate(
+                    *id,
+                    payload,
+                    path_key,
+                    &mut candidates,
+                    &mut candidate_bytes,
+                );
             }
         }
         start = end;
@@ -412,12 +473,19 @@ const MAX_DICT_CANDIDATES: usize = 64;
 const MAX_DICT_BYTES: usize = 64 * 1024 * 1024;
 const DELTA_LEVEL: i32 = 3;
 const DELTA_SAVING_PERCENT: usize = 5;
+/// Same-path candidates tested before the size heuristic.
+const MAX_PATH_CANDIDATES: usize = 4;
+/// Recent candidates tested when no path hint matches.
+const MAX_SIZE_CANDIDATES: usize = 4;
 /// `kind + base_id + type + version + payload_len + delta_len`.
 const DELTA_FIXED_LEN: usize = 43;
 
 struct DeltaCandidate {
     id: ObjectId,
     payload: Vec<u8>,
+    /// See [`DeltaHints`]: candidates with the same key are versions of the
+    /// same path and are tried first.
+    path_key: Option<u64>,
 }
 
 fn decode_payload(bytes: &[u8], payload_len: u32) -> Result<Vec<u8>, StorageError> {
@@ -429,39 +497,81 @@ fn decode_payload(bytes: &[u8], payload_len: u32) -> Result<Vec<u8>, StorageErro
     Ok(payload)
 }
 
-fn choose_delta(candidates: &[DeltaCandidate], payload: &[u8]) -> Option<(ObjectId, Vec<u8>)> {
+/// Prefer a same-path candidate (previous version of this file), then fall
+/// back to the most recent candidates of a similar size.
+fn choose_delta(
+    candidates: &[DeltaCandidate],
+    payload: &[u8],
+    path_key: Option<u64>,
+) -> Option<(ObjectId, Vec<u8>)> {
+    if let Some(key) = path_key {
+        let mut best: Option<(ObjectId, Vec<u8>)> = None;
+        let mut tested = 0;
+        for candidate in candidates.iter().rev() {
+            if candidate.path_key != Some(key) {
+                continue;
+            }
+            if !size_compatible(candidate.payload.len(), payload.len()) {
+                continue;
+            }
+            if let Some(compressed) = try_compress(&candidate.payload, payload) {
+                if best
+                    .as_ref()
+                    .map(|(_, bytes)| compressed.len() < bytes.len())
+                    .unwrap_or(true)
+                {
+                    best = Some((candidate.id, compressed));
+                }
+            }
+            tested += 1;
+            if tested >= MAX_PATH_CANDIDATES {
+                break;
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
     let mut best: Option<(ObjectId, Vec<u8>)> = None;
     let mut tested = 0;
     for candidate in candidates.iter().rev() {
-        let base_len = candidate.payload.len();
-        if base_len == 0 {
+        if !size_compatible(candidate.payload.len(), payload.len()) {
             continue;
         }
-        let ratio = base_len as f64 / payload.len().max(1) as f64;
-        if !(0.5..=2.0).contains(&ratio) {
-            continue;
-        }
-        let mut compressor =
-            zstd::bulk::Compressor::with_dictionary(DELTA_LEVEL, &candidate.payload).ok()?;
-        let compressed = compressor.compress(payload).ok()?;
-        if best
-            .as_ref()
-            .map(|(_, bytes)| compressed.len() < bytes.len())
-            .unwrap_or(true)
-        {
-            best = Some((candidate.id, compressed));
+        if let Some(compressed) = try_compress(&candidate.payload, payload) {
+            if best
+                .as_ref()
+                .map(|(_, bytes)| compressed.len() < bytes.len())
+                .unwrap_or(true)
+            {
+                best = Some((candidate.id, compressed));
+            }
         }
         tested += 1;
-        if tested >= 4 {
+        if tested >= MAX_SIZE_CANDIDATES {
             break;
         }
     }
     best
 }
 
+fn size_compatible(base_len: usize, payload_len: usize) -> bool {
+    if base_len == 0 {
+        return false;
+    }
+    let ratio = base_len as f64 / payload_len.max(1) as f64;
+    (0.5..=2.0).contains(&ratio)
+}
+
+fn try_compress(base: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    let mut compressor = zstd::bulk::Compressor::with_dictionary(DELTA_LEVEL, base).ok()?;
+    compressor.compress(payload).ok()
+}
+
 fn add_candidate(
     id: ObjectId,
     payload: Vec<u8>,
+    path_key: Option<u64>,
     candidates: &mut Vec<DeltaCandidate>,
     candidate_bytes: &mut usize,
 ) {
@@ -475,7 +585,11 @@ fn add_candidate(
         *candidate_bytes -= candidates.remove(0).payload.len();
     }
     *candidate_bytes += payload.len();
-    candidates.push(DeltaCandidate { id, payload });
+    candidates.push(DeltaCandidate {
+        id,
+        payload,
+        path_key,
+    });
 }
 
 /// End index of the next batch: bounded by object count and estimated bytes.

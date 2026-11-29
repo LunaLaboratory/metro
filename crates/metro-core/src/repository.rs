@@ -189,7 +189,30 @@ pub struct CompactReport {
     pub pack_bytes: u64,
     pub index_bytes: u64,
     pub bytes_before: u64,
+    /// The rewritten pack is v2 with deltas enabled.
+    pub delta: bool,
     pub dry_run: bool,
+}
+
+/// How `gc` writes packs: v1, v2 with deltas, or "keep what the input used".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaMode {
+    /// Write v1 and never use deltas.
+    Off,
+    /// Write v2 and try deltas only when the input already used v2.
+    Preserve,
+    /// Write v2 and try deltas.
+    On,
+}
+
+impl DeltaMode {
+    fn resolve(self, input_uses_delta: bool) -> bool {
+        match self {
+            DeltaMode::Off => false,
+            DeltaMode::Preserve => input_uses_delta,
+            DeltaMode::On => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +289,15 @@ fn rebase_key(entry: &IndexEntry) -> RebaseKey {
         mode: entry.mode,
         id: entry.blob_id,
     }
+}
+
+/// Stable 64-bit key for a path, used only for delta base hints
+/// (`metro_vrw::pack::DeltaHints`). Not part of any on-disk format.
+fn delta_path_key(path: &str) -> u64 {
+    let digest = blake3::hash(path.as_bytes());
+    let mut key = [0u8; 8];
+    key.copy_from_slice(&digest.as_bytes()[..8]);
+    u64::from_le_bytes(key)
 }
 
 #[derive(Debug)]
@@ -4409,6 +4441,22 @@ impl Repository {
         // reachable subset. Never touch packs when nothing packed is
         // unreachable.
         if !packed_unreachable.is_empty() {
+            // Delta hints read commits and trees through the store, so they
+            // must be collected before the exclusive pack lock is taken.
+            self.store.drop_packs();
+            let (expected, delta, hints) = {
+                let (packed_ids, uses_delta) = self.store.pack_inventory()?;
+                let expected: Vec<ObjectId> = packed_ids
+                    .into_iter()
+                    .filter(|id| reachable.contains(id))
+                    .collect();
+                let hints = if uses_delta && !expected.is_empty() {
+                    Some(self.delta_path_hints(&expected)?)
+                } else {
+                    None
+                };
+                (expected, uses_delta, hints)
+            };
             self.store.drop_packs();
             let _maintenance = self.store.lock_packs_exclusive(self.lock_timeout)?;
             let packs = self.store.load_packs_unlocked()?;
@@ -4419,22 +4467,23 @@ impl Repository {
                 )));
             }
             let old_files = packs.pack_files();
-            let expected: Vec<ObjectId> = packs.ids().filter(|id| reachable.contains(id)).collect();
             let mut new_pack: Option<PathBuf> = None;
             if !expected.is_empty() {
                 let written = {
                     let source = metro_vrw::pack::PackSetSource::from_ids(&packs, expected.clone());
-                    metro_vrw::pack::write_pack_from(
+                    metro_vrw::pack::write_pack_from_hinted(
                         &self.store.packs_dir(),
                         &source,
                         metro_vrw::pack::PackWriteOptions {
                             workers: self.pack_workers(),
+                            delta,
                             // Re-read every entry after publishing: the new pack
                             // must be provably readable before anything is
                             // retired.
                             verify_entries: true,
                             ..Default::default()
                         },
+                        hints.as_ref(),
                     )?
                 };
                 if written.objects != expected.len() {
@@ -4508,6 +4557,65 @@ impl Repository {
         Ok(report)
     }
 
+    /// Path keys for delta base selection: blobs committed at the same path
+    /// share a key, so the writer pairs successive versions of one file
+    /// instead of guessing from sizes alone.
+    ///
+    /// Sources, newest first: the current index (covers staged blobs), then
+    /// the first-parent history of every line. The walk stops as soon as every
+    /// wanted blob has a key, and is capped per line so `gc --pack --delta`
+    /// stays bounded on long histories. Hints only affect compression ratios.
+    fn delta_path_hints(
+        &self,
+        wanted: &[ObjectId],
+    ) -> Result<metro_vrw::pack::DeltaHints, CoreError> {
+        const DELTA_HINT_COMMITS: usize = 512;
+        let mut hints = metro_vrw::pack::DeltaHints::new();
+        let mut remaining: BTreeSet<ObjectId> = wanted.iter().copied().collect();
+        if remaining.is_empty() {
+            return Ok(hints);
+        }
+        if let Ok(index) = self.read_index() {
+            for entry in index.entries() {
+                if remaining.remove(&entry.blob_id) {
+                    hints.insert(entry.blob_id, delta_path_key(&entry.path));
+                }
+            }
+        }
+        if remaining.is_empty() {
+            return Ok(hints);
+        }
+        for meta in self.list_lines()? {
+            let Ok(line) = LineId::from_hex(&meta.id) else {
+                continue;
+            };
+            let Ok(mut cursor) = self.line_head(line) else {
+                continue;
+            };
+            for _ in 0..DELTA_HINT_COMMITS {
+                if cursor.is_zero() || remaining.is_empty() {
+                    break;
+                }
+                let Ok(commit) = self.read_commit(cursor) else {
+                    break;
+                };
+                let Ok(entries) = self.flatten_tree(commit.tree()) else {
+                    break;
+                };
+                for entry in entries {
+                    if remaining.remove(&entry.blob_id) {
+                        hints.insert(entry.blob_id, delta_path_key(&entry.path));
+                    }
+                }
+                cursor = commit.parents().first().copied().unwrap_or(ObjectId::ZERO);
+            }
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        Ok(hints)
+    }
+
     /// Pack every loose object into one pack (D14, `gc --pack`).
     ///
     /// Loose objects are kept: reads still prefer them, and deletion is a later
@@ -4543,8 +4651,13 @@ impl Repository {
             });
         }
         let store = &self.store;
-        let source = metro_vrw::pack::LooseSource::new(store, ids);
-        let written = metro_vrw::pack::write_pack_from(
+        let source = metro_vrw::pack::LooseSource::new(store, ids.clone());
+        let hints = if delta {
+            Some(self.delta_path_hints(&ids)?)
+        } else {
+            None
+        };
+        let written = metro_vrw::pack::write_pack_from_hinted(
             &self.store.packs_dir(),
             &source,
             metro_vrw::pack::PackWriteOptions {
@@ -4552,6 +4665,7 @@ impl Repository {
                 delta,
                 ..Default::default()
             },
+            hints.as_ref(),
         )?;
         self.store.reload_packs()?;
         let _ =
@@ -4589,9 +4703,35 @@ impl Repository {
     ///
     /// A crash between (3) and (4) leaves duplicate packs, which reads dedupe;
     /// running it again finishes the retirement. Idempotent.
+    ///
+    /// The rewritten pack keeps v2 deltas when any input pack used them, so a
+    /// `gc --pack --delta` user does not lose the format on the next compact.
     pub fn compact_packs(&self, dry_run: bool) -> Result<CompactReport, CoreError> {
+        self.compact_packs_with_delta(dry_run, DeltaMode::Preserve)
+    }
+
+    /// [`compact_packs`](Self::compact_packs) with an explicit delta mode:
+    /// `gc --compact --delta` (force v2) or `gc --compact --no-delta` (force
+    /// v1).
+    pub fn compact_packs_with_delta(
+        &self,
+        dry_run: bool,
+        delta: DeltaMode,
+    ) -> Result<CompactReport, CoreError> {
         let _repo = self.repo_lock()?;
         let _locks = self.lock_all_lines()?;
+        self.store.drop_packs();
+        // Collect the input ids and delta hints with the shared pack lock, and
+        // release it before taking the exclusive one. Hint collection reads
+        // commits and trees through the store; doing that while holding the
+        // exclusive pack lock would block on its own pack lock.
+        let (input_ids, input_uses_delta) = self.store.pack_inventory()?;
+        let delta = delta.resolve(input_uses_delta);
+        let hints = if delta && !dry_run && !input_ids.is_empty() {
+            Some(self.delta_path_hints(&input_ids)?)
+        } else {
+            None
+        };
         self.store.drop_packs();
         let _maintenance = self.store.lock_packs_exclusive(self.lock_timeout)?;
         let packs = self.store.load_packs_unlocked()?;
@@ -4610,6 +4750,7 @@ impl Repository {
             pack_bytes: 0,
             index_bytes: 0,
             bytes_before,
+            delta,
             dry_run,
         };
         // Refuse to compact anything that does not verify: a corrupt pack must
@@ -4633,13 +4774,15 @@ impl Repository {
 
         let old_files = packs.pack_files();
         let source = metro_vrw::pack::PackSetSource::new(&packs);
-        let written = metro_vrw::pack::write_pack_from(
+        let written = metro_vrw::pack::write_pack_from_hinted(
             &self.store.packs_dir(),
             &source,
             metro_vrw::pack::PackWriteOptions {
                 workers: self.pack_workers(),
+                delta,
                 ..Default::default()
             },
+            hints.as_ref(),
         )?;
 
         // Retire the old packs, except the one we just (re)published.
@@ -6991,6 +7134,90 @@ mod tests {
         let again = repo.compact_packs(false).unwrap();
         assert_eq!(again.old_packs, 1);
         assert_eq!(again.retired, 0);
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    /// Decode the only index under `packs/` (test helper for compact tests).
+    fn sole_pack_index(packs_dir: &Path) -> metro_storage::pack::PackIndex {
+        let mut index_paths: Vec<PathBuf> = fs::read_dir(packs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .collect();
+        assert_eq!(index_paths.len(), 1, "{index_paths:?}");
+        let index_path = index_paths.remove(0);
+        let pack_len = fs::metadata(index_path.with_extension("pack"))
+            .unwrap()
+            .len();
+        metro_storage::pack::PackIndex::decode(&fs::read(&index_path).unwrap(), pack_len).unwrap()
+    }
+
+    #[test]
+    fn compact_packs_preserves_v2_deltas() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        let mut base = vec![0u8; 64 * 1024];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in &mut base {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            *byte = (state >> 33) as u8;
+        }
+        fs::write(dir.0.join("a.bin"), &base).unwrap();
+        commit_files(&repo, "first");
+        repo.pack_all_with_delta(false, true).unwrap();
+
+        let mut changed = base.clone();
+        for byte in &mut changed[1000..1100] {
+            *byte ^= 0x5a;
+        }
+        fs::write(dir.0.join("a.bin"), &changed).unwrap();
+        repo.stage_file("a.bin").unwrap();
+        repo.commit("second").unwrap();
+        repo.pack_all_with_delta(false, true).unwrap();
+        assert_eq!(repo.store().pack_summary().unwrap().0, 2);
+
+        // Preserve: a v2 input must not be silently downgraded to v1.
+        let report = repo.compact_packs(false).unwrap();
+        assert!(report.delta);
+        assert_eq!(report.old_packs, 2);
+        assert_eq!(repo.store().pack_summary().unwrap().0, 1);
+        let index = sole_pack_index(&repo.store().packs_dir());
+        assert_eq!(index.version, metro_storage::pack::INDEX_VERSION_V2);
+        assert!(
+            index.entries.iter().any(|entry| entry.is_delta()),
+            "compact dropped every delta"
+        );
+        assert!(repo.fsck().unwrap().ok());
+        assert_eq!(
+            fs::read(dir.0.join("a.bin")).unwrap(),
+            changed,
+            "compaction must not change the worktree"
+        );
+    }
+
+    #[test]
+    fn compact_packs_with_delta_off_writes_v1() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.pack_all_with_delta(false, true).unwrap();
+        write(&dir, "b.txt", "two\n");
+        repo.stage_file("b.txt").unwrap();
+        repo.commit("second").unwrap();
+        repo.pack_all_with_delta(false, true).unwrap();
+        assert_eq!(repo.store().pack_summary().unwrap().0, 2);
+
+        let report = repo
+            .compact_packs_with_delta(false, DeltaMode::Off)
+            .unwrap();
+        assert!(!report.delta);
+        let index = sole_pack_index(&repo.store().packs_dir());
+        assert_eq!(index.version, metro_storage::pack::INDEX_VERSION_V1);
+        assert!(index.entries.iter().all(|entry| !entry.is_delta()));
         assert!(repo.fsck().unwrap().ok());
     }
 

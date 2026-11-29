@@ -19,7 +19,9 @@
 | `gc --dry-run` / `gc` | 到達不能な **loose** object の一覧・削除。packed は対象外（削除しても `NotFound` を無視するだけ） |
 | `gc --pack` | loose → pack。loose は残す |
 | `gc --prune-packed` | pack に正常に格納済みの loose 重複を削除。到達性は見ない |
-| `gc --compact` | 複数 pack を 1 つに統合。到達性は見ない |
+| `gc --compact` | 重複 pack を 1 つに統合。到達性は見ない。既定で入力の版を引き継ぐ（v2 入力は v2 + delta で再書き込み） |
+
+- `gc --compact --delta` は v1 入力でも v2 を書き、`--no-delta` は v2 入力でも v1 を書く。`gc --pack` の既定は v1（`--delta` で v2）。到達不能 object の掃除で pack を作り直すときも入力の版を引き継ぐ。
 
 `gc` と `gc --prune-packed` の分離は維持する（前者は到達性、後者は重複除去）。
 

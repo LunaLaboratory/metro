@@ -428,6 +428,14 @@ impl ObjectStore {
         self.with_packs(|packs| packs.contains(id))
     }
 
+    /// Every packed object id and whether any pack uses the v2 (delta) layout.
+    ///
+    /// Loads the pack set with the shared lock, like any read. Callers that
+    /// later take the exclusive pack lock must `drop_packs()` first.
+    pub fn pack_inventory(&self) -> Result<(Vec<ObjectId>, bool), StorageError> {
+        self.with_packs(|packs| (packs.ids().collect(), packs.uses_delta()))
+    }
+
     /// Verify raw stored bytes (header + compressed payload) against `id`.
     /// Used before committing bytes to an immutable pack.
     pub fn verify_stored(&self, id: ObjectId, bytes: &[u8]) -> Result<Object, StorageError> {

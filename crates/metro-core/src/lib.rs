@@ -72,9 +72,9 @@ pub use pin::{PinEntry, PinStore};
 pub use reachability::{Reachability, ReachabilityError, Root, RootKind, Roots};
 pub use refs::Ref;
 pub use repository::{
-    AddReport, ChangeKind, CommitSummary, CorruptPruneReport, GcReport, IndexRebaseOptions,
-    IndexRebaseReport, IndexRebaseStrategy, LogEntry, MergeOutcome, MergeReport, MergeState,
-    Repository, Status, StatusEntry,
+    AddReport, ChangeKind, CommitSummary, CorruptPruneReport, DeltaMode, GcReport,
+    IndexRebaseOptions, IndexRebaseReport, IndexRebaseStrategy, LogEntry, MergeOutcome,
+    MergeReport, MergeState, Repository, Status, StatusEntry,
 };
 pub use sideline::{PackMeta, SidelineEntry, Sidelines};
 pub use signing::{CommitVerification, GeneratedKey, KeyRecord, KeyStore};

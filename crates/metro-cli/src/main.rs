@@ -18,10 +18,10 @@ use metro_core::addon_index::{
 use metro_core::official::{official_allowlist, official_keys, verify_official, OfficialStatus};
 use metro_core::remote::{self, RemoteTarget, Remotes};
 use metro_core::{
-    unified_diff, AddonCache, CacheMetadata, CachedAddonView, ChangeKind, CoreError, DeviceConfig,
-    DiffOutput, Durability, FsckReport, IndexEntry, IndexRebaseOptions, IndexRebaseStrategy,
-    InstallOptions, InstallOutcome, InstalledPackageRecord, KeyRecord, LineMeta, LogEntry,
-    MergeOutcome, PackageVerification, Repository, Status, StatusEntry,
+    unified_diff, AddonCache, CacheMetadata, CachedAddonView, ChangeKind, CoreError, DeltaMode,
+    DeviceConfig, DiffOutput, Durability, FsckReport, IndexEntry, IndexRebaseOptions,
+    IndexRebaseStrategy, InstallOptions, InstallOutcome, InstalledPackageRecord, KeyRecord,
+    LineMeta, LogEntry, MergeOutcome, PackageVerification, Repository, Status, StatusEntry,
 };
 use metro_domain::{Commit, LineId, Object, ObjectId};
 
@@ -81,7 +81,7 @@ commands:
   close <name|id>
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
-  gc [--dry-run] [--pack [--delta] | --prune-packed | --compact]
+    gc [--dry-run] [--pack | --prune-packed | --compact] [--delta | --no-delta]
   merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
   view set|add <name> <path>... | view list | view show <name>
   view apply <name> | view clear | view delete <name>
@@ -1014,7 +1014,7 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut pack = false;
     let mut prune_packed = false;
     let mut compact = false;
-    let mut delta = false;
+    let mut delta: Option<bool> = None;
     let mut json = global.json;
     for arg in args {
         match arg.as_str() {
@@ -1022,13 +1022,19 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "--pack" => pack = true,
             "--prune-packed" => prune_packed = true,
             "--compact" => compact = true,
-            "--delta" => delta = true,
+            "--delta" => delta = Some(true),
+            "--no-delta" => delta = Some(false),
             "--json" => json = true,
             other => return Err(usage(format!("unknown gc option: {other}"))),
         }
     }
-    if delta && !pack {
-        return Err(usage("--delta requires --pack"));
+    if delta.is_some() && !pack && !compact {
+        return Err(usage("--delta requires --pack or --compact"));
+    }
+    if delta == Some(true) && prune_packed {
+        return Err(usage(
+            "--prune-packed does not write a pack; --delta is unused",
+        ));
     }
     if usize::from(pack) + usize::from(prune_packed) + usize::from(compact) > 1 {
         return Err(usage(
@@ -1037,10 +1043,15 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let repo = global.open()?;
     if compact {
-        let report = repo.compact_packs(dry_run)?;
+        let mode = match delta {
+            Some(true) => DeltaMode::On,
+            Some(false) => DeltaMode::Off,
+            None => DeltaMode::Preserve,
+        };
+        let report = repo.compact_packs_with_delta(dry_run, mode)?;
         if json {
             println!(
-                "{{\"compact\":{{\"old_packs\":{},\"objects_before\":{},\"objects_after\":{},\"removed_duplicates\":{},\"retired\":{},\"pack_id\":{},\"pack_bytes\":{},\"index_bytes\":{},\"bytes_before\":{},\"dry_run\":{}}}}}",
+                "{{\"compact\":{{\"old_packs\":{},\"objects_before\":{},\"objects_after\":{},\"removed_duplicates\":{},\"retired\":{},\"pack_id\":{},\"pack_bytes\":{},\"index_bytes\":{},\"bytes_before\":{},\"delta\":{},\"dry_run\":{}}}}}",
                 report.old_packs,
                 report.objects_before,
                 report.objects_after,
@@ -1050,6 +1061,7 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 report.pack_bytes,
                 report.index_bytes,
                 report.bytes_before,
+                report.delta,
                 dry_run
             );
         } else if report.old_packs < 2 {
@@ -1123,7 +1135,7 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
         return Ok(EXIT_OK);
     }
     if pack {
-        let report = repo.pack_all_with_delta(dry_run, delta)?;
+        let report = repo.pack_all_with_delta(dry_run, delta.unwrap_or(false))?;
         if json {
             println!(
                 "{{\"pack\":{{\"loose_objects\":{},\"packed_objects\":{},\"pack_id\":{},\"pack_bytes\":{},\"index_bytes\":{},\"dry_run\":{},\"delta\":{}}}}}",

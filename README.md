@@ -4,7 +4,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 ## 状態
 
-**v0.3.8**（2026-11-29）。v0.1 の最小核から v0.3 の collaboration / addon / remote / delta pack まで実装済みです。
+**v0.3.9**（2026-11-29）。v0.1 の最小核から v0.3 の collaboration / addon / remote / delta pack まで実装済みです。
 
 サポート対象は **Windows 11 NTFS** と **WSL2 Ubuntu x86_64（ext4）** です。ARM64 はリリース前の cross-check と RPI4 実機 smoke のみ対象です（`docs/DECISIONS.md` D27 / `docs/RELEASE.md`）。
 
@@ -20,7 +20,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 - `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
 - `addon/` / `package/`: addon / package の設計メモ（daemon は v0.4）
 - `sdk/`: `@neko-makura/metro-addon-sdk` 0.3.0（TypeScript、Timetable v0.1 / MetroAPI v1・v2 クライアント）
-- `release/metro/v0.3.8/`: 配布用 `v0-3-8.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
+- `release/metro/v0.3.9/`: 配布用 `v0-3-9.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
 
 ## ドキュメント
 
@@ -57,7 +57,7 @@ v0.1 の規範:
 - `docs/REMOTE.md`: remote プロトコル v1（SSH / fetch / push / pull / clone、D12）
 - `docs/CI.md`: CI/CD（local runner / PR CI / nightly benchmark）
 - `docs/RELEASE.md`: リリース手順（ARM64 cross-check / RPI4 smoke / SDK publish、D27-D29）
-- `docs/V0.3-RELEASE.md`: v0.3（0.3.0〜0.3.8）のリリースノート・成果物・checksum・既知の制限
+- `docs/V0.3-RELEASE.md`: v0.3（0.3.0〜0.3.9）のリリースノート・成果物・checksum・既知の制限
 - `docs/VIEW.md`: sparse view / pinned の仕様（D22）
 - `docs/PACKAGE.md`: package / addon の仕様（D23 決定済み、P1-P4 実装済み）
 - `docs/VRW.md`: VRW / unsafe / addon capability / official native の仕様（D30–D33、V3 実装中）
@@ -110,14 +110,13 @@ v0.1 の規範:
 - ignore: `.gitignore` / `.metroignore`（各ディレクトリ、`add --force`、`status` は ignored untracked を非表示）
 - symlink: 保存しない。`add` は警告して skip。Windows の case-only rename は `add -A` で commit 可能
 - index: v2（`base_head` / `base_assumed`）、`metro index migrate`、`metro index rebase`
-- pack: v1 既定 / v2 delta（`gc --pack --delta`、zstd dictionary、chain 1）
+- pack: v1 既定 / v2 delta（`gc --pack --delta`、zstd dictionary、chain 1、同じ path の旧版を base に優先）。`gc --compact` は入力の版を引き継ぐ
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0
 
 v0.3 に含めない（v0.4 以降）:
 
 - addon daemon / 自動実行（D25）
 - `metro-sync`
-- pack の delta 圧縮（M-6）
 - addon index の公開運用（未決 4 件）とユーザー global ignore
 
 ## 使い方
@@ -136,7 +135,7 @@ metro checkout [--force] <rev>
 metro reset --soft|--mixed|--hard <rev>
 metro fsck [--rebuild-index] [--prune-temp] [--orphans]
 metro recover
-metro gc [--dry-run] [--pack | --prune-packed | --compact]
+metro gc [--dry-run] [--pack | --prune-packed | --compact] [--delta | --no-delta]
 metro tag [<name>] [<rev>] | metro tag -d <name>
 metro line add <name> [--from <rev>] | metro line list | metro line show <name>
 metro change <name|id> | metro end <name|id> [--reason <text>]
@@ -152,6 +151,7 @@ metro migrate [--check]
 
 - pack 化の典型的な流れ: `metro gc --pack` → `metro gc --prune-packed`（以後の読み込みは pack から）。
 - pack は増分で溜まるため、必要に応じて `metro gc --compact` で 1 つにまとめる。
+  v2 delta pack をまとめるときは v2 + delta を再試行する（`--no-delta` で v1 に落とせる）。
 - `metro recover --list` / `--to <commit>` と `metro fsck --prune-corrupt` で、壊れた HEAD と到達不能な破損 object を復旧できる。
 - `metro index rebase` は外部 push で index の base がずれたとき、staged を保ったまま載せ替える。
   conflict は `--ours` / `--theirs`、v1 index の base は `--from <commit>`、破棄は `--discard-staged`。
@@ -172,7 +172,7 @@ cargo run --release -p metro-fuzz -- 1000000
 ```
 
 WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + deny/audit を実行する。
-リリース手順は `docs/RELEASE.md`、v0.3.8 の成果物は `docs/V0.3-RELEASE.md`。
+リリース手順は `docs/RELEASE.md`、v0.3.9 の成果物は `docs/V0.3-RELEASE.md`。
 
 ## セキュリティと暗号化
 
@@ -195,13 +195,14 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
 
 ## リリース
 
-- 現在: **v0.3.8**（2026-11-29）。`metro --version` は `metro 0.3.8`。
-- 配布物: `release/metro/v0.3.8/v0-3-8.tar.gz`
+- 現在: **v0.3.9**（2026-11-29）。`metro --version` は `metro 0.3.9`。
+- 配布物: `release/metro/v0.3.9/v0-3-9.tar.gz`
   （`windows-x86_64/metro.exe` / `linux-x86_64/metro` / `linux-aarch64/metro`）。
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
-  0.3.8 で `index rebase` の mount 対応（head 変更 / 新 mount 配下の staged entry 拒否）を追加した。
+  0.3.9 で delta pack の path hint（同じ path の旧版を base に優先）と
+  `gc --compact` の v2 保持（`--delta` / `--no-delta`）を追加した。
 - checksum と公開手順: `docs/V0.3-RELEASE.md` / `docs/OFFICIAL-SITE.md` §12。
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0（npm 公開済み）。
-- ARM64 / RPi4 の release gate は 2026-11-27 に green。0.3.8 の aarch64 は Zig cross-build で、
+- ARM64 / RPi4 の release gate は 2026-11-27 に green。0.3.9 の aarch64 は Zig cross-build で、
   2026-11-29 に公開 tar を RPi4（<rpi-host>）で smoke 済み。
-- 0.3.8 は公式サイトに公開済み（2026-11-29、index `latest` 0.3.8）。
+- 0.3.9 は公式サイトに公開済み（2026-11-29、index `latest` 0.3.9）。

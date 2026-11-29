@@ -428,9 +428,10 @@
   - 既定の `gc --pack` は v1 のまま。v2 reader は v1/v2 の両方を読む。
   - v1 reader は v2 を拒否する（誤読しない）。
   - 圧縮率が 5% 未満なら plain に戻す。
-  - `gc --compact` は v2 を読めるが、既定では v1 を書く。
+  - `gc --compact` は入力の版を引き継ぐ（v2 入力なら v2 + delta を再試行、v1 のみなら v1）。`--delta` / `--no-delta` で明示できる。
 - 背景: M-6。delta は format freeze 前に判断する必要があった。
-- 未決: base 選択の path hint、実運用の圧縮率・read CPU、v2 を default にするか。
+- base 選択: 0.3.9 で path hint を実装。index と各 line の first-parent 履歴（最大 512 commit）から同じ path の旧版を優先し、なければ直近候補に戻す。
+- 未決: 実運用の圧縮率・read CPU、v2 を default にするか。
 - 詳細: `PACK.md` §13、`FORMAT-FREEZE.md`。freeze は A7 のとおり v1.0。
 
 ### D13. add の fsync バッチ化 / durability mode（決定済み 2026-11-10）
