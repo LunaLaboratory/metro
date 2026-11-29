@@ -2469,3 +2469,72 @@ fn commit_amend_refuses_an_unborn_head() {
         stderr(&output)
     );
 }
+
+#[test]
+fn diff_hides_untracked_and_ignored_files_by_default() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    fs::write(dir.path().join("tracked.txt"), b"one\n").unwrap();
+    assert!(metro(&dir, &["add", "."]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "first"]).status.success());
+
+    fs::write(dir.path().join(".gitignore"), b"*.log\n").unwrap();
+    fs::write(dir.path().join("debug.log"), b"ignored\n").unwrap();
+    fs::write(dir.path().join("new.txt"), b"new\n").unwrap();
+    fs::write(dir.path().join("tracked.txt"), b"two\n").unwrap();
+
+    let output = metro(&dir, &["diff"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("-one"), "{text}");
+    assert!(text.contains("+two"), "{text}");
+    assert!(!text.contains("new.txt"), "{text}");
+    assert!(!text.contains("debug.log"), "{text}");
+
+    let output = metro(&dir, &["diff", "--all"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("-one"), "{text}");
+    assert!(text.contains("worktree/new.txt"), "{text}");
+    assert!(text.contains("worktree/debug.log"), "{text}");
+    assert!(text.contains("+new"), "{text}");
+    assert!(text.contains("+ignored"), "{text}");
+}
+
+#[test]
+fn checkout_prints_head_hint_but_json_does_not() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    assert!(metro(&dir, &["add", "."]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "first"]).status.success());
+    fs::write(dir.path().join("a.txt"), b"two\n").unwrap();
+    assert!(metro(&dir, &["add", "."]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "second"]).status.success());
+
+    let output = metro(&dir, &["log", "--oneline"]);
+    let first = stdout(&output)
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let output = metro(&dir, &["checkout", &first]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("note: HEAD is unchanged"), "{text}");
+    assert!(text.contains("metro checkout HEAD"), "{text}");
+
+    // Checkout updates the index, so returning to HEAD needs --force here.
+    let output = metro(&dir, &["checkout", "--force", "HEAD"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let output = metro(&dir, &["--json", "checkout", &first]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("\"checkout\""), "{text}");
+    assert!(!text.contains("note:"), "{text}");
+}
