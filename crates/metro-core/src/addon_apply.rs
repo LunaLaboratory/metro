@@ -1353,6 +1353,7 @@ fn apply_changes(
                                 false,
                                 None,
                                 &[],
+                                false,
                                 |tx, commit_id, next_index| {
                                     let digest = next_index.encode().ok().map(|bytes| {
                                         format!("blake3:{}", blake3::hash(&bytes).to_hex())

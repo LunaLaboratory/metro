@@ -50,13 +50,13 @@ options:
 commands:
   init [--durability critical|unsafe] [<dir>]
   add [-f|--force] <path>... | add -A
-  commit -m <msg> [--sign <key-id>]
+  commit -m <msg> [--amend] [--sign <key-id>]
   config get durability.mode [--json]
   config set durability.mode <critical|unsafe> [--yes]
   config get chunk.threshold_bytes [--json]
   config set chunk.threshold_bytes <bytes>
   status [--short]
-  log [-n <count>] [--oneline]
+  log [-n <count>] [--oneline] [<rev>|A..B]
   diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]
   show <rev>
   checkout [--force] <rev>
@@ -5327,6 +5327,7 @@ fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
 fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut message = None;
     let mut sign: Option<String> = None;
+    let mut amend = false;
     let mut json = global.json;
     let mut index = 0;
     while index < args.len() {
@@ -5345,6 +5346,7 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
                     return Err(usage("--sign requires a key id or secret path"));
                 }
             }
+            "--amend" => amend = true,
             "--json" => json = true,
             other => return Err(usage(format!("unknown commit option: {other}"))),
         }
@@ -5369,7 +5371,11 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
             (store.load_secret(&spec)?, spec.clone())
         };
         signed_by = Some(key_id);
-        repo.commit_signed(&message, &secret)?
+        if amend {
+            repo.commit_amend(&message, Some(&secret))?
+        } else {
+            repo.commit_signed(&message, &secret)?
+        }
     } else if let Some(path) = std::env::var_os("METRO_SIGNING_KEY") {
         let path = std::path::PathBuf::from(path);
         let store = repo.key_store();
@@ -5379,7 +5385,13 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
             .unwrap_or_default();
         let secret = store.load_secret_file(&path)?;
         signed_by = Some(key_id);
-        repo.commit_signed(&message, &secret)?
+        if amend {
+            repo.commit_amend(&message, Some(&secret))?
+        } else {
+            repo.commit_signed(&message, &secret)?
+        }
+    } else if amend {
+        repo.commit_amend(&message, None)?
     } else {
         repo.commit(&message)?
     };
@@ -5585,10 +5597,32 @@ fn print_status_short(status: &Status) {
     }
 }
 
+/// Split `A..B` into its two revisions. Empty sides are rejected so a single
+/// revision containing dots is never mistaken for a range.
+fn split_revision_range(value: &str) -> Option<(String, String)> {
+    let (left, right) = value.split_once("..")?;
+    if left.is_empty() || right.is_empty() || right.contains("..") {
+        return None;
+    }
+    Some((left.to_owned(), right.to_owned()))
+}
+
+/// Expand a single `A..B` positional into two revisions in place.
+fn expand_revision_range(positionals: &mut Vec<String>) {
+    if positionals.len() != 1 {
+        return;
+    }
+    let Some((from, to)) = split_revision_range(&positionals[0]) else {
+        return;
+    };
+    *positionals = vec![from, to];
+}
+
 fn cmd_log(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut limit = 20usize;
     let mut oneline = false;
     let mut json = global.json;
+    let mut positionals = Vec::new();
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -5601,12 +5635,25 @@ fn cmd_log(global: &Global, args: &[String]) -> Result<u8, CliError> {
             }
             "--oneline" => oneline = true,
             "--json" => json = true,
-            other => return Err(usage(format!("unknown log option: {other}"))),
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown log option: {value}")))
+            }
+            value => positionals.push(value.to_owned()),
         }
         index += 1;
     }
     let repo = global.open()?;
-    let entries = repo.log(limit)?;
+    let entries = match positionals.len() {
+        0 => repo.log(limit)?,
+        1 => {
+            let spec = &positionals[0];
+            match split_revision_range(spec) {
+                Some((from, to)) => repo.log_range(&from, &to, limit)?,
+                None => repo.log_at(spec, limit)?,
+            }
+        }
+        _ => return Err(usage("log takes at most one revision or range")),
+    };
     if json {
         print_log_json(&entries);
     } else {
@@ -5909,6 +5956,7 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
             value => positionals.push(value.to_owned()),
         }
     }
+    expand_revision_range(&mut positionals);
     if positionals.len() > 2 {
         return Err(usage("diff takes at most two revisions"));
     }
