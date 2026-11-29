@@ -28,7 +28,8 @@ use crate::recovery::{self, IndexRecovery, IndexState, RefState};
 use crate::refs::{Ref, RefStore};
 use crate::sideline::{self, PackMeta, SidelineEntry, Sidelines};
 use crate::tree::{
-    flatten_tree, flatten_tree_with_mounts, write_tree_with_limits, MountEntry, ObjectWriter,
+    flatten_tree, flatten_tree_with_mounts, write_tree_from_index, write_tree_with_limits,
+    MountEntry, ObjectWriter,
 };
 use crate::worktree;
 
@@ -985,8 +986,13 @@ impl Repository {
     }
 
     /// Turn a subdirectory into an independent sideline repository.
-    /// v0.2.2 Phase B records the sideline and initializes `.metro_sideline`;
-    /// replacing the parent tree entry with a Mount happens in Phase C.
+    ///
+    /// When `<path>` has committed history, that history is split into the new
+    /// repository: every first-parent commit whose subtree at `<path>` changed
+    /// is replayed oldest first, reusing the parent's tree/blob ids (the object
+    /// ids are content-addressed, so the nested HEAD keeps the exact subtree
+    /// tree id). Paths with no committed history fall back to a single
+    /// `sideline init` snapshot, as before.
     pub fn add_sideline(&self, path: &str) -> Result<SidelineEntry, CoreError> {
         let relative = worktree::normalize_relative(path)?;
         if relative.is_empty() {
@@ -1026,11 +1032,19 @@ impl Repository {
                 self.config.user.email.clone(),
             )?;
             nested.set_sideline_id(id.to_hex())?;
-            let head = if !worktree::list_files(&full)?.is_empty() {
-                nested.add_paths(&[".".to_owned()])?;
-                nested.commit("sideline init")?
-            } else {
-                nested.commit_empty("sideline init")?
+            let head = match self.split_sideline_history(&nested, &relative)? {
+                Some(head) => head,
+                None => {
+                    eprintln!(
+                        "note: {relative} has no committed history; creating a sideline snapshot commit"
+                    );
+                    if !worktree::list_files(&full)?.is_empty() {
+                        nested.add_paths(&[".".to_owned()])?;
+                        nested.commit("sideline init")?
+                    } else {
+                        nested.commit_empty("sideline init")?
+                    }
+                }
             };
 
             let entry = SidelineEntry {
@@ -1041,6 +1055,9 @@ impl Repository {
             };
             registry.sidelines.insert(entry.id.clone(), entry.clone());
             registry.write(&self.metro_dir)?;
+            // The registry entry now exists, so the central pack can be
+            // written as part of `add`.
+            self.pack_sideline(&relative)?;
 
             // Replace the directory's files with a single Mount entry in the
             // parent line. The index drops everything under the path.
@@ -1063,6 +1080,197 @@ impl Repository {
                 crate::audit::record_with(&self.metro_dir, "sideline.add", head, self.durability());
             Ok(entry)
         })
+    }
+
+    /// Split the parent's `<relative>` history into the freshly initialized
+    /// `nested` repository.
+    ///
+    /// Returns the replayed nested HEAD, or `None` when `<relative>` has no
+    /// committed subtree at the parent HEAD (nothing to split; the caller
+    /// falls back to a single snapshot commit).
+    fn split_sideline_history(
+        &self,
+        nested: &Repository,
+        relative: &str,
+    ) -> Result<Option<ObjectId>, CoreError> {
+        let parent_head = self.head()?;
+        if parent_head.is_zero() {
+            return Ok(None);
+        }
+        let Some(head_subtree) =
+            self.subtree_at(self.read_commit(parent_head)?.tree(), relative)?
+        else {
+            return Ok(None);
+        };
+
+        // First parents, oldest first. `log` walks the same chain newest
+        // first; replaying it in order keeps the original parent order.
+        let mut history = Vec::new();
+        let mut current = parent_head;
+        while !current.is_zero() {
+            history.push(current);
+            let commit = self.read_commit(current)?;
+            current = commit.parents().first().copied().unwrap_or(ObjectId::ZERO);
+        }
+        history.reverse();
+
+        let mut replays = Vec::new();
+        let mut previous: Option<ObjectId> = None;
+        for id in history {
+            let commit = self.read_commit(id)?;
+            let subtree = self.subtree_at(commit.tree(), relative)?;
+            if subtree == previous {
+                // This commit did not touch `<relative>`.
+                continue;
+            }
+            if subtree.is_none() && previous.is_none() {
+                // Before `<relative>` was first committed. A later deletion
+                // (previous is Some) is replayed as an empty tree commit.
+                continue;
+            }
+            replays.push((commit, subtree));
+            previous = subtree;
+        }
+
+        if replays.is_empty() {
+            return Ok(None);
+        }
+
+        nested.replay_sideline_commits(self, &replays)?;
+
+        let nested_head = nested.head()?;
+        let actual = nested.read_commit(nested_head)?.tree();
+        if actual != head_subtree {
+            return Err(CoreError::Config(format!(
+                "sideline split for {relative} produced tree {actual}, expected {head_subtree}"
+            )));
+        }
+        Ok(Some(nested_head))
+    }
+
+    /// The tree id of `relative` (a `/`-separated repo path) inside `tree_id`.
+    ///
+    /// Returns `None` when the path is absent or is not a directory at that
+    /// commit (for example a file, or before it was first committed).
+    fn subtree_at(&self, tree_id: ObjectId, relative: &str) -> Result<Option<ObjectId>, CoreError> {
+        let mut current = tree_id;
+        for component in relative.split('/') {
+            let tree = match self.store.read(current)? {
+                Object::Tree(tree) => tree,
+                _ => return Ok(None),
+            };
+            let Some(entry) = tree.entries().iter().find(|entry| entry.name == component) else {
+                return Ok(None);
+            };
+            if entry.kind != TreeEntryKind::Tree {
+                return Ok(None);
+            }
+            current = entry.id;
+        }
+        Ok(Some(current))
+    }
+
+    /// Write the replayed commits (oldest first) and move the nested ref.
+    ///
+    /// Tree/blob objects keep their ids: the parent's objects are read and
+    /// rewritten into the nested store unchanged. Commit metadata is copied
+    /// from the original commit; signatures are not carried over (the commit
+    /// id changes because the nested line id differs).
+    fn replay_sideline_commits(
+        &self,
+        parent: &Repository,
+        replays: &[(Commit, Option<ObjectId>)],
+    ) -> Result<(), CoreError> {
+        let ref_state = self.ref_state()?;
+        let generation = ref_state.generation;
+        let mut copied = HashSet::new();
+        let mut parents: Vec<ObjectId> = Vec::new();
+        let mut head = ObjectId::ZERO;
+        let mut head_tree = ObjectId::ZERO;
+        self.with_line_tx(|tx| {
+            for (commit, subtree) in replays {
+                let tree = match subtree {
+                    Some(tree) => {
+                        Self::copy_sideline_objects(parent.store(), *tree, tx, &mut copied)?;
+                        *tree
+                    }
+                    None => write_tree_from_index(tx, &[])?,
+                };
+                let replayed = Commit::new(
+                    std::mem::take(&mut parents),
+                    tree,
+                    commit.author().clone(),
+                    commit.committer().clone(),
+                    commit.message(),
+                    self.line_id,
+                )?;
+                head = tx.write_object_deferred(&Object::Commit(replayed))?;
+                parents = vec![head];
+                head_tree = tree;
+            }
+            self.verify_new_commit(head.into(), head_tree.into())?;
+            tx.flush_pending()?;
+
+            let entries = self.flatten_tree(head_tree)?;
+            let next_generation = generation
+                .checked_add(1)
+                .ok_or_else(|| CoreError::CorruptRef("generation overflow".to_owned()))?;
+            let index = Index::new(self.line_id, head, next_generation, now_ns(), entries)?;
+            self.write_index_file_tx(tx, &index, &self.index_next_path())?;
+            self.write_ref_update_tx(tx, &self.refs, generation, head.into())?;
+            self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "sideline.split",
+                head,
+                self.durability(),
+            );
+            Ok(())
+        })
+    }
+
+    /// Copy the object graph of one subtree (trees, blobs, chunk lists and
+    /// their chunks) from `source` into the writer's store.
+    ///
+    /// Mount entries are copied as tree entries only: their head commit lives
+    /// in the mounted sideline's own store.
+    fn copy_sideline_objects(
+        source: &ObjectStore,
+        id: ObjectId,
+        tx: &metro_vrw::Tx<'_>,
+        copied: &mut HashSet<ObjectId>,
+    ) -> Result<(), CoreError> {
+        if !copied.insert(id) {
+            return Ok(());
+        }
+        match source.read(id)? {
+            Object::Tree(tree) => {
+                for entry in tree.entries() {
+                    match entry.kind {
+                        TreeEntryKind::Tree | TreeEntryKind::Blob | TreeEntryKind::ChunkList => {
+                            Self::copy_sideline_objects(source, entry.id, tx, copied)?;
+                        }
+                        TreeEntryKind::Mount => {}
+                    }
+                }
+                tx.write_object_deferred(&Object::Tree(tree))?;
+            }
+            Object::ChunkList(list) => {
+                for chunk in list.chunks() {
+                    Self::copy_sideline_objects(source, chunk.id, tx, copied)?;
+                }
+                tx.write_object_deferred(&Object::ChunkList(list))?;
+            }
+            Object::Blob(blob) => {
+                tx.write_object_deferred(&Object::Blob(blob))?;
+            }
+            Object::Commit(_) => {
+                return Err(CoreError::CorruptIndex(format!(
+                    "subtree object {id} is a commit"
+                )))
+            }
+        }
+        Ok(())
     }
 
     pub fn list_sidelines(&self) -> Result<Vec<SidelineEntry>, CoreError> {
@@ -7043,6 +7251,76 @@ mod tests {
     }
 
     #[test]
+    fn sideline_add_splits_history_into_the_nested_repo() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        repo.migrate_format().unwrap();
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        write(&dir, "sub/a.txt", "two\n");
+        commit_files(&repo, "second");
+        write(&dir, "sub/b.txt", "three\n");
+        commit_files(&repo, "third");
+
+        let parent_head = repo.head().unwrap();
+        let expected_subtree = repo
+            .subtree_at(repo.read_commit(parent_head).unwrap().tree(), "sub")
+            .unwrap()
+            .expect("sub is committed at HEAD");
+
+        let entry = repo.add_sideline("sub").unwrap();
+        let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        let log = nested.log(10).unwrap();
+        let messages: Vec<&str> = log.iter().map(|entry| entry.commit.message()).collect();
+        assert_eq!(messages, vec!["third", "second", "first"]);
+
+        assert_eq!(
+            nested.read_commit(nested.head().unwrap()).unwrap().tree(),
+            expected_subtree,
+            "nested HEAD must keep the parent subtree tree id"
+        );
+
+        // The parent mount points at the replayed head, and `add_sideline`
+        // wrote the central pack.
+        let mount = repo
+            .status()
+            .unwrap()
+            .mounts
+            .into_iter()
+            .find(|mount| mount.path == "sub")
+            .expect("sub is a mount");
+        assert_eq!(mount.head, nested.head().unwrap());
+        let pack = dir
+            .0
+            .join(".metro")
+            .join("sidelines")
+            .join(&entry.id)
+            .join("objects");
+        assert!(pack.is_dir());
+        assert!(fs::read_dir(&pack).unwrap().next().is_some());
+    }
+
+    #[test]
+    fn sideline_add_falls_back_when_the_path_has_no_committed_history() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        repo.migrate_format().unwrap();
+        write(&dir, "root.txt", "root\n");
+        commit_files(&repo, "root");
+        write(&dir, "notes/n.txt", "draft\n");
+        repo.add_paths(&["notes/n.txt".to_owned()]).unwrap();
+
+        repo.add_sideline("notes").unwrap();
+        let nested = Repository::open_named(dir.0.join("notes"), ".metro_sideline").unwrap();
+        let log = nested.log(10).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].commit.message(), "sideline init");
+        let entries = nested.head_tree_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "n.txt");
+    }
+
+    #[test]
     fn pack_sideline_copies_objects_to_central() {
         let dir = TestDir::new();
         let mut repo = init(&dir);
@@ -7050,6 +7328,9 @@ mod tests {
         commit_files(&repo, "first");
         repo.migrate_format().unwrap();
         let entry = repo.add_sideline("sub").unwrap();
+        // `add` already wrote the pack; drop it so this test exercises the
+        // copy path explicitly.
+        fs::remove_dir_all(crate::sideline::pack_dir(repo.metro_dir(), &entry.id)).unwrap();
 
         let copied = repo.pack_sideline("sub").unwrap();
         assert!(copied > 0);
@@ -8733,6 +9014,8 @@ mod tests {
         nested.stage_file("a.txt").unwrap();
         nested.commit("second").unwrap();
 
+        // Simulate a sideline created before `add` wrote the central pack.
+        fs::remove_dir_all(crate::sideline::pack_dir(repo.metro_dir(), &entry.id)).unwrap();
         let error = repo.remove_sideline("sub", false).unwrap_err();
         assert!(format!("{error}").contains("no central backup"));
         repo.pack_sideline("sub").unwrap();
