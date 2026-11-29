@@ -54,6 +54,27 @@ fn metro_env(dir: &TestDir, args: &[&str], envs: &[(&str, &Path)]) -> Output {
     command.output().unwrap()
 }
 
+fn metro_at(dir: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_metro"));
+    command.args(args).current_dir(dir);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
+/// The first line of `key generate` / `key import` is `key <id>`.
+fn generated_key(output: &Output) -> String {
+    stdout(output)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .strip_prefix("key ")
+        .unwrap_or_default()
+        .to_owned()
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -1295,6 +1316,208 @@ fn signed_commit_and_verify() {
     let fsck = metro(&dir, &["fsck"]);
     assert!(fsck.status.success(), "{}", stderr(&fsck));
     assert!(stdout(&fsck).contains("0 error(s)"));
+}
+
+#[test]
+fn key_import_and_trust_pub() {
+    let root = TestDir::new();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    assert!(metro_in(&source, &["init"]).status.success());
+    assert!(metro_in(&target, &["init"]).status.success());
+
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let device = root.path().join("device.toml");
+    let envs = [
+        ("HOME", home.as_path()),
+        ("USERPROFILE", home.as_path()),
+        ("METRO_DEVICE_CONFIG", device.as_path()),
+    ];
+
+    let generated = metro_at(&source, &["key", "generate"], &envs);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let id = generated_key(&generated);
+    assert_eq!(id.len(), 16);
+    let public = source.join(".metro").join("keys").join(format!("{id}.pub"));
+    assert!(public.is_file());
+
+    // Re-importing the identical public key is a no-op.
+    let again = metro_at(&source, &["key", "import", public.to_str().unwrap()], &envs);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_eq!(generated_key(&again), id);
+    assert!(
+        stdout(&again).contains("already imported"),
+        "{}",
+        stdout(&again)
+    );
+
+    // Import into a second repository: `.metro/keys/<id>.pub` is created.
+    let imported = metro_in(&target, &["key", "import", public.to_str().unwrap()]);
+    assert!(imported.status.success(), "{}", stderr(&imported));
+    assert_eq!(generated_key(&imported), id);
+    let copied = target.join(".metro").join("keys").join(format!("{id}.pub"));
+    assert_eq!(fs::read(&copied).unwrap(), fs::read(&public).unwrap());
+
+    // `trust --pub` imports and trusts in one step (owner defaults to the id).
+    let trusted = metro_in(
+        &target,
+        &["key", "trust", &id, "--pub", public.to_str().unwrap()],
+    );
+    assert!(trusted.status.success(), "{}", stderr(&trusted));
+    assert!(
+        stdout(&trusted).contains(&format!("trusted {id}")),
+        "{}",
+        stdout(&trusted)
+    );
+    let list = metro_in(&target, &["key", "list", "--json"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    assert!(
+        stdout(&list).contains(&format!(
+            "\"id\":\"{id}\",\"owner\":\"{id}\",\"trusted\":true"
+        )),
+        "{}",
+        stdout(&list)
+    );
+
+    // An id that does not match the file is refused.
+    let wrong = metro_in(
+        &target,
+        &[
+            "key",
+            "trust",
+            "0123456789abcdef",
+            "--pub",
+            public.to_str().unwrap(),
+        ],
+    );
+    assert!(!wrong.status.success(), "{}", stdout(&wrong));
+    assert!(
+        stderr(&wrong).contains("0123456789abcdef"),
+        "{}",
+        stderr(&wrong)
+    );
+}
+
+#[test]
+fn pull_sign_creates_a_verified_merge_commit() {
+    let root = TestDir::new();
+    let remote = root.path().join("remote");
+    fs::create_dir_all(&remote).unwrap();
+    let remote_home = root.path().join("home-remote");
+    fs::create_dir_all(&remote_home).unwrap();
+    let remote_device = root.path().join("device-remote.toml");
+    let remote_env = [
+        ("HOME", remote_home.as_path()),
+        ("USERPROFILE", remote_home.as_path()),
+        ("METRO_DEVICE_CONFIG", remote_device.as_path()),
+    ];
+
+    assert!(metro_in(&remote, &["init"]).status.success());
+    let generated = metro_at(&remote, &["key", "generate"], &remote_env);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let remote_key = generated_key(&generated);
+    let trusted = metro_at(
+        &remote,
+        &["key", "trust", &remote_key, "--owner", "alice"],
+        &remote_env,
+    );
+    assert!(trusted.status.success(), "{}", stderr(&trusted));
+    let remote_public = remote
+        .join(".metro")
+        .join("keys")
+        .join(format!("{remote_key}.pub"));
+
+    fs::write(remote.join("a.txt"), b"one\n").unwrap();
+    assert!(metro_in(&remote, &["add", "a.txt"]).status.success());
+    let commit = metro_at(
+        &remote,
+        &["commit", "-m", "initial", "--sign", &remote_key],
+        &remote_env,
+    );
+    assert!(commit.status.success(), "{}", stderr(&commit));
+
+    // Clone over the local transport using an absolute forward-slash URL.
+    let url = remote.to_string_lossy().replace('\\', "/");
+    let cloned = metro_in(root.path(), &["clone", &url, "clone"]);
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let client = root.path().join("clone");
+
+    let client_home = root.path().join("home-client");
+    fs::create_dir_all(&client_home).unwrap();
+    let client_device = root.path().join("device-client.toml");
+    let client_env = [
+        ("HOME", client_home.as_path()),
+        ("USERPROFILE", client_home.as_path()),
+        ("METRO_DEVICE_CONFIG", client_device.as_path()),
+    ];
+    let generated = metro_at(&client, &["key", "generate"], &client_env);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let client_key = generated_key(&generated);
+    let trusted = metro_at(
+        &client,
+        &["key", "trust", &client_key, "--owner", "bob"],
+        &client_env,
+    );
+    assert!(trusted.status.success(), "{}", stderr(&trusted));
+
+    // Diverge locally so the pull needs a real merge commit to sign.
+    fs::write(client.join("b.txt"), b"two\n").unwrap();
+    assert!(metro_in(&client, &["add", "b.txt"]).status.success());
+    let local = metro_in(&client, &["commit", "-m", "local change"]);
+    assert!(local.status.success(), "{}", stderr(&local));
+
+    // Advance the remote.
+    fs::write(remote.join("c.txt"), b"three\n").unwrap();
+    assert!(metro_in(&remote, &["add", "c.txt"]).status.success());
+    let commit = metro_at(
+        &remote,
+        &["commit", "-m", "remote change", "--sign", &remote_key],
+        &remote_env,
+    );
+    assert!(commit.status.success(), "{}", stderr(&commit));
+
+    // The incoming head's key is unknown locally: pull rejects it and points
+    // at `metro key import`.
+    let rejected = metro_at(&client, &["pull"], &client_env);
+    assert!(!rejected.status.success());
+    assert!(
+        stderr(&rejected).contains("metro key import"),
+        "{}",
+        stderr(&rejected)
+    );
+
+    // Import and trust the remote key, then pull with a signature.
+    let imported = metro_in(&client, &["key", "import", remote_public.to_str().unwrap()]);
+    assert!(imported.status.success(), "{}", stderr(&imported));
+    assert_eq!(generated_key(&imported), remote_key);
+    let trusted = metro_at(
+        &client,
+        &["key", "trust", &remote_key, "--owner", "alice"],
+        &client_env,
+    );
+    assert!(trusted.status.success(), "{}", stderr(&trusted));
+
+    let pulled = metro_at(&client, &["pull", "--sign", &client_key], &client_env);
+    assert!(pulled.status.success(), "{}", stderr(&pulled));
+    assert!(
+        stdout(&pulled).contains(&format!("(signed {client_key})")),
+        "{}",
+        stdout(&pulled)
+    );
+
+    let verify = metro_in(&client, &["verify", "--all"]);
+    assert!(verify.status.success(), "{}", stderr(&verify));
+    assert!(
+        stdout(&verify).contains(&format!("signed key {client_key}")),
+        "{}",
+        stdout(&verify)
+    );
+    assert!(!stdout(&verify).contains("hint:"), "{}", stdout(&verify));
+    let fsck = metro_in(&client, &["fsck"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
 }
 
 #[test]

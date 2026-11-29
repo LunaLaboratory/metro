@@ -760,7 +760,9 @@ fn serve_push(
             }
             if verdict.unknown_key {
                 return Err(CoreError::Config(format!(
-                    "push rejected: {id}: signature key is not known to the remote"
+                    "push rejected: {id}: signature key is not known to the remote; \
+                     import it in the remote repository with `metro key import <file>` \
+                     or `metro key trust <id> --pub <file>`"
                 )));
             }
             if policy.is_strict() && !verdict.violations.is_empty() {

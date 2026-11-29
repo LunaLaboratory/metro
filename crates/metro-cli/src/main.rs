@@ -86,7 +86,8 @@ commands:
   view set|add <name> <path>... | view list | view show <name>
   view apply <name> | view clear | view delete <name>
   pin add <name> <rev|id> | pin list | pin show <name> | pin remove <name>
-  key generate | key list | key trust <id> --owner <name> | key revoke <id>
+  key generate | key import <file> | key list
+  key trust <id> [--owner <name>] [--pub <file>] | key revoke <id>
   verify [<rev>] [--all]
   addon build <dir> --key <id> --out <file>
   addon install <file> [--update] [--force] [--grant <caps> | --no-grant]
@@ -110,7 +111,7 @@ commands:
   remote add <name> <url> | remote list
   fetch [<remote>] [<line>]
   push [<remote>] [<line>]
-  pull [<remote>] [<line>]
+  pull [<remote>] [<line>] [--sign <key-id>]
   clone <url> <dir> [--line <name>]
   serve --stdio <repo>
   help [<command>]";
@@ -1348,7 +1349,7 @@ fn cmd_key(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let args = filtered.as_slice();
     let action = args
         .first()
-        .ok_or_else(|| usage("key requires generate | list | trust | revoke"))?;
+        .ok_or_else(|| usage("key requires generate | import | list | trust | revoke"))?;
     let mut rest = &args[1..];
     let store = global.open()?.key_store();
     match action.as_str() {
@@ -1368,6 +1369,36 @@ fn cmd_key(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 println!("key {}", generated.id);
                 println!("public {}", generated.public_path.display());
                 println!("secret {} (0600)", generated.secret_path.display());
+            }
+            Ok(EXIT_OK)
+        }
+        "import" => {
+            let mut file = None;
+            while let Some(arg) = rest.first() {
+                if arg.starts_with('-') {
+                    return Err(usage(format!("unknown key import option: {arg}")));
+                }
+                if file.is_some() {
+                    return Err(usage("key import takes exactly one public key file"));
+                }
+                file = Some(arg.clone());
+                rest = &rest[1..];
+            }
+            let file = file.ok_or_else(|| usage("key import <file>"))?;
+            let imported = store.import(Path::new(&file))?;
+            if json {
+                println!(
+                    "{{\"imported\":{{\"key\":{},\"public\":{},\"created\":{}}}}}",
+                    json_string(&imported.id),
+                    json_string(&imported.public_path.display().to_string()),
+                    imported.created
+                );
+            } else {
+                println!("key {}", imported.id);
+                println!("public {}", imported.public_path.display());
+                if !imported.created {
+                    println!("already imported");
+                }
             }
             Ok(EXIT_OK)
         }
@@ -1400,12 +1431,20 @@ fn cmd_key(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "trust" => {
             let mut id = None;
             let mut owner = None;
+            let mut public_file = None;
             while let Some(arg) = rest.first() {
                 match arg.as_str() {
                     "--owner" => {
                         owner = rest.get(1).cloned();
                         if owner.is_none() {
                             return Err(usage("--owner requires a name"));
+                        }
+                        rest = &rest[2..];
+                    }
+                    "--pub" => {
+                        public_file = rest.get(1).cloned();
+                        if public_file.is_none() {
+                            return Err(usage("--pub requires a public key file"));
                         }
                         rest = &rest[2..];
                     }
@@ -1418,8 +1457,20 @@ fn cmd_key(global: &Global, args: &[String]) -> Result<u8, CliError> {
                     }
                 }
             }
-            let id = id.ok_or_else(|| usage("key trust <id> --owner <name>"))?;
-            let owner = owner.ok_or_else(|| usage("key trust <id> --owner <name>"))?;
+            let usage_line = "key trust <id> [--owner <name>] [--pub <file>]";
+            let id = id.ok_or_else(|| usage(usage_line))?;
+            if let Some(file) = public_file {
+                let imported = store.import(Path::new(&file))?;
+                if imported.id != id {
+                    return Err(CliError::Core(CoreError::Config(format!(
+                        "key {id}: {} contains key {}",
+                        file, imported.id
+                    ))));
+                }
+            }
+            // `--owner` stays optional for `--pub` imports; the key id is a
+            // stable, explicit owner label until owners.toml names it.
+            let owner = owner.unwrap_or_else(|| id.clone());
             let key = store.trust(&id, &owner)?;
             if json {
                 print_key_json(&key);
@@ -3988,11 +4039,32 @@ fn cmd_verify(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 verdict.summary()
             );
         }
+        if verdicts.iter().any(|verdict| verdict.unknown_key) {
+            println!(
+                "hint: import the signer's public key with `metro key import <file>` \
+                 (or `metro key trust <id> --pub <file>`) and trust it, then run `metro verify` again"
+            );
+        }
     }
     if errors == 0 {
         Ok(EXIT_OK)
     } else {
         Ok(EXIT_GENERAL)
+    }
+}
+
+/// Resolve `--sign <key-id|secret-path>` to a raw secret and its key id.
+fn signing_key(repo: &Repository, spec: &str) -> Result<([u8; 32], String), CliError> {
+    let store = repo.key_store();
+    let path = Path::new(spec);
+    if path.is_file() {
+        let id = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok((store.load_secret_file(path)?, id))
+    } else {
+        Ok((store.load_secret(spec)?, spec.to_owned()))
     }
 }
 
@@ -4047,21 +4119,13 @@ fn cmd_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
         return Ok(EXIT_OK);
     }
     let revision = revision.ok_or_else(|| usage_for("merge", "merge requires <rev> or --abort"))?;
-    let mut signer: Option<[u8; 32]> = None;
-    let mut sign_id: Option<String> = None;
-    if let Some(spec) = sign {
-        let store = repo.key_store();
-        let path = Path::new(&spec);
-        if path.is_file() {
-            sign_id = path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned());
-            signer = Some(store.load_secret_file(path)?);
-        } else {
-            signer = Some(store.load_secret(&spec)?);
-            sign_id = Some(spec);
+    let (signer, sign_id) = match sign {
+        Some(spec) => {
+            let (secret, id) = signing_key(&repo, &spec)?;
+            (Some(secret), Some(id))
         }
-    }
+        None => (None, None),
+    };
     let report = repo.merge(&revision, signer.as_ref(), message.as_deref())?;
     let kind = match report.outcome {
         MergeOutcome::UpToDate => "up-to-date",
@@ -4374,17 +4438,27 @@ fn cmd_push(global: &Global, args: &[String]) -> Result<u8, CliError> {
 fn cmd_pull(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let json = global.json;
     let mut positional = Vec::new();
-    for arg in args {
-        match arg.as_str() {
+    let mut sign: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
             "--json" => {}
+            "--sign" => {
+                index += 1;
+                sign = args.get(index).cloned();
+                if sign.is_none() {
+                    return Err(usage("--sign requires a key id or secret path"));
+                }
+            }
             value if value.starts_with('-') => {
                 return Err(usage(format!("unknown pull option: {value}")))
             }
             value => positional.push(value.to_owned()),
         }
+        index += 1;
     }
     if positional.len() > 2 {
-        return Err(usage("pull takes [<remote>] [<line>]"));
+        return Err(usage("pull takes [<remote>] [<line>] [--sign <key-id>]"));
     }
     let remote_name = positional
         .first()
@@ -4395,6 +4469,13 @@ fn cmd_pull(global: &Global, args: &[String]) -> Result<u8, CliError> {
         .cloned()
         .unwrap_or_else(|| "central".to_owned());
     let repo = global.open()?;
+    let (signer, sign_id) = match sign {
+        Some(spec) => {
+            let (secret, id) = signing_key(&repo, &spec)?;
+            (Some(secret), Some(id))
+        }
+        None => (None, None),
+    };
     let remotes = Remotes::read(repo.metro_dir())?;
     let url = remotes.get(&remote_name)?.url.clone();
     let mut connection = Connection::open(&url)?;
@@ -4418,7 +4499,7 @@ fn cmd_pull(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     if verdict.unknown_key {
         return Err(CliError::Core(CoreError::Config(format!(
-            "pull rejected: {}: signature key is not known locally; add it with `metro key trust`",
+            "pull rejected: {}: signature key is not known locally; import it with `metro key import <file>` or `metro key trust <id> --pub <file>`",
             fetched.head
         ))));
     }
@@ -4429,7 +4510,7 @@ fn cmd_pull(global: &Global, args: &[String]) -> Result<u8, CliError> {
             verdict.violations.join("; ")
         ))));
     }
-    let report = repo.merge(&fetched.head.to_string(), None, None)?;
+    let report = repo.merge(&fetched.head.to_string(), signer.as_ref(), None)?;
     let kind = match report.outcome {
         MergeOutcome::UpToDate => "up-to-date",
         MergeOutcome::FastForward => "fast-forward",
@@ -4462,15 +4543,22 @@ fn cmd_pull(global: &Global, args: &[String]) -> Result<u8, CliError> {
             MergeOutcome::FastForward => {
                 println!("fast-forward to {}", short_id(report.theirs))
             }
-            MergeOutcome::Clean => println!(
-                "pulled {}/{}: merge commit {}",
-                remote_name,
-                line,
-                report
-                    .commit
-                    .map(short_id)
-                    .unwrap_or_else(|| "-".to_owned())
-            ),
+            MergeOutcome::Clean => {
+                let suffix = sign_id
+                    .as_deref()
+                    .map(|id| format!(" (signed {id})"))
+                    .unwrap_or_default();
+                println!(
+                    "pulled {}/{}: merge commit {}{}",
+                    remote_name,
+                    line,
+                    report
+                        .commit
+                        .map(short_id)
+                        .unwrap_or_else(|| "-".to_owned()),
+                    suffix
+                )
+            }
             MergeOutcome::Conflicts => {
                 println!("pull stopped with {} conflict(s):", report.conflicts.len());
                 for path in &report.conflicts {
