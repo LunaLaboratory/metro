@@ -772,3 +772,5 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
 - `/metro/v1/package/v1-0-1.tar.gz`: 9,643,562 bytes、3 エントリ。
 - 内容: merge 競合 commit の拒否、tag の revision 解決、`gc --compact` の hash 検証、
   clone identity、recover の line 検証。
+- RPi4（<rpi-host>）で公開 tar の aarch64 を smoke。`metro 1.0.1`、`show v1`、
+  競合 commit 拒否、delta pack v2 34,678 bytes、prune / compact、fsck 0。SHA256 一致。

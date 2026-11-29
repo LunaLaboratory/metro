@@ -220,8 +220,9 @@ b3sum v0-3-0.tar.gz
 - 内容: merge 競合の commit 拒否、競合中 checkout/reset の拒否、tag の revision 解決、
   `gc --compact` の hash 検証 + 失敗時 cleanup、clone の identity、recover の line 検証。
 - 公開: index `latest` 1.0.1、site tar 9,643,562 bytes、BLAKE3 `246f1740…`。
-- aarch64: 公開時点で RPi4（<rpi-host> / .14）が不通のため smoke 未実施。
-  同一パイプラインでビルドした 1.0.0 は同機で smoke 済み。再疎通後に 1.0.1 で再実行する。
+- aarch64: RPi4（<rpi-host> / kernel `7.0.0-1024-raspi`）で公開 tar を smoke。
+  `metro 1.0.1`、tag の revision 解決（`show v1`）、競合 commit の拒否（commit rc=1）、
+  delta pack version 2 / 34,678 bytes、prune / compact、fsck 0。SHA256 一致。
 
 
 ## 1.0.0 リリース記録（2026-11-30）
