@@ -416,7 +416,7 @@ def gc_roots(ctx):
         dry_json.json().get("gc", {}).get("unreachable"),
     )
     ctx.eq("roots.orphan.detect_no_delete", repo.run("fsck", "--all-lines").code, 0)
-    ctx.ok("roots.orphan.gc", repo.run("gc"))
+    ctx.ok("roots.orphan.gc", repo.run("gc", "--prune-now", "--force"))
     after = len(repo.metro_paths())
     ctx.check("roots.orphan.removed", after < before, f"objects {before} -> {after}")
     ctx.eq("roots.orphan.fsck", repo.run("fsck", "--all-lines").code, 0)
@@ -427,7 +427,7 @@ def gc_roots(ctx):
     pending = f".metro/lines/{line_id}/index.next"
     repo.write(pending, b"not an index file\n")
     before = len(repo.metro_paths())
-    refused = repo.run("gc")
+    refused = repo.run("gc", "--prune-now", "--force")
     ctx.check(
         "roots.indexnext.corrupt.refused",
         refused.code != 0,
@@ -440,7 +440,11 @@ def gc_roots(ctx):
         "fsck accepted a corrupt index.next",
     )
     repo.remove(pending)
-    ctx.eq("roots.indexnext.recovered", repo.run("gc").code, 0)
+    ctx.eq(
+        "roots.indexnext.recovered",
+        repo.run("gc", "--prune-now", "--force").code,
+        0,
+    )
     ctx.eq("roots.indexnext.recovered.fsck", repo.run("fsck", "--all-lines").code, 0)
 
 
@@ -474,7 +478,7 @@ def gc_packed(ctx):
         loose_before,
     )
 
-    gc = repo.run("gc")
+    gc = repo.run("gc", "--prune-now", "--force")
     ctx.ok("gcp.gc.exit", gc)
     ctx.eq("gcp.fsck", repo.run("fsck", "--all-lines").code, 0, critical=True)
     ctx.eq("gcp.head.kept", repo.run("show", "HEAD").code, 0)
@@ -487,7 +491,7 @@ def gc_packed(ctx):
         len(packs_after) == 1 and packs_after != packs_before,
         f"packs {packs_before} -> {packs_after}",
     )
-    ctx.ok("gcp.idempotent", repo.run("gc"))
+    ctx.ok("gcp.idempotent", repo.run("gc", "--prune-now", "--force"))
     ctx.eq("gcp.fsck_after_rerun", repo.run("fsck", "--all-lines").code, 0)
 
 
@@ -610,8 +614,16 @@ def crash_gc(ctx):
         repo.write("orphan.txt", "orphan\n")
         repo.ok("add", "orphan.txt")
         repo.ok("reset", "--mixed", "HEAD")
-        check_kill(f"plain-{when}", repo, ["gc"], f"unlink:signal=KILL:when={when}")
-        ctx.ok(f"xgc.plain-{when}.retry", repo.run("gc"))
+        check_kill(
+            f"plain-{when}",
+            repo,
+            ["gc", "--prune-now", "--force"],
+            f"unlink:signal=KILL:when={when}",
+        )
+        ctx.ok(
+            f"xgc.plain-{when}.retry",
+            repo.run("gc", "--prune-now", "--force"),
+        )
         ctx.contains(
             f"xgc.plain-{when}.clean",
             repo.run("gc", "--dry-run").out,
@@ -639,9 +651,17 @@ def crash_gc(ctx):
         return repo
 
     repo = packed_orphan_repo("xgc-repack-publish")
-    check_kill("repack-publish", repo, ["gc"], "rename:signal=KILL:when=2")
+    check_kill(
+        "repack-publish",
+        repo,
+        ["gc", "--prune-now", "--force"],
+        "rename:signal=KILL:when=2",
+    )
     ctx.eq("xgc.repack-publish.head", repo.run("show", "HEAD").code, 0)
-    ctx.ok("xgc.repack-publish.retry", repo.run("gc"))
+    ctx.ok(
+        "xgc.repack-publish.retry",
+        repo.run("gc", "--prune-now", "--force"),
+    )
     ctx.contains(
         "xgc.repack-publish.clean",
         repo.run("gc", "--dry-run").out,
@@ -655,9 +675,17 @@ def crash_gc(ctx):
     )
 
     repo = packed_orphan_repo("xgc-repack-retire")
-    check_kill("repack-retire", repo, ["gc"], "unlink:signal=KILL:when=1")
+    check_kill(
+        "repack-retire",
+        repo,
+        ["gc", "--prune-now", "--force"],
+        "unlink:signal=KILL:when=1",
+    )
     ctx.eq("xgc.repack-retire.head", repo.run("show", "HEAD").code, 0)
-    ctx.ok("xgc.repack-retire.retry", repo.run("gc"))
+    ctx.ok(
+        "xgc.repack-retire.retry",
+        repo.run("gc", "--prune-now", "--force"),
+    )
     ctx.contains(
         "xgc.repack-retire.clean",
         repo.run("gc", "--dry-run").out,
