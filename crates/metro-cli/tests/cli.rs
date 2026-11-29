@@ -1308,6 +1308,64 @@ fn gc_dry_run_and_delete() {
 }
 
 #[test]
+fn gc_defaults_to_report_only_and_prune_now_honours_grace() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+    fs::write(dir.path().join("a.txt"), b"two\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "second"]);
+    // Stage a file and drop it from the index again: its blob is now
+    // unreachable (no commit points at it).
+    fs::write(dir.path().join("orphan.txt"), b"orphan\n").unwrap();
+    metro(&dir, &["add", "orphan.txt"]);
+    let output = metro(&dir, &["reset", "--mixed", "HEAD"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // Default is report-only: nothing deleted, a hint points at --prune-now.
+    let output = metro(&dir, &["gc"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("metro gc --prune-now"),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = metro(&dir, &["gc", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("\"removed\":0"), "{body}");
+    assert!(body.contains("\"prune\":false"), "{body}");
+    assert!(body.contains("\"loose_unreachable\":1"), "{body}");
+
+    // --prune-now without --force keeps the freshly written object.
+    let output = metro(&dir, &["gc", "--prune-now", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("\"removed\":0"), "{body}");
+    assert!(body.contains("\"kept_loose\":1"), "{body}");
+    assert!(body.contains("\"prune\":true"), "{body}");
+
+    // --prune-now --force ignores age and removes it.
+    let output = metro(&dir, &["gc", "--prune-now", "--force", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("\"removed_loose\":1"), "{body}");
+    assert!(body.contains("\"kept_loose\":0"), "{body}");
+
+    let output = metro(&dir, &["fsck"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = metro(&dir, &["log"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // --force is only meaningful with --prune-now.
+    let output = metro(&dir, &["gc", "--force"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+}
+
+#[test]
 fn gc_prune_packed_removes_loose_duplicates() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);
