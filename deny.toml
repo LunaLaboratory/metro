@@ -22,6 +22,15 @@ skip = [
 # cargo-deny 0.20: vulnerabilities are always denied; unmaintained accepts
 # all | workspace | transitive | none.
 unmaintained = "workspace"
+# RUSTSEC-2026-0620 only affects the AVX-512 backend of curve25519-dalek
+# (--cfg curve25519_dalek_backend="avx512"/unstable_avx512 or
+# target_feature=+avx512ifma). metro builds on stable for generic
+# x86_64/aarch64 targets and never enables those cfgs/features. The fix
+# (4.2.0) is a semver-compatible pick for a future rebuild; 1.0.0 artifacts
+# were built with 4.1.3 and are not affected.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; metro builds on stable without avx512 cfg/features" },
+]
 
 [sources]
 unknown-registry = "deny"

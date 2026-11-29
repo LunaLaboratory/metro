@@ -25,7 +25,7 @@ nightly（任意）: WSL cron / Windows タスク
 必要な時だけ docs/bench に手動記録
 ```
 
-- `.github/workflows/` は**将来 GitHub 等に置く場合のテンプレート**。remote が無いため現在は実行されない。
+- `.github/workflows/` は GitHub 等に置く場合のテンプレート。remote が無いため現在は未実行（このリポジトリには含まれない）
 - ローカル CI は `scripts/ci.sh` の 1 か所だけ。`ci.ps1` / `ci-wsl.ps1` は WSL へ委譲するだけ。
 - 常設 runner・PR ゲート・branch protection は、remote を決めた時点で有効化する（§3）。
 
@@ -151,7 +151,7 @@ sudo env PATH="$PATH" MODE=cold FILES=100000 REPEATS=3 \
 
 - `.github/workflows/windows.yml`: `windows-latest` で `cargo fmt` / `cargo test --workspace` /
   `--features fault` を実行。Windows のパス・reparse point・addon 起動を継続検証する。
-- `.github/workflows/sdk.yml`: Node 22 / 24 の matrix で、`projects/software/metro/sdk` の
+- `.github/workflows/sdk.yml`: Node 22 / 24 の matrix で、`sdk` の
   `npm install` / `npm test` / `npm pack --dry-run` / version 検査を実行。
 - `scripts/perf-gate.sh` は 2k の閾値を実測比で締め、次を gate する。
   - clean diff の `blob_reads == 0`、10 files 変更で `<= 10`

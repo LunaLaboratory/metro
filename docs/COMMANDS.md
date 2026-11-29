@@ -247,7 +247,7 @@ metro fsck --prune-temp
 - 検査項目は `RECOVERY.md` §6。
 - 破損があれば exit 3。
 - 到達不能 object は report のみ。削除しない。
-- `--prune-corrupt [--dry-run]`（2026-11-28 追記、未リリース）:
+- `--prune-corrupt [--dry-run]`（2026-11-28 追記、1.0.0 で実装済み）
   到達不能で壊れた loose object のみ削除する。到達可能な破損、pack 内の破損、
   I/O 不明の object は削除せず、拒否または報告する。
 
