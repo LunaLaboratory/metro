@@ -103,6 +103,45 @@ pub struct GcReport {
     pub packs_before: usize,
     pub retired_packs: usize,
     pub dry_run: bool,
+    /// True when this run was allowed to delete (the v1.1 `--prune-now`).
+    pub pruned: bool,
+    /// Grace window applied to candidate deletions (days; 0 = no grace).
+    pub grace_days: u64,
+    /// True when object age was ignored.
+    pub force: bool,
+    /// Unreachable loose objects kept because they are younger than the grace
+    /// window.
+    pub kept_loose: usize,
+    /// Unreachable packed objects kept because their pack file is younger than
+    /// the grace window (coarse: the newest pack file decides).
+    pub kept_packed: usize,
+}
+
+/// Options for [`Repository::gc_with_options`] (v1.1 GC grace).
+///
+/// The plain [`Repository::gc`] keeps its pre-v1.1 contract (delete everything
+/// when `dry_run` is false); the CLI uses these options instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GcOptions {
+    /// Delete unreachable objects. `false` is a report-only run.
+    pub prune: bool,
+    /// Objects younger than this many days are kept even when pruning.
+    pub grace_days: u64,
+    /// Clock used for the grace cutoff (ns since the Unix epoch).
+    pub now_ns: i64,
+    /// Ignore object age and delete every unreachable object.
+    pub force: bool,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        Self {
+            prune: false,
+            grace_days: 14,
+            now_ns: now_ns(),
+            force: false,
+        }
+    }
 }
 
 /// Lines, tags and tombstones: the inputs shared by `fsck --all-lines` and
@@ -4188,7 +4227,11 @@ impl Repository {
     /// Explicitly move the ref to a known-good commit, even when HEAD points
     /// at a missing object (unsafe power-loss recovery).
     ///
-    /// The worktree is left untouched; only the ref and index are repaired.
+    /// The worktree is left untouched. Staged changes (the difference between
+    /// the current index and the current HEAD) are carried over: modified and
+    /// added paths keep their staged index entry, deleted paths stay deleted.
+    /// When HEAD cannot be read (power loss) there is no staged base to
+    /// compare against, so the index is rebuilt from the target tree alone.
     /// Use `recover --list` to find a readable commit.
     pub fn recover_to(&self, revision: &str) -> Result<ObjectId, CoreError> {
         self.with_repo_line_tx(|tx| {
@@ -4203,7 +4246,6 @@ impl Repository {
                     )))
                 }
             };
-            let entries = self.tree_entries_typed(commit.tree_id())?;
             if commit.line_id() != self.line_id {
                 return Err(CoreError::InvalidRevision(format!(
                     "{revision} belongs to another line; recover only within the current line"
@@ -4212,11 +4254,47 @@ impl Repository {
             // The ref itself may be truncated or missing after a power loss.
             // Recovery is explicit and holds the repo + line locks, so write the
             // repaired ref directly instead of CAS-ing against an unreadable one.
-            let previous_generation = match self.refs.read() {
-                Ok(Some(reference)) => reference.generation,
-                Ok(None) | Err(CoreError::CorruptRef(_)) => 0,
+            let (previous_generation, current_head) = match self.refs.read() {
+                Ok(Some(reference)) => (reference.generation, Some(reference.head)),
+                Ok(None) | Err(CoreError::CorruptRef(_)) => (0, None),
                 Err(error) => return Err(error),
             };
+            // Capture the staged diff before the ref moves. Without a readable
+            // HEAD (the unsafe case this command exists for) fall back to the
+            // index base; if that is unreadable too, nothing can be classified
+            // as staged and the index is rebuilt from the target tree.
+            let index = match self.read_index() {
+                Ok(index) if index.line_id == self.line_id => Some(index),
+                _ => None,
+            };
+            let staged_base = current_head.unwrap_or_else(|| {
+                index
+                    .as_ref()
+                    .map(|index| index.head)
+                    .unwrap_or(ObjectId::ZERO)
+            });
+            let (staged_entries, staged_deleted) = match &index {
+                Some(index) => match self.tree_entries_at(staged_base) {
+                    Ok(head_entries) => staged_overlay(index, &head_entries),
+                    Err(_) => (Vec::new(), Vec::new()),
+                },
+                None => (Vec::new(), Vec::new()),
+            };
+            let mut entries = self.tree_entries_typed(commit.tree_id())?;
+            if !staged_entries.is_empty() || !staged_deleted.is_empty() {
+                // Target tree, overlaid path by path with the staged state.
+                let mut by_path: BTreeMap<String, IndexEntry> = entries
+                    .into_iter()
+                    .map(|entry| (entry.path.clone(), entry))
+                    .collect();
+                for entry in staged_entries {
+                    by_path.insert(entry.path.clone(), entry);
+                }
+                for path in &staged_deleted {
+                    by_path.remove(path);
+                }
+                entries = by_path.into_values().collect();
+            }
             let next_generation = previous_generation.checked_add(1).unwrap_or(1).max(1);
             let next_index = Index::new(self.line_id, target, next_generation, now_ns(), entries)?;
             self.write_index_file_tx(tx, &next_index, &self.index_next_path())?;
@@ -4525,7 +4603,28 @@ impl Repository {
     /// A crash before publishing leaves the old state intact; a crash between
     /// publish and retire leaves duplicate packs, which reads dedupe and a
     /// rerun retires.
+    ///
+    /// This is the pre-v1.1 entry point: `dry_run == false` deletes every
+    /// unreachable object (no grace). Use [`Self::gc_with_options`] for the
+    /// report-only / grace behaviour of `metro gc`.
     pub fn gc(&self, dry_run: bool) -> Result<GcReport, CoreError> {
+        self.gc_with_options(GcOptions {
+            prune: !dry_run,
+            grace_days: 0,
+            now_ns: now_ns(),
+            force: true,
+        })
+    }
+
+    /// Reachability sweep with explicit prune / grace options.
+    ///
+    /// With `prune == false` nothing is deleted (the v1.1 default). With
+    /// `prune == true` and no `force`, an unreachable loose object is kept
+    /// while its file mtime is inside the grace window; unreachable packed
+    /// objects are kept while the newest pack file is inside the window
+    /// (coarse on purpose: a freshly written pack keeps its unreachable
+    /// objects until the whole pack ages).
+    pub fn gc_with_options(&self, options: GcOptions) -> Result<GcReport, CoreError> {
         let _repo = self.repo_lock()?;
         // Fail closed while an addon session holds the shared read lease
         // (M-1 / M-2). Taking this before the line locks keeps the order
@@ -4603,6 +4702,47 @@ impl Repository {
             .collect();
         let packs_before = self.store.pack_summary()?.0;
 
+        // Grace (v1.1): with a prune run and no --force, unreachable objects
+        // younger than the window are not candidates. Loose objects use their
+        // own file mtime; packed objects use the newest pack file mtime
+        // (coarse: a young pack protects every unreachable object in the
+        // repository, which is conservative and never deletes a young object).
+        let grace_cutoff_ns = if options.prune && !options.force && options.grace_days > 0 {
+            let span_ns = (i128::from(options.grace_days) * 86_400 * 1_000_000_000)
+                .min(i128::from(i64::MAX)) as i64;
+            Some(options.now_ns.saturating_sub(span_ns))
+        } else {
+            None
+        };
+        let mut kept_loose = 0;
+        let mut loose_prunable = Vec::with_capacity(loose_unreachable.len());
+        for id in &loose_unreachable {
+            if let Some(cutoff) = grace_cutoff_ns {
+                let mtime = fs::metadata(self.store.object_path(*id))
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .map(system_time_ns);
+                if let Some(mtime) = mtime {
+                    if mtime >= cutoff {
+                        kept_loose += 1;
+                        continue;
+                    }
+                }
+            }
+            loose_prunable.push(*id);
+        }
+        let mut kept_packed = 0;
+        let mut packed_prunable = packed_unreachable.clone();
+        if let Some(cutoff) = grace_cutoff_ns {
+            if !packed_prunable.is_empty() {
+                let newest = self.newest_pack_mtime_ns();
+                if newest.is_some_and(|mtime| mtime >= cutoff) {
+                    kept_packed = packed_prunable.len();
+                    packed_prunable.clear();
+                }
+            }
+        }
+
         let mut report = GcReport {
             scanned: unreachable.len() + reachable_loose + reachable_packed,
             reachable: reachable.len(),
@@ -4616,23 +4756,28 @@ impl Repository {
             removed_packed: 0,
             repacked_objects: 0,
             packs_before,
-            // In a dry run this is the plan: repacking (or the empty case)
-            // retires every pack that exists now.
-            retired_packs: if !packed_unreachable.is_empty() {
+            // In a report-only run this is the plan: repacking (or the empty
+            // case) retires every pack that exists now.
+            retired_packs: if !packed_prunable.is_empty() {
                 packs_before
             } else {
                 0
             },
-            dry_run,
+            dry_run: !options.prune,
+            pruned: options.prune,
+            grace_days: options.grace_days,
+            force: options.force,
+            kept_loose,
+            kept_packed,
         };
-        if dry_run {
+        if !options.prune {
             return Ok(report);
         }
 
         // (3)/(4): drop unreachable objects from the packs by republishing the
         // reachable subset. Never touch packs when nothing packed is
-        // unreachable.
-        if !packed_unreachable.is_empty() {
+        // unreachable (objects kept by the grace window stay in their packs).
+        if !packed_prunable.is_empty() {
             // Delta hints read commits and trees through the store, so they
             // must be collected before the exclusive pack lock is taken.
             self.store.drop_packs();
@@ -4741,13 +4886,13 @@ impl Repository {
                 metro_vrw::fsync_directory(&dir)?;
             }
             self.store.drop_packs();
-            report.removed_packed = packed_unreachable.len();
+            report.removed_packed = packed_prunable.len();
             report.retired_packs = retired;
         }
 
         // (5) Loose unreachable objects are removed after the packs. Missing
         // files are ignored, busy files stay for the next run.
-        for id in &loose_unreachable {
+        for id in &loose_prunable {
             let path = self.store.object_path(*id);
             match fs::remove_file(&path) {
                 Ok(()) => report.removed_loose += 1,
@@ -4761,6 +4906,28 @@ impl Repository {
                 crate::audit::record_with(&self.metro_dir, "gc", ObjectId::ZERO, self.durability());
         }
         Ok(report)
+    }
+
+    /// Newest `pack-*.pack` mtime (ns), used by the coarse grace rule for
+    /// packed objects. `None` when there are no packs or they cannot be
+    /// stat-ed (then nothing packed is treated as young).
+    fn newest_pack_mtime_ns(&self) -> Option<i64> {
+        let mut newest: Option<i64> = None;
+        let dir = self.store.packs_dir();
+        for entry in fs::read_dir(&dir).ok()? {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !(name.starts_with("pack-") && name.ends_with(".pack")) {
+                continue;
+            }
+            let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+                continue;
+            };
+            let mtime = system_time_ns(modified);
+            newest = Some(newest.map_or(mtime, |current: i64| current.max(mtime)));
+        }
+        newest
     }
 
     /// Path keys for delta base selection: blobs committed at the same path
@@ -6059,6 +6226,39 @@ fn worktree_file_matches_entry(
         && file.mtime_ns == entry.mtime_ns
         && file.ctime_ns == entry.ctime_ns
         && entry.mtime_ns < index_written_at_ns
+}
+
+/// Index entries that differ from `head_entries` (staged additions and
+/// modifications), plus head paths missing from the index (staged deletions).
+///
+/// Both inputs are sorted by path; this is the same merge `status` uses for its
+/// staged list, kept here so `recover --to` can carry staged work across a
+/// ref move without touching the worktree.
+fn staged_overlay(index: &Index, head_entries: &[IndexEntry]) -> (Vec<IndexEntry>, Vec<String>) {
+    let mut staged = Vec::new();
+    let mut deleted = Vec::new();
+    let mut head_iter = head_entries.iter().peekable();
+    for entry in index.entries() {
+        while let Some(head) = head_iter.peek() {
+            if head.path.as_str() >= entry.path.as_str() {
+                break;
+            }
+            deleted.push(head_iter.next().expect("peeked").path.clone());
+        }
+        match head_iter.peek() {
+            Some(head) if head.path == entry.path => {
+                let head = head_iter.next().expect("peeked");
+                if head.blob_id != entry.blob_id || head.mode != entry.mode {
+                    staged.push(entry.clone());
+                }
+            }
+            _ => staged.push(entry.clone()),
+        }
+    }
+    for head in head_iter {
+        deleted.push(head.path.clone());
+    }
+    (staged, deleted)
 }
 
 fn metadata_matches_entry(
@@ -7758,6 +7958,76 @@ mod tests {
     }
 
     #[test]
+    fn gc_with_options_reports_only_and_honours_grace() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let orphan = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"orphan".to_vec())))
+            .unwrap();
+
+        // Default options: report only, nothing is deleted.
+        let report = repo.gc_with_options(GcOptions::default()).unwrap();
+        assert!(report.unreachable.contains(&orphan));
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.grace_days, 14);
+        assert!(!report.pruned && report.dry_run);
+        assert!(repo.store().exists(orphan));
+
+        // Prune with grace: the object was just written, so it is kept.
+        let options = GcOptions {
+            prune: true,
+            ..GcOptions::default()
+        };
+        let report = repo.gc_with_options(options).unwrap();
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.kept_loose, 1);
+        assert!(report.pruned && !report.dry_run);
+        assert!(repo.store().exists(orphan));
+
+        // Prune with --force ignores age.
+        let options = GcOptions {
+            prune: true,
+            force: true,
+            ..GcOptions::default()
+        };
+        let report = repo.gc_with_options(options).unwrap();
+        assert_eq!(report.removed_loose, 1);
+        assert_eq!(report.kept_loose, 0);
+        assert!(!repo.store().exists(orphan));
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn gc_prune_removes_objects_older_than_the_grace_window() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        let orphan = repo
+            .store()
+            .write(&Object::Blob(Blob::new(b"old orphan".to_vec())))
+            .unwrap();
+        let path = repo.store().object_path(orphan);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(30 * 86_400))
+            .unwrap();
+        drop(file);
+
+        let options = GcOptions {
+            prune: true,
+            ..GcOptions::default()
+        };
+        let report = repo.gc_with_options(options).unwrap();
+        assert_eq!(report.removed_loose, 1, "{report:?}");
+        assert_eq!(report.kept_loose, 0);
+        assert!(!repo.store().exists(orphan));
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
     fn gc_keeps_objects_staged_in_the_index() {
         let dir = TestDir::new();
         let repo = init(&dir);
@@ -8749,6 +9019,46 @@ mod tests {
         let tree = repo.read_commit(second).unwrap().tree();
         let error = repo.recover_to(&tree.to_hex()).unwrap_err();
         assert!(matches!(error, CoreError::InvalidRevision(_)), "{error:?}");
+    }
+
+    #[test]
+    fn recover_to_keeps_staged_changes_and_leaves_the_worktree_alone() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        let first = commit_files(&repo, "first");
+        write(&dir, "a.txt", "two\n");
+        write(&dir, "b.txt", "two\n");
+        commit_files(&repo, "second");
+
+        // Stage one modification and one addition on top of the second commit.
+        write(&dir, "a.txt", "staged\n");
+        repo.stage_file("a.txt").unwrap();
+        write(&dir, "c.txt", "new\n");
+        repo.stage_file("c.txt").unwrap();
+
+        repo.recover_to(&first.to_hex()).unwrap();
+        assert_eq!(repo.head().unwrap(), first);
+
+        let status = repo.status().unwrap();
+        let staged: Vec<(&str, ChangeKind)> = status
+            .staged
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.kind))
+            .collect();
+        assert!(
+            staged.contains(&("a.txt", ChangeKind::Modified)),
+            "{staged:?}"
+        );
+        assert!(staged.contains(&("c.txt", ChangeKind::Added)), "{staged:?}");
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+
+        // The worktree is untouched; b.txt from the discarded commit is now
+        // untracked but still on disk.
+        assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "staged\n");
+        assert_eq!(fs::read_to_string(dir.0.join("c.txt")).unwrap(), "new\n");
+        assert!(status.untracked.iter().any(|path| path == "b.txt"));
+        assert!(repo.fsck().unwrap().ok());
     }
 
     #[test]

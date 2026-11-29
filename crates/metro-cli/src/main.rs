@@ -81,7 +81,7 @@ commands:
   close <name|id>
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
-    gc [--dry-run] [--pack | --prune-packed | --compact] [--delta | --no-delta]
+    gc [--prune-now [--grace-days <N>] [--force]] [--pack | --prune-packed | --compact] [--delta | --no-delta] [--dry-run]
   merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
   view set|add <name> <path>... | view list | view show <name>
   view apply <name> | view clear | view delete <name>
@@ -1129,14 +1129,30 @@ fn print_line_json(meta: &LineMeta, head: ObjectId, current: bool) {
 
 fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut dry_run = false;
+    let mut prune_now = false;
+    let mut force = false;
+    let mut grace_days: Option<u64> = None;
     let mut pack = false;
     let mut prune_packed = false;
     let mut compact = false;
     let mut delta: Option<bool> = None;
     let mut json = global.json;
-    for arg in args {
-        match arg.as_str() {
+    let mut position = 0;
+    while position < args.len() {
+        match args[position].as_str() {
             "--dry-run" => dry_run = true,
+            "--prune-now" => prune_now = true,
+            "--force" => force = true,
+            "--grace-days" => {
+                position += 1;
+                let value = args
+                    .get(position)
+                    .ok_or_else(|| usage("--grace-days requires a number of days"))?;
+                grace_days =
+                    Some(value.parse().map_err(|_| {
+                        usage("--grace-days must be a non-negative number of days")
+                    })?);
+            }
             "--pack" => pack = true,
             "--prune-packed" => prune_packed = true,
             "--compact" => compact = true,
@@ -1145,6 +1161,18 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "--json" => json = true,
             other => return Err(usage(format!("unknown gc option: {other}"))),
         }
+        position += 1;
+    }
+    if force && !prune_now {
+        return Err(usage("--force requires --prune-now"));
+    }
+    if dry_run && prune_now {
+        return Err(usage("--prune-now and --dry-run are mutually exclusive"));
+    }
+    if (prune_now || force || grace_days.is_some()) && (pack || prune_packed || compact) {
+        return Err(usage(
+            "gc: --prune-now, --grace-days and --force do not combine with --pack, --prune-packed or --compact",
+        ));
     }
     if delta.is_some() && !pack && !compact {
         return Err(usage("--delta requires --pack or --compact"));
@@ -1284,7 +1312,13 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
         return Ok(EXIT_OK);
     }
-    let report = repo.gc(dry_run)?;
+    let options = metro_core::repository::GcOptions {
+        prune: prune_now,
+        grace_days: grace_days.unwrap_or(14),
+        force,
+        ..Default::default()
+    };
+    let report = repo.gc_with_options(options)?;
     if json {
         let ids: Vec<String> = report
             .unreachable
@@ -1292,7 +1326,7 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
             .map(|id| json_string(&id.to_string()))
             .collect();
         println!(
-            "{{\"gc\":{{\"scanned\":{},\"reachable\":{},\"reachable_loose\":{},\"reachable_packed\":{},\"unreachable\":[{}],\"loose_unreachable\":{},\"packed_unreachable\":{},\"removed\":{},\"removed_loose\":{},\"removed_packed\":{},\"repacked_objects\":{},\"packs_before\":{},\"retired_packs\":{},\"dry_run\":{}}}}}",
+            "{{\"gc\":{{\"scanned\":{},\"reachable\":{},\"reachable_loose\":{},\"reachable_packed\":{},\"unreachable\":[{}],\"loose_unreachable\":{},\"packed_unreachable\":{},\"removed\":{},\"removed_loose\":{},\"removed_packed\":{},\"repacked_objects\":{},\"packs_before\":{},\"retired_packs\":{},\"dry_run\":{},\"prune\":{},\"grace_days\":{},\"force\":{},\"kept_loose\":{},\"kept_packed\":{}}}}}",
             report.scanned,
             report.reachable,
             report.reachable_loose,
@@ -1306,7 +1340,12 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
             report.repacked_objects,
             report.packs_before,
             report.retired_packs,
-            dry_run
+            report.dry_run,
+            report.pruned,
+            report.grace_days,
+            report.force,
+            report.kept_loose,
+            report.kept_packed
         );
     } else {
         println!(
@@ -1319,16 +1358,33 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
             report.loose_unreachable,
             report.packed_unreachable
         );
-        println!(
-            "removed {} (loose {}, packed {}), repacked {}, packs {} -> {}{}",
-            report.removed,
-            report.removed_loose,
-            report.removed_packed,
-            report.repacked_objects,
-            report.packs_before,
-            report.retired_packs,
-            if dry_run { " (dry run)" } else { "" }
-        );
+        if report.pruned {
+            println!(
+                "removed {} (loose {}, packed {}), kept {} inside the {} day grace, repacked {}, packs {} -> {}",
+                report.removed,
+                report.removed_loose,
+                report.removed_packed,
+                report.kept_loose + report.kept_packed,
+                report.grace_days,
+                report.repacked_objects,
+                report.packs_before,
+                report.retired_packs
+            );
+        } else {
+            println!(
+                "would remove {} (loose {}, packed {}), repacked {}, packs {} -> {} (report only)",
+                report.loose_unreachable + report.packed_unreachable,
+                report.loose_unreachable,
+                report.packed_unreachable,
+                report.repacked_objects,
+                report.packs_before,
+                report.retired_packs
+            );
+            println!(
+                "no objects deleted; run `metro gc --prune-now` to delete (grace {} days; --force ignores age)",
+                report.grace_days
+            );
+        }
         for id in &report.unreachable {
             println!("  {id}");
         }
