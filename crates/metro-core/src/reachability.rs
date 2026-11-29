@@ -112,6 +112,8 @@ pub enum RootKind {
     Pin,
     /// A running addon session's pinned commit (M-1).
     Session,
+    /// A sideline Mount head: a commit in the sideline's own store.
+    Mount,
 }
 
 /// A root object and where it came from.
@@ -176,6 +178,9 @@ pub struct ReachabilityStats {
     pub chunk_lists: usize,
     pub blobs: usize,
     pub header_reads: usize,
+    /// Mount entries seen while walking reachable trees. Used by `fsck` to
+    /// decide whether mount verification is needed at all (0 = no extra work).
+    pub mounts: usize,
 }
 
 impl Reachability {
@@ -469,7 +474,9 @@ impl WalkState {
         // and tag / tombstone heads are validated by `fsck` separately; those
         // are followed by their actual type so that a corrupt ref can never
         // make a reachable object look deletable.
-        if root.kind == RootKind::LineRef && object_type != ObjectType::Commit {
+        if matches!(root.kind, RootKind::LineRef | RootKind::Mount)
+            && object_type != ObjectType::Commit
+        {
             self.reachable.insert(root.id);
             self.error(
                 "ref_not_commit",
@@ -593,7 +600,9 @@ impl WalkState {
                             // A Mount points into a sideline's own object store.
                             // It is not a central object: do not read it, do not
                             // mark it reachable, and never delete through it
-                            // (docs/GC.md §3.3).
+                            // (docs/GC.md §3.3). Counting it lets `fsck` skip
+                            // mount verification entirely when there are none.
+                            self.stats.mounts += 1;
                         }
                     }
                 }
@@ -915,6 +924,16 @@ mod tests {
             !analysis.reachable.contains(&mount_head),
             "a Mount head must not enter the central keep-set"
         );
-        assert!(repo.fsck_all_lines().unwrap().ok());
+        // Without an actual sideline checkout or backup, fsck now reports the
+        // mount as broken (v1.2 package G) instead of accepting it.
+        let report = repo.fsck_all_lines().unwrap();
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code.starts_with("mount_")),
+            "errors: {:?}",
+            report.errors
+        );
     }
 }

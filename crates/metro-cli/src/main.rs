@@ -81,7 +81,7 @@ commands:
   close <name|id>
   end <name|id> [--reason <text>]
   tag [<name>] [<rev>] | tag -d <name>
-    gc [--prune-now [--grace-days <N>] [--force]] [--pack | --prune-packed | --compact] [--delta | --no-delta] [--dry-run]
+    gc [--prune-now [--grace-days <N>] [--force]] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta] [--dry-run]
   merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
   view set|add <name> <path>... | view list | view show <name>
   view apply <name> | view clear | view delete <name>
@@ -288,7 +288,7 @@ fn usage_text(command: &str) -> Option<&'static str> {
         "close" => "usage: metro close <name|id>",
         "end" => "usage: metro end <name|id> [--reason <text>]",
         "tag" => "usage: metro tag [<name>] [<rev>] | metro tag -d <name>",
-        "gc" => "usage: metro gc [--dry-run] [--pack | --prune-packed | --compact] [--delta | --no-delta]",
+        "gc" => "usage: metro gc [--dry-run] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta]",
         "merge" => "usage: metro merge <rev> [--abort] [--sign <key-id>] [-m <msg>]",
         "view" => "usage: metro view set|add <name> <path>... | metro view list|show|apply|clear|delete",
         "pin" => "usage: metro pin add <name> <rev|id> | metro pin list|show|remove",
@@ -1135,6 +1135,7 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut pack = false;
     let mut prune_packed = false;
     let mut compact = false;
+    let mut sidelines = false;
     let mut delta: Option<bool> = None;
     let mut json = global.json;
     let mut position = 0;
@@ -1156,6 +1157,7 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "--pack" => pack = true,
             "--prune-packed" => prune_packed = true,
             "--compact" => compact = true,
+            "--sidelines" => sidelines = true,
             "--delta" => delta = Some(true),
             "--no-delta" => delta = Some(false),
             "--json" => json = true,
@@ -1165,6 +1167,11 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     if force && !prune_now {
         return Err(usage("--force requires --prune-now"));
+    }
+    if sidelines && (pack || prune_packed || compact || prune_now) {
+        return Err(usage(
+            "gc: --sidelines does not combine with --pack, --prune-packed, --compact or --prune-now",
+        ));
     }
     if dry_run && prune_now {
         return Err(usage("--prune-now and --dry-run are mutually exclusive"));
@@ -1188,6 +1195,68 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
         ));
     }
     let repo = global.open()?;
+    if sidelines {
+        let report = repo.gc_sidelines(dry_run)?;
+        if json {
+            let entries: Vec<String> = report
+                .sidelines
+                .iter()
+                .map(|entry| {
+                    let ids: Vec<String> = entry
+                        .unreachable
+                        .iter()
+                        .map(|id| json_string(&id.to_string()))
+                        .collect();
+                    format!(
+                        "{{\"id\":{},\"path\":{},\"reachable\":{},\"unreachable\":[{}],\"loose_unreachable\":{},\"packed_unreachable\":{},\"removed\":{},\"removed_loose\":{},\"removed_packed\":{}}}",
+                        json_string(&entry.id),
+                        json_string(&entry.path),
+                        entry.reachable,
+                        ids.join(","),
+                        entry.loose_unreachable,
+                        entry.packed_unreachable,
+                        entry.removed,
+                        entry.removed_loose,
+                        entry.removed_packed
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"gc_sidelines\":{{\"sidelines\":[{}],\"removed\":{},\"dry_run\":{}}}}}",
+                entries.join(","),
+                report.removed,
+                report.dry_run
+            );
+        } else if report.sidelines.is_empty() {
+            println!("no sideline stores");
+        } else {
+            for entry in &report.sidelines {
+                println!(
+                    "sideline {} ({}): reachable {}, unreachable {} (loose {}, packed {}), removed {} (loose {}, packed {})",
+                    entry.path,
+                    entry.id,
+                    entry.reachable,
+                    entry.unreachable.len(),
+                    entry.loose_unreachable,
+                    entry.packed_unreachable,
+                    entry.removed,
+                    entry.removed_loose,
+                    entry.removed_packed
+                );
+            }
+            println!(
+                "{} sideline(s), removed {} object(s){}",
+                report.sidelines.len(),
+                report.removed,
+                if report.dry_run {
+                    " (dry run; nothing deleted)"
+                } else {
+                    ""
+                }
+            );
+        }
+        return Ok(EXIT_OK);
+    }
     if compact {
         let mode = match delta {
             Some(true) => DeltaMode::On,

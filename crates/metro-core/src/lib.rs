@@ -74,7 +74,7 @@ pub use refs::Ref;
 pub use repository::{
     AddReport, ChangeKind, CommitSummary, CorruptPruneReport, DeltaMode, GcReport,
     IndexRebaseOptions, IndexRebaseReport, IndexRebaseStrategy, LogEntry, MergeOutcome,
-    MergeReport, MergeState, Repository, Status, StatusEntry,
+    MergeReport, MergeState, Repository, SidelineGcEntry, SidelineGcReport, Status, StatusEntry,
 };
 pub use sideline::{PackMeta, SidelineEntry, Sidelines};
 pub use signing::{CommitVerification, GeneratedKey, KeyRecord, KeyStore};

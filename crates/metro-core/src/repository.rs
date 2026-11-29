@@ -145,6 +145,35 @@ impl Default for GcOptions {
     }
 }
 
+/// Result of `gc --sidelines` for one registered sideline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidelineGcEntry {
+    pub id: String,
+    pub path: String,
+    /// Objects reachable from the sideline's own roots.
+    pub reachable: usize,
+    /// Everything the sweep would delete (sorted by `list_object_ids`).
+    pub unreachable: Vec<ObjectId>,
+    pub loose_unreachable: usize,
+    pub packed_unreachable: usize,
+    /// Objects actually removed (`removed_loose + removed_packed`).
+    pub removed: usize,
+    pub removed_loose: usize,
+    pub removed_packed: usize,
+}
+
+/// `gc --sidelines`: unreachable objects in every sideline store.
+///
+/// Sideline stores are caches of their own history, so this sweep has no grace
+/// window (unlike the parent `gc`). The parent repository, its objects and the
+/// central backup packs are never modified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidelineGcReport {
+    pub sidelines: Vec<SidelineGcEntry>,
+    pub removed: usize,
+    pub dry_run: bool,
+}
+
 /// Lines, tags and tombstones: the inputs shared by `fsck --all-lines` and
 /// `gc` (D19 / BUG-0012).
 type ReachabilityInputs = (
@@ -4559,8 +4588,10 @@ impl Repository {
         let mut report = crate::fsck::run(
             &self.store,
             &self.metro_dir,
+            &self.root,
             self.line_id,
             self.config.max_path_bytes,
+            self.config.max_object_size,
         )?;
         crate::fsck::add_pack_problems(&mut report, &self.store)?;
         self.add_signing_checks(&mut report, self.line_id)?;
@@ -4767,8 +4798,10 @@ impl Repository {
         let report = crate::fsck::run_all(
             &self.store,
             &self.metro_dir,
+            &self.root,
             &inputs,
             self.config.max_path_bytes,
+            self.config.max_object_size,
         )?;
         let mut report = report;
         for (id, _) in &lines {
@@ -5114,6 +5147,52 @@ impl Repository {
                 crate::audit::record_with(&self.metro_dir, "gc", ObjectId::ZERO, self.durability());
         }
         Ok(report)
+    }
+
+    /// Delete unreachable objects from every registered sideline store
+    /// (docs/LINES.md §7, v1.2).
+    ///
+    /// Each sideline is an independent repository: its keep-set is built from
+    /// the same roots as that repository's own `gc` (line refs, index, tags,
+    /// tombstones, pins). Sideline stores are caches, so the sweep has no grace
+    /// window. The parent repository and the central backup packs are never
+    /// touched.
+    pub fn gc_sidelines(&self, dry_run: bool) -> Result<SidelineGcReport, CoreError> {
+        let _repo = self.repo_lock()?;
+        let registry = Sidelines::read(&self.metro_dir)?;
+        let mut sidelines = Vec::with_capacity(registry.sidelines.len());
+        let mut removed = 0usize;
+        for entry in registry.sidelines.into_values() {
+            let root = worktree::safe_worktree_path(&self.root, &entry.path)?;
+            if !root.join(sideline::SIDELINE_DIR).is_dir() {
+                return Err(CoreError::SidelineNotFound(entry.path));
+            }
+            let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?
+                .with_lock_timeout(self.lock_timeout);
+            // `gc` with no grace: `gc(true)` reports, `gc(false)` deletes every
+            // unreachable loose or packed object.
+            let report = nested.gc(dry_run)?;
+            let removed_loose = report.removed_loose;
+            let removed_packed = report.removed_packed;
+            let entry_removed = removed_loose + removed_packed;
+            removed += entry_removed;
+            sidelines.push(SidelineGcEntry {
+                id: entry.id,
+                path: entry.path,
+                reachable: report.reachable,
+                unreachable: report.unreachable,
+                loose_unreachable: report.loose_unreachable,
+                packed_unreachable: report.packed_unreachable,
+                removed: entry_removed,
+                removed_loose,
+                removed_packed,
+            });
+        }
+        Ok(SidelineGcReport {
+            sidelines,
+            removed,
+            dry_run,
+        })
     }
 
     /// Newest `pack-*.pack` mtime (ns), used by the coarse grace rule for
@@ -7135,6 +7214,9 @@ mod tests {
         commit_files(&repo, "first");
         repo.migrate_format().unwrap();
         repo.add_sideline("sub").unwrap();
+        // The central backup is written by `sideline add` (v1.2 package F);
+        // pack explicitly so this test also holds on its own.
+        repo.pack_sideline("sub").unwrap();
 
         write(&dir, "b.txt", "two\n");
         repo.add_paths(&["b.txt".to_owned()]).unwrap();
@@ -8278,6 +8360,49 @@ mod tests {
         assert_eq!(report.removed_loose, 1);
         assert_eq!(report.kept_loose, 0);
         assert!(!repo.store().exists(orphan));
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn gc_sidelines_keeps_reachable_and_removes_an_orphan() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+        repo.pack_sideline("sub").unwrap();
+
+        // Commit inside the sideline, then reset past it: the commit, its tree
+        // and its blob are now unreachable in the sideline's own store.
+        let nested = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
+        let base = nested.head().unwrap();
+        write(&dir, "sub/b.txt", "orphan\n");
+        nested.add_paths(&["b.txt".to_owned()]).unwrap();
+        let orphan = nested.commit("orphan").unwrap();
+        nested.reset_hard(&base.to_hex()).unwrap();
+        let reachable = nested.head().unwrap();
+        assert!(nested.store().exists(orphan));
+
+        let report = repo.gc_sidelines(true).unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.sidelines.len(), 1);
+        let entry = &report.sidelines[0];
+        assert_eq!(entry.path, "sub");
+        assert!(entry.unreachable.contains(&orphan), "{entry:?}");
+        assert!(
+            nested.store().exists(orphan),
+            "gc --sidelines --dry-run deleted an object"
+        );
+
+        let report = repo.gc_sidelines(false).unwrap();
+        assert!(!report.dry_run);
+        assert_eq!(report.removed, report.sidelines[0].removed);
+        assert!(report.removed > 0, "{report:?}");
+        assert!(!nested.store().exists(orphan));
+        assert!(nested.store().exists(reachable));
+        assert!(nested.fsck_all_lines().unwrap().ok());
         assert!(repo.fsck_all_lines().unwrap().ok());
     }
 

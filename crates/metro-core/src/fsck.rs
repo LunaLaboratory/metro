@@ -1,11 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-use metro_domain::{LineId, ObjectId};
+use metro_domain::{LineId, Object, ObjectId, TreeEntryKind, MAX_TREE_DEPTH};
 use metro_storage::ObjectStore;
 
 use crate::error::CoreError;
-use crate::reachability::{self, LineSnapshot, ReachabilityError, Roots};
+use crate::reachability::{self, LineSnapshot, ReachabilityError, RootKind, Roots};
+use crate::repository::Repository;
+use crate::sideline::{self, Sidelines};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsckIssue {
@@ -141,12 +143,199 @@ fn add_file_warnings(metro_dir: &Path, report: &mut FsckReport) -> Result<(), Co
     Ok(())
 }
 
+/// Collect the Mount entries of a verified commit's tree using the fsck cache.
+/// No object is read again; the tree structure was already decoded.
+fn mounts_in_tree(
+    cache: &reachability::VerifiedObjects,
+    tree_id: ObjectId,
+    found: &mut BTreeSet<(String, ObjectId)>,
+) {
+    let mut visited = HashSet::new();
+    collect_mounts(cache, tree_id, "", 0, &mut visited, found);
+}
+
+fn collect_mounts(
+    cache: &reachability::VerifiedObjects,
+    tree_id: ObjectId,
+    prefix: &str,
+    depth: usize,
+    visited: &mut HashSet<ObjectId>,
+    found: &mut BTreeSet<(String, ObjectId)>,
+) {
+    if depth > MAX_TREE_DEPTH || !visited.insert(tree_id) {
+        return;
+    }
+    let Some(Object::Tree(tree)) = cache.objects.get(&tree_id) else {
+        return;
+    };
+    for entry in tree.entries() {
+        let path = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{prefix}/{}", entry.name)
+        };
+        match entry.kind {
+            TreeEntryKind::Mount => {
+                found.insert((path, entry.id));
+            }
+            TreeEntryKind::Tree => {
+                collect_mounts(cache, entry.id, &path, depth + 1, visited, found)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn head_tree(cache: &reachability::VerifiedObjects, head: ObjectId) -> Option<ObjectId> {
+    match cache.objects.get(&head) {
+        Some(Object::Commit(commit)) => Some(commit.tree()),
+        _ => None,
+    }
+}
+
+/// Verify every sideline Mount of the current trees (docs/LINES.md §5):
+///
+/// 1. the mount path exists in the worktree and contains `.metro_sideline`,
+/// 2. the sideline repository opens and its HEAD equals the mount head,
+/// 3. the central backup pack (`.metro/sidelines/<id>/objects`) contains every
+///    object reachable from the mount head.
+///
+/// Problems are errors, not warnings. The function is only called when the
+/// reachability walk actually saw a Mount, so repositories without sidelines
+/// pay nothing.
+fn add_mount_checks(
+    report: &mut FsckReport,
+    worktree_root: &Path,
+    metro_dir: &Path,
+    max_object_size: u32,
+    max_path_bytes: usize,
+    heads: &[ObjectId],
+    cache: &reachability::VerifiedObjects,
+) -> Result<(), CoreError> {
+    let mut found = BTreeSet::new();
+    for head in heads {
+        if let Some(tree) = head_tree(cache, *head) {
+            mounts_in_tree(cache, tree, &mut found);
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let registry = Sidelines::read(metro_dir)?;
+
+    for (path, head) in found {
+        let dir = match crate::worktree::safe_worktree_path(worktree_root, &path) {
+            Ok(dir) => dir,
+            Err(error) => {
+                report.error("mount_path", format!("mount {path}: {error}"));
+                continue;
+            }
+        };
+        if !dir.join(sideline::SIDELINE_DIR).is_dir() {
+            report.error(
+                "mount_checkout",
+                format!(
+                    "mount {path}: {} does not contain {}",
+                    dir.display(),
+                    sideline::SIDELINE_DIR
+                ),
+            );
+            continue;
+        }
+        let nested = match Repository::open_named(&dir, sideline::SIDELINE_DIR) {
+            Ok(nested) => nested,
+            Err(error) => {
+                report.error(
+                    "mount_open",
+                    format!("mount {path}: cannot open sideline repository: {error}"),
+                );
+                continue;
+            }
+        };
+        match nested.head() {
+            Ok(nested_head) if nested_head == head => {}
+            Ok(nested_head) => report.error(
+                "mount_head",
+                format!(
+                    "mount {path}: sideline HEAD {nested_head} does not match mount head {head}"
+                ),
+            ),
+            Err(error) => report.error(
+                "mount_open",
+                format!("mount {path}: cannot read sideline HEAD: {error}"),
+            ),
+        }
+
+        let Some(entry) = registry.sidelines.values().find(|entry| entry.path == path) else {
+            report.error(
+                "mount_registry",
+                format!(
+                    "mount {path}: not registered in {}",
+                    sideline::SIDELINES_FILE
+                ),
+            );
+            continue;
+        };
+        let pack_root = sideline::pack_dir(metro_dir, &entry.id);
+        if !pack_root.join("objects").is_dir() {
+            report.error(
+                "mount_pack",
+                format!(
+                    "mount {path}: central backup {} is missing; run `metro line sideline pack {path}`",
+                    pack_root.display()
+                ),
+            );
+            continue;
+        }
+        let pack = ObjectStore::new(&pack_root, max_object_size);
+        let mut roots = Roots::default();
+        roots.push(head, RootKind::Mount, format!("mount {path} head"));
+        let analysis = reachability::walk(&pack, &roots, max_path_bytes);
+        for issue in &analysis.errors {
+            report.error(
+                "mount_pack",
+                format!("mount {path}: central backup: {}", issue.message),
+            );
+        }
+        let missing: Vec<ObjectId> = analysis
+            .reachable
+            .iter()
+            .copied()
+            .filter(|id| !pack.exists(*id))
+            .collect();
+        if !missing.is_empty() {
+            const LISTED: usize = 10;
+            let listed: Vec<String> = missing
+                .iter()
+                .take(LISTED)
+                .map(|id| id.to_string())
+                .collect();
+            let more = if missing.len() > LISTED {
+                format!(" (+{} more)", missing.len() - LISTED)
+            } else {
+                String::new()
+            };
+            report.error(
+                "mount_pack",
+                format!(
+                    "mount {path}: central backup is missing {} object(s): {}{more}",
+                    missing.len(),
+                    listed.join(", ")
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Check a single line (the current line of a repository handle).
 pub fn run(
     store: &ObjectStore,
     metro_dir: &Path,
+    worktree_root: &Path,
     line_id: LineId,
     max_path_bytes: usize,
+    max_object_size: u32,
 ) -> Result<FsckReport, CoreError> {
     let label = line_id.to_hex();
     let mut report = FsckReport::default();
@@ -162,6 +351,22 @@ pub fn run(
     // Every object was verified once; keep the fsck counters exact.
     report.stats.objects = ids.len();
     report.stats.header_reads = ids.len();
+
+    if analysis.stats.mounts > 0 {
+        let heads: Vec<ObjectId> = match snapshot.head {
+            Some(head) if !head.is_zero() => vec![head],
+            _ => Vec::new(),
+        };
+        add_mount_checks(
+            &mut report,
+            worktree_root,
+            metro_dir,
+            max_object_size,
+            max_path_bytes,
+            &heads,
+            &cache,
+        )?;
+    }
 
     // An unreadable ref means "we do not know what is reachable"; reporting an
     // unreachable list then would be misleading (and gc would refuse anyway).
@@ -205,14 +410,17 @@ pub fn add_pack_problems(report: &mut FsckReport, store: &ObjectStore) -> Result
 pub fn run_all(
     store: &ObjectStore,
     metro_dir: &Path,
+    worktree_root: &Path,
     inputs: &reachability::RootInputs<'_>,
     max_path_bytes: usize,
+    max_object_size: u32,
 ) -> Result<FsckReport, CoreError> {
     let mut merged = FsckReport::default();
     let (ids, cache) = verify_objects(store, &mut merged)?;
     let mut warnings = BTreeSet::new();
     let mut roots = Roots::default();
     let mut refs_readable = true;
+    let mut line_heads = BTreeSet::new();
 
     for (id, name) in inputs.lines {
         let snapshot = reachability::snapshot_line_cached(&cache, metro_dir, *id, name);
@@ -222,6 +430,11 @@ pub fn run_all(
         roots.errors.extend(snapshot.roots.errors);
         roots.entries.extend(snapshot.roots.entries);
         refs_readable &= snapshot.head.is_some();
+        if let Some(head) = snapshot.head {
+            if !head.is_zero() {
+                line_heads.insert(head);
+            }
+        }
     }
 
     // Tags and tombstones must point at commits. Their heads are roots either
@@ -261,6 +474,19 @@ pub fn run_all(
     merge_walk_stats(&mut merged, &analysis);
     merged.stats.objects = ids.len();
     merged.stats.header_reads = ids.len();
+
+    if analysis.stats.mounts > 0 {
+        let heads: Vec<ObjectId> = line_heads.into_iter().collect();
+        add_mount_checks(
+            &mut merged,
+            worktree_root,
+            metro_dir,
+            max_object_size,
+            max_path_bytes,
+            &heads,
+            &cache,
+        )?;
+    }
 
     if refs_readable {
         mark_unreachable(&ids, &analysis.reachable, &mut merged);
@@ -481,5 +707,72 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("audit log")));
+    }
+
+    fn sideline_repo(dir: &TestDir) -> Repository {
+        let mut repo = repo(dir);
+        fs::create_dir_all(dir.0.join("sub")).unwrap();
+        fs::write(dir.0.join("sub/a.txt"), b"one\n").unwrap();
+        repo.stage_file("sub/a.txt").unwrap();
+        repo.commit("first").unwrap();
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+        repo.pack_sideline("sub").unwrap();
+        repo
+    }
+
+    #[test]
+    fn mount_head_mismatch_is_an_error() {
+        let dir = TestDir::new();
+        let repo = sideline_repo(&dir);
+
+        // A sideline commit that was not merged moves the nested HEAD past the
+        // mount entry recorded in the parent tree.
+        let nested =
+            Repository::open_named(dir.0.join("sub"), crate::sideline::SIDELINE_DIR).unwrap();
+        fs::write(dir.0.join("sub/b.txt"), b"two\n").unwrap();
+        nested.stage_file("b.txt").unwrap();
+        nested.commit("second").unwrap();
+
+        let report = repo.fsck().unwrap();
+        assert!(!report.ok(), "fsck accepted a stale mount head");
+        assert!(
+            report.errors.iter().any(|issue| issue.code == "mount_head"),
+            "errors: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn missing_sideline_pack_object_is_an_error() {
+        let dir = TestDir::new();
+        let repo = sideline_repo(&dir);
+
+        let nested =
+            Repository::open_named(dir.0.join("sub"), crate::sideline::SIDELINE_DIR).unwrap();
+        let head = nested.head_commit().unwrap().unwrap();
+        let (entries, _) =
+            crate::tree::flatten_tree_with_mounts(nested.store(), head.tree()).unwrap();
+        let blob = entries[0].blob_id;
+        let mut sidelines = repo.list_sidelines().unwrap();
+        let entry = sidelines.remove(0);
+        let hex = blob.to_hex();
+        let path = crate::sideline::pack_dir(repo.metro_dir(), &entry.id)
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        assert!(path.is_file(), "pack object missing before the test");
+        fs::remove_file(path).unwrap();
+
+        let report = repo.fsck().unwrap();
+        assert!(!report.ok(), "fsck accepted an incomplete central pack");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "mount_pack" && issue.message.contains(&hex)),
+            "errors: {:?}",
+            report.errors
+        );
     }
 }
