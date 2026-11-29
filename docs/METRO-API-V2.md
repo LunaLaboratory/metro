@@ -2,7 +2,7 @@
 
 - 版: 1.3
 
-- 状態: **仕様決定済み（2026-11-19）。実装前**
+- 状態: **実装済み（`repo.apply` / `repo.blob` / `repo.diff_page`）**
 - 関連: `METRO-API.md`（v1、凍結）、`TIMETABLE.md`（v0.1）、`ADDON-V2.md`、`VRW-API.md`
 - 目的: `addon.api = 2` の write メソッド、capability、長い `repo.apply` を v1 と分離して固定する。
 

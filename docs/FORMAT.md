@@ -11,7 +11,7 @@
 ## 0. バージョン運用（D6、2026-11-07 決定）
 
 - **v0.1.x**: v1 を凍結する。wire 変更は行わない（互換な明確化のみ）。
-- **v0.2**: v2 を追加する（chunking / Mount / 署名）。v2 reader は v1 を読める。`metro migrate` で v1 → v2 に移行し、v0.2 以降の書き込みは常に v2。
+- **v0.2**: v2 を追加する（chunking / Mount / 署名）。v2 reader は v1 を読める。`metro migrate` で v1 → v2 に移行する。v0.2 以降、index は常に v2、tree は Mount / ChunkList を含むときだけ v2、commit は署名時だけ v2。
 - **v0.3**: v1 の read 対応を落とす場合は v0.2 のリリースノートで告知する。
 
 ---
@@ -209,7 +209,7 @@ flags:      u32      # bit0 = chunked（v0.3+）。bit1..31 は予約（0）
 - Windows: `volume_serial: u64` + `file_id: u128`（16 バイト）
 - `file_id` は stat cache のヒント。正しさの根拠にしない。
 
-- `head` / `index_generation` は **診断用のヒント**。単一 writer の v0.1 では、これらを理由に add/commit を拒否しない。
+- `head` / `index_generation` は診断用のヒントだが、v0.2 以降は不一致時に `RebaseRequired` で add/commit を拒否する（`metro index rebase` で解消）。
 - `checksum` が不一致なら `CorruptIndex`。
 - `entry_count` は最大 1,000,000。
 - entries は `path` の UTF-8 バイト列で**厳密に昇順**。重複・未ソートは `CorruptIndex`。
@@ -257,7 +257,7 @@ email = "..."
 ```
 
 - `format_version` が未知なら `UnsupportedRepositoryFormat` で拒否する。v0.2 は 1 または 2 を読む。
-- `format_version` は**機能ゲート**であり、保存形式の版ではない。`1` は Mount / sideline を作らない（`metro migrate` で `2` に上げる）。object は v0.2 以降、常に tree v2 / commit v2 / index v2 で書くため、`format_version = 1` の repo でも 保存形式は v2 である。
+- `format_version` は**機能ゲート**であり、保存形式の版ではない。`1` は Mount / sideline を作らない（`metro migrate` で `2` に上げる）。index は常に v2、tree は Mount / ChunkList を含むときだけ v2、commit は署名時だけ v2 を書く。`format_version = 1` の repo でも index は v2 である。
 - v1.0 の `metro init` は `1` を書き、`line sideline add` が自動で `2` に上げる。 これは互換のための遅延移行であり、wire の変更ではない。
 - v2 は Mount（tree kind=3）を許す。既存の v1 tree はそのまま読める。
 - `metro migrate` は `format_version` を 2 に上げる（lazy migration。tree を書き換えない）。

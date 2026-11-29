@@ -9,7 +9,7 @@
 
 ## 0. 方針
 
-1. **format を凍結するのは最後**。v0.2 の chunking / Mount / 署名を入れるまで v1 を freeze しない。
+1. **format を凍結するのは最後**。v0.2 の chunking / Mount / 署名を入れるまで v1 を freeze しない（1.0.0 で freeze 済み）。
 2. **安全性 > 機能**。電源断・移植性・破損検出が通らない限り、branch / merge / remote を積まない。
 3. **v0.1 の約束を壊さない**。untracked を消さない、dirty を上書きしない、ref は存在しない object を指さない。
 4. 各段階に **測定可能な完了条件**を置く。機能一覧ではなく、テストと数値で判定する。
@@ -430,7 +430,7 @@ v0.2.0 line 基本
 | 壊れた HEAD の復旧 | 実装済み（未リリース） | `recover --list` / `--to` / `fsck --prune-corrupt` |
 | 配布（x86_64 / ARM64） | 0.3.8 まで完了 | `v0-3-8.tar.gz`、glibc 2.17、ARM64 は cross-build + RPi4 smoke 済み |
 | 公式サイト公開 | **package 配信開始（2026-11-28）** | `https://nekomakura.space/metro`、0.3.3 公開（クライアント URL も新ホスト）。addon index の 4 未決は残る |
-| v1.0 format freeze | 未着手 | 前提タスクが残る |
+| v1.0 format freeze | 完了（1.0.0） | `FORMAT-FREEZE.md` に版表と変更規則を固定 |
 
 ### 7.2 残タスク（優先順）
 
@@ -480,7 +480,7 @@ v0.2.0 line 基本
 
 ### 7.3 クリティカルパス
 
-- **0.3.2 → 公式サイト公開**が現在のリリースクリティカルパス。
+- v1.0.0 / 1.0.1 は公開済み。次は v1.1 / v1.2 の変更を 1.2.0 としてリリースするのがクリティカルパス。
 - **format freeze は 1.0.0 で宣言済み**。以降の形式変更は major bump + migration のみ。
   `FORMAT-FREEZE.md` は candidate であり、宣言は v1.0 まで行わない。
 - v0.4 の daemon は addon session / GC root / capability が揃っているため、
@@ -493,6 +493,6 @@ v0.2.0 line 基本
   既定 critical を維持し、unsafe はベンチ・デモ専用とする。
 - 公式サイトの未決 4 件が配布を止めている。サイト無しでも 0.3.2 の
   ローカル成果物と tag は作れる。
-- remote CLI は無効のまま（`REMOTE_CLI_ENABLED = false`）。collaboration を
+- remote CLI は有効（`REMOTE_CLI_ENABLED = true`、CI で `v0.3-remote` を実行）。collaboration を
   対外機能として出す前に有効化と spec 実行が必要。
 - `metro-sync` / delta pack / daemon は未実装であり、v1.0 の説明に含めない。

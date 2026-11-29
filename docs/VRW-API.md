@@ -2,7 +2,7 @@
 
 - 版: 2.1
 
-- 状態: **仕様決定済み（2026-11-19）。実装前**
+- 状態: **実装済み（現行 API は `crates/metro-vrw/src/lib.rs`。経緯は §10 以降）**
 - 関連: `VRW.md` §3–§5、`DECISIONS.md` D33
 - 目的: `metro-vrw` の型・lock・path・transaction を実装可能な粒度で固定する。
 

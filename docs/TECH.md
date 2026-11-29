@@ -1,5 +1,7 @@
 # metro v0.1 技術仕様
 
+> 注意: 本書は v0.1 時点の設計メモ。現行の形式仕様は `FORMAT.md` / `FORMAT-FREEZE.md`、pack は `PACK.md`、remote は `REMOTE.md` を参照。
+
 - 版: 0.1-draft
 - 日付: 2026-11-02
 - 状態: 実装前の技術要件

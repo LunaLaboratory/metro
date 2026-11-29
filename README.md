@@ -209,6 +209,7 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
 ## リリース
 
 - 現在: **v1.0.1**（2026-11-30）。`metro --version` は `metro 1.0.1`。
+- `metro` ブランチは v1.1 / v1.2 の変更（CLI UX / lines）を含む（未リリース）。
 - 配布物: `release/v1.0.1/v1-0-1.tar.gz`
   （`windows-x86_64/metro.exe` / `linux-x86_64/metro` / `linux-aarch64/metro`）。
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。

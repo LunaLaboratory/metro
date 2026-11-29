@@ -18,9 +18,9 @@
 | blob payload | v1 | 生バイト |
 | tree payload | v1 / v2 | v2 で Mount（kind=3）と ChunkList（kind=4）。v1 は読み取り専用 |
 | commit payload | v1 / v2 | v2 で Ed25519 署名。v1 は読み取り専用 |
-| ChunkList | v2 | chunked blob。`id[32] || len u32` の交互列 |
+| ChunkList | v2 | chunked blob。`id[32] || len u64` の交互列 |
 | index file | v1 / v2 | v2 で `base_head` / `base_assumed`。flags bit0 = chunked |
-| ref file | v1（固定長 84 bytes） | magic `METROREF` || version u32 || generation || head || checksum |
+| ref file | v1（固定長 84 bytes） | magic `METROREF` || version u32 || head || generation || checksum |
 | config.toml | v1 / v2 | `format_version` は**機能ゲート**（下記 §3） |
 | device config | v1 | `~/.config/metro/device.toml` |
 | Mount | tree v2 kind=3 | sideline の head を指す |
@@ -57,9 +57,10 @@ object / tree / index / pack の版とは独立している。
 
 - `1`: v0.1 互換のゲート。Mount / sideline の作成は `metro migrate` まで不可。
 - `2`: Mount / sideline を許可。
-- object は v0.2 以降、常に tree v2 / commit v2 / index v2 を書く
-  （`metro migrate` は object を書き換えない）。したがって `format_version = 1`
-  の repo でも保存形式は v2 である。
+- index は常に v2 を書く。tree は Mount / ChunkList を含むときだけ v2、
+  commit は署名されたときだけ v2、それ以外は v1 を書く
+  （`metro migrate` は object を書き換えない）。`format_version = 1` の
+  repo でも index は v2 である。
 - v1.0 の `metro init` は `1` を書き、`line sideline add` が自動で `2` に上げる。
   これは互換のための遅延移行であり、wire の変更ではない。
 

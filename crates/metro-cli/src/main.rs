@@ -75,6 +75,7 @@ commands:
   line sideline add <path>
   line sideline list
   line sideline merge <path>
+  line sideline pack <path>
   line sideline restore <path>
   line sideline import <path> --from <pack-dir>
   line sideline remove <path> [--force]
@@ -622,11 +623,44 @@ fn cmd_line_sideline(global: &Global, args: &[String]) -> Result<u8, CliError> {
         "add" => cmd_line_sideline_add(global, rest),
         "list" | "ls" => cmd_line_sideline_list(global, rest),
         "merge" => cmd_line_sideline_merge(global, rest),
+        "pack" => cmd_line_sideline_pack(global, rest),
         "restore" => cmd_line_sideline_restore(global, rest),
         "import" => cmd_line_sideline_import(global, rest),
         "remove" | "rm" => cmd_line_sideline_remove(global, rest),
         other => Err(usage(format!("unknown line sideline subcommand: {other}"))),
     }
+}
+
+fn cmd_line_sideline_pack(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut path: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage(format!("unknown sideline pack option: {value}")))
+            }
+            value => {
+                if path.is_some() {
+                    return Err(usage("sideline pack takes exactly one path"));
+                }
+                path = Some(value.to_owned());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| usage("sideline pack requires a path"))?;
+    let repo = global.open()?;
+    let objects = repo.pack_sideline(&path)?;
+    if json {
+        println!(
+            "{{\"sideline_pack\":{{\"path\":{},\"objects\":{}}}}}",
+            json_string(&path),
+            objects
+        );
+    } else {
+        println!("packed {objects} objects for sideline {path}");
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_line_sideline_restore(global: &Global, args: &[String]) -> Result<u8, CliError> {

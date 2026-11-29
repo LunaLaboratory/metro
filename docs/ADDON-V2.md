@@ -33,7 +33,7 @@ name = "example-tool"
 version = "1.2.3"
 description = "example addon"
 license = "MIT"
-compat.metro = ">=0.3, <0.4"
+compat.metro = ">=1.0.0, <2.0.0"
 
 [addon]
 api = 2

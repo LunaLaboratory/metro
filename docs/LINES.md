@@ -158,7 +158,7 @@ central の tree に sideline の mount がある場合、branchline 作成時�
 - central の pack は **branchline の close / merge 時**に更新する。
 - それまでの未 merge の変更は fork store にしかない。central 単体のバックアップには含まれない。
 
-### 6.3 copy
+### 6.3 copy（未実装、v1.3）
 
 `metro line branchline copy <src> <dst>`:
 
@@ -193,7 +193,7 @@ raw copy（OS のコピー）は、初回 `metro` 実行時に重複 line ID を
 
 `metro line sideline add <path>`:
 
-1. `<path>` が central で追跡済みなら、subtree split で履歴を sideline に移す。
+1. `<path>` が central で追跡済みなら、履歴を sideline に移す（現行実装は first-parent 履歴の再生。merge の第 2 親側は線形化される）。
 2. `<path>/.metro_sideline/` を初期化する。
    - object store / refs / index
    - `general.jsonc`
@@ -205,7 +205,7 @@ raw copy（OS のコピー）は、初回 `metro` 実行時に重複 line ID を
 
 - `.metro_sideline` は独立 repo。central の `.metro` とは別の object store を持つ。
 - central は `<path>` の中身を直接管理しない。
-- 既存履歴を移す場合、subtree split の merge commit / provenance を central の履歴に残す。
+- 既存履歴を移す場合、subtree split の merge commit / provenance を central の履歴に残す（未実装: 現行は provenance commit を作らない）。
 
 ### 7.2 merge
 

@@ -2,7 +2,7 @@
 
 - 版: 2.1
 
-- 状態: **仕様決定済み（2026-11-19）。外部レビュー反映済み。実装前**
+- 状態: **実装済み（V5 完了）。経緯は §15 以降、現行 API は `crates/metro-vrw/src/lib.rs` を参照**
 - 関連: `DECISIONS.md` D23 / D30–D33、`PACKAGE.md`、`BENCHMARK.md`、`METRO-API.md`、`TIMETABLE.md`
 - 詳細仕様:
   - `docs/VRW-API.md`（D33 の型・lock・path）

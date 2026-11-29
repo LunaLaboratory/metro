@@ -16,7 +16,7 @@
 
 | 操作 | 現在の意味 |
 |---|---|
-| `gc --dry-run` / `gc` | 到達不能な **loose** object の一覧・削除。packed は対象外（削除しても `NotFound` を無視するだけ） |
+| `gc` / `gc --dry-run` | 到達不能 object を**報告**する（既定は削除しない）。`gc --prune-now` で削除（既定 14 日の grace、`--force` で age 無視） |
 | `gc --pack` | loose → pack。loose は残す |
 | `gc --prune-packed` | pack に正常に格納済みの loose 重複を削除。到達性は見ない |
 | `gc --compact` | 重複 pack を 1 つに統合。到達性は見ない。既定で入力の版を引き継ぐ（v2 入力は v2 + delta で再書き込み） |
@@ -48,7 +48,7 @@ root は次のすべて。**1 つでも欠けるとデータ消失につなが�
 | 5 | tombstone（end 済み line の head） | `.metro/lines/tombstones.toml` | 取得済み | 維持 |
 | 6 | branchline | 別 worktree。object は central と共有。line ref は 1 に含まれる | 取得済み（1 経由） | 維持 |
 | 7 | sideline 本体 | `<path>/.metro_sideline/objects`（別ストア） | 対象外 | **対象外を明記**（§3.3） |
-| 8 | sideline の中央バックアップ | `.metro/sidelines/<id>/objects` | 対象外（`objects/` の外） | 対象外。将来 `gc --sidelines` |
+| 8 | sideline の中央バックアップ | `.metro/sidelines/<id>/objects` | 対象外（`objects/` の外） | 対象外。`gc --sidelines` は sideline 自身の store を掃除する |
 | 9 | audit ログ | `.metro/audit` | 対象外 | root にしない（履歴であり復元に不要） |
 
 ### 3.1 root 集合の単一実装
@@ -109,7 +109,7 @@ Reachability
 - 以上から、**central GC は sideline が利用する object を削除し得ない**。sideline のデータは
   central GC の前後で変化しない。
 - `.metro/sidelines/<id>/objects`（`pack_sideline` が作る中央バックアップ）は `objects/` の外なので
-  central GC は触らない。掃除は将来 `gc --sidelines` で行う（sideline が登録されている間は残す）。
+  central GC は触らない。掃除は `gc --sidelines` が sideline 自身の store に対して行う（中央 pack は対象外）。
 - 将来、ストア間参照（sideline が central の object を指す等）を導入する場合は、
   **central GC に保護情報を渡す設計を同時に決める**。決めずに参照を追加してはならない。
 
@@ -143,7 +143,7 @@ packed_unreachable = packed - R
 ```
 
 - `gc --dry-run` は両方の件数と id 一覧を出す（CLI は先頭 N 件 + 残件数、`--json` は全件）。
-- 既定は **dry-run しない**（明示 `gc` のみ削除、D9 のまま）。自動実行・grace period は設けない。
+- 既定は **報告のみ**。削除は `gc --prune-now`（既定 14 日の grace、`--force` で age 無視、D9 を更新）。
 
 ## 6. 削除手順（G8）
 
@@ -309,7 +309,7 @@ packed_unreachable = packed - R
 | D19-2 | packed の削除方法 | **到達可能 packed のみの新 pack を作り旧 pack を退役**。§6 の 6c〜6g を条件とする |
 | D19-3 | 到達可能 packed が 0 件のとき | **空 pack を作らず全 pack を退役。到達可能 loose は保持**（§6.2） |
 | D19-4 | `index.next` を root に含めるか | **含める**。解析不能なら GC 中断（§3.2） |
-| D19-5 | sideline を対象に含めるか | **今回の対象外**。ストア境界を §3.3 に明記。将来 `gc --sidelines` |
+| D19-5 | sideline を対象に含めるか | **今回の対象外**。ストア境界を §3.3 に明記。`gc --sidelines`（1.2 で実装、sideline store のみ） |
 
 未決のまま残すもの: pack 内 delta（無関係）、`gc` の既定 worker 数（既存 `METRO_PACK_WORKERS` に従う）。
 

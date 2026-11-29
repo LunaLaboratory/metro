@@ -106,6 +106,8 @@ unsafe の電源断では、ref が存在しない commit を指すこと、ま�
 
 > `recover --list` の時刻表示は 0.3.5 で修正済み（以前は 1970 年になっていた）。
 
+- v1.1 以降、`recover --to` は staged 変更を target の tree に重ねて staged のまま保持する（worktree は変更しない）。
+
 `recover --to` の後も、失われた tail の壊れた object が store に残るため、
 `fsck` は error を返すことがある。これは HEAD から到達不能な object の破損であり、
 復旧自体は完了している。`metro fsck --prune-corrupt` で削除できる（2/2 検証）。
