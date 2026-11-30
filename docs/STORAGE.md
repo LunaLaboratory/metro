@@ -1,8 +1,8 @@
-# metro v0.1 STORAGE
+# metro STORAGE
 
-- 版: 1.0-draft
-- 状態: v0.1 の永続化・原子性・データ安全の規範
-- 日付: 2026-11-02
+- 版: 1.1
+- 状態: 現行実装（v1.0.x）の永続化・原子性・データ安全の規範
+- 日付: 2026-11-30（初版 2026-11-02）
 - 関連: `FORMAT.md`（wire format）、`TRANSACTIONS.md`（commit point）、`RECOVERY.md`（復旧）
 
 ---
@@ -18,24 +18,25 @@
 ├── objects/
 │   ├── <xx>/<62hex>           # object files
 │   └── tmp/                   # object 一時ファイル
-├── packs/                     # v0.3（D14）
+├── packs/                     # D14
 │   ├── pack-<id>.pack
 │   ├── pack-<id>.idx
 │   └── tmp/                   # pack/index 一時ファイル
 ├── lines/
 │   └── <line-id>/
-│       └── index              # index v1
+│       └── index              # index v2
 ├── audit/
 │   └── log.jsonl              # plain append
 ├── locks/
-│   ├── write.lock             # persistent writer lock
-│   └── packs.lock             # pack-set shared / exclusive lock（v0.3）
-└── tmp/                       # index/ref/config の一時ファイル
+│   ├── write.lock             # repo-wide writer lock（永続）
+│   ├── lines/<line-id>.lock   # per-line lock
+│   └── packs.lock             # pack-set shared / exclusive lock
 ```
 
-- v0.1 は 1 line（`central`）のみ。`line-id` は `config.toml` に記録する。
-- `checkouts/` / `trash/` / `transactions/` / `recovery/` / `gc/` は v0.2 以降。v0.1 では作らない。
-- `refs/tags/` は v0.2。v0.1 では作らない。
+- `central` は repo ごとに 1 つ。line は `lines/<line-id>/` に複数持てる。
+- branchline の checkout は `.metro/branches/<name>`、end の trash は
+  `.metro/trash/<name>-<ts>`。`transactions/` / `recovery/` / `gc/` は作らない。
+- `refs/tags/` は tag を 84 バイトの ref として持つ。
 - `.metro` は central の status / add から除外する。
 - ルートの working tree が central の checkout。
 
@@ -55,40 +56,45 @@
 
 - object は header を非圧縮、payload を zstd 圧縮して書く（`FORMAT.md` §3）。
 - object の temp は `objects/tmp/` に置く。`objects/<xx>/` への rename は同一ボリューム。
-- ref / index / config の temp は `.metro/tmp/` に置く。
-- temp file 名は `<pid>-<random>.tmp`。内容の意味は持たせない。
-- Windows の atomic replace は `ReplaceFileW` 相当を使う。`std::fs::rename` は既存ファイルを置換できない場合があるため、`tempfile` の persist / `MoveFileExW` をラップする。
+- ref / index / config の temp は**最終パスと同じディレクトリ**に置く（atomic rename のため）。
+  共通の `.metro/tmp/` は使わない。
+- temp file 名は `<pid>-<counter>.tmp`。内容の意味は持たせない。
+- 置換は `fs::rename`（Windows は MoveFileEx 相当）を最大 5 回 retry する。
+  `tempfile::persist` は使わない。
 - Unix では rename 後に親ディレクトリを fsync する。これを省略すると、電源断で rename が失われる可能性がある。
-- **directory fsync はバッチ化できる**（`write_deferred` + `flush_pending_dirs`）。各 object の file fsync は維持し、directory だけをまとめて同期する。deterministic な順序として、add は index 更新前、commit は ref 更新前に flush する。
+- **directory fsync はバッチ化できる**（`write_object_deferred` + `flush_pending`）。各 object の file fsync は維持し、directory だけをまとめて同期する。deterministic な順序として、add は index 更新前、commit は ref 更新前に flush する。
 - Windows にはディレクトリ fsync がない。file の FlushFileBuffers と replace を使い、directory の耐久性は best-effort とする。この差は `STORAGE.md` の検証項目に含める。
 
 ---
 
 ## 3. Durability
 
-v0.1 の `config.toml`:
+`config.toml`:
 
 ```toml
 [durability]
 mode = "critical"
 ```
 
-- v0.1 は `critical` のみ。
-- `critical` の意味:
-  1. object / tree / commit を書く
-  2. 各 object の file を fsync する（directory fsync はバッチでまとめる）
-  3. object の親ディレクトリを flush で fsync する
-  4. 参照先 object の存在と型（header）を検証する（内容 hash は fsck）
-  5. ref を temp に書き、fsync する
-  6. ref を atomic replace する
-  7. ref の親ディレクトリを fsync する
-  8. ここまでで commit 成立
-  9. index を更新する（後述）
-  10. audit を append する（best-effort）
+- 既定は `critical`。`unsafe` は fsync を省く opt-in（D30、`DURABILITY-UNSAFE.md`）。
+  `none` / `all` という mode は無い。
+- `unsafe` でも temp → rename の atomic replace は維持する。電源断時の耐久性だけを落とす。
+
+`critical` の意味:
+
+1. object / tree / commit を書く
+2. 各 object の file を fsync する（directory fsync はバッチでまとめる）
+3. object の親ディレクトリを flush で fsync する
+4. 参照先 object の存在と型（header）を検証する（内容 hash は fsck）
+5. ref を temp に書き、fsync する
+6. ref を atomic replace する
+7. ref の親ディレクトリを fsync する
+8. ここまでで commit 成立
+9. index を更新する（後述）
+10. audit を append する（best-effort）
 
 - **object の file fsync 前に ref を更新してはならない。** directory fsync はバッチ化できるが、ref 更新前に flush 済みであること。
-- ref が指す object が存在しない状態は `CorruptRepository`。書き込みを拒否する。
-- `none` / `all` は v0.2。v0.1 では設定を受け付けない。
+- ref が指す object が存在しない状態は破損（`ObjectNotFound` / `CorruptObject`）。書き込みを拒否する。
 
 ---
 
@@ -110,27 +116,43 @@ mode = "critical"
 - `index.next` は「ref 更新後に適用する index」を表す。
 - crash 後に `index.next` が残っている場合:
   - `index.next.head == ref.head` かつ `index.next.index_generation == ref.generation` なら rename して完了。
-  - 一致しなければ破棄する（ref 更新前に crash した）。
-- `index` の `head` / `index_generation` は診断用。単一 writer の v0.1 では、これらを理由に add/commit を拒否しない。
+  - 一致せず、現在の index が ref と一致するなら next を破棄する（ref 更新前に crash した）。
+  - next も index も ref と一致しない場合は next を破棄し、`RebaseRequired` で停止する
+    （`metro index rebase` または `fsck --rebuild-index` が必要）。
+- index の `head` / `index_generation` は**診断用のヒントではない**。現在の ref と一致しない
+  index で add / commit すると `RebaseRequired` で停止する（v0.3 以降）。
+  staged 変更を新しい HEAD に載せ替えるには `metro index rebase`、staged を捨てて
+  HEAD から作り直すには `metro fsck --rebuild-index` を使う。自動 rebase はしない。
 - `reset --soft` は index の entry を変えず、head / generation だけを新しい ref に合わせる。
 - `reset --mixed` は新しい ref から index を再構築する。
 - `index` が破損した場合は `metro fsck --rebuild-index` で HEAD から再構築する。staged 変更は失われるため、明示操作にする。
 
 ---
 
-## 5. 単一 writer / 複数 reader
+## 5. 書き込みロック
 
-v0.1 は **Single Writer / Multiple Reader**。
+書き込みは **repo lock → line lock** の階層で直列化する。
 
-- 書き込みコマンドは `.metro/locks/write.lock` に対して `fs4` の排他ロックを取る。
-- `write.lock` は **削除しない persistent file**。lock ファイルを unlink すると、待機中のプロセスが別 inode をロックする事故が起きる。
+| lock | ファイル | 範囲 |
+|---|---|---|
+| repo lock | `.metro/locks/write.lock` | repo 全体。line lock より先に取る |
+| line lock | `.metro/locks/lines/<line-id>.lock` | その line の index / ref / checkout |
+| pack lock | `.metro/locks/packs.lock` | pack set の shared（reader）/ exclusive（pruner） |
+| audit lock | `.metro/audit/log.lock` | audit 1 行 append |
+
+- すべて `fs4` の OS レベル排他。ロックファイルは**削除しない persistent file**。
+  unlink すると待機中のプロセスが別 inode をロックする事故が起きる。
 - OS がプロセス終了時に lock を解放するため、stale lock の自動削除は不要。
-- 読み取りコマンドは lock を取らない。ref / index は atomic replace なので、reader は古いか新しいかのどちらかを読む。
-- lock 取得の timeout は既定 5 秒。取得できなければ `RepositoryBusy`（retryable）。
-- `unlock` コマンドは v0.1 では提供しない。
-- recovery は writer lock の下で、書き込みコマンドの開始時に実行する。
-
-将来の line 単位 lock は v0.2 以降。v0.1 の `write.lock` は repo-wide。
+  `unlock` コマンドは提供しない。
+- 通常の line 操作（add / commit / checkout）は repo lock を取らず、その line の
+  line lock だけを取る。これにより別 line の commit は並列に進める。
+- `gc` / `branchline` / repo metadata の更新は repo lock を取り、必要なら全 line lock を
+  ID 順に取る。
+- reader は通常 lock を取らない。ref / index は atomic replace なので、reader は
+  古いか新しいかのどちらかを読む。index と ref の不整合を検出した場合だけ
+  line lock を取って再確認する。
+- lock 取得の timeout は既定 5 秒。取得できなければ `LockBusy`（retryable、exit 4）。
+- recovery は対象 line の line lock の下で、書き込みコマンドの開始時に実行する。
 
 ---
 
@@ -150,7 +172,9 @@ v0.1 は **Single Writer / Multiple Reader**。
 - `--force` は明示操作。staged / dirty を上書きする（untracked は上書き・削除しない）。
 - 未追跡の同名 file がある場合、上書きせず拒否する。
 - symlink の親子衝突（`a` が symlink で `a/b` が entry）を拒否する。
-- Windows の reparse point / junction は v0.1 では拒否する。symlink は `FORMAT.md` の mode 120000 と `config.toml` の `symlinks` 設定に従う。v0.1 は Windows でテキスト代替を既定にする。
+- Windows の reparse point / junction は拒否する。symlink は stage / checkout とも
+  に扱わない（`SymlinkUnsupported` / `skipped_symlinks` として報告）。`config.toml` に
+  `symlinks` 設定は無い。`mode=120000` は decode 専用で、v1.x は symlink を保存しない。
 
 #### 6.2.1 checkout の durability（D16）
 
@@ -182,7 +206,8 @@ v0.1 は **Single Writer / Multiple Reader**。
 4. commit の tree / parents の存在
 5. tree の name / mode / kind / 重複 / 深さ / path 長 / symlink 親子衝突
 6. index の checksum / entry / blob_id の存在
-7. `objects/tmp` / `packs/tmp` / `tmp` の不完全 temp file
+7. `.metro` 配下の `*.tmp`（`objects/tmp` / `packs/tmp` / 同一ディレクトリの atomic write temp）と
+   worktree 直下の `.metro-tmp-*` の不完全 temp file
 8. 到達不能 object（report のみ。削除しない）
 9. `index.next` の残骸（ref と一致すれば rename、しなければ report）
 10. pack の magic / version / count / checksum / index の整合（D14）
@@ -194,7 +219,7 @@ v0.1 は **Single Writer / Multiple Reader**。
 
 ---
 
-## 7.1 pack（v0.3、D14）
+## 7.1 pack（D14）
 
 - 形式・公開順序・検証は `PACK.md`。`objects/` と `packs/` は共存する。
 - 読み込みは **loose 優先、なければ pack index**。`object_type` / `exists` は pack index のメタデータのみで答える（I/O なし）。
@@ -217,9 +242,9 @@ v0.1 は **Single Writer / Multiple Reader**。
 
 - バックアップ対象は `.metro/` と working tree。
 - `.metro/objects/` は content-addressed。`fsck` が通れば object は完全。
-- `audit/log.jsonl` は plain append。v0.1 では正しさの根拠にしない。
+- `audit/log.jsonl` は plain append。正しさの根拠にはしない。
 - 復元後は `metro fsck` を実行する。
-- リポジトリ移動時は `.metro` 内に絶対パスを保存しない（v0.1 は 1 line・外部 checkout なし）。
+- リポジトリ移動時は `.metro` 内に絶対パスを保存しない（branchline の `repo` は相対パス）。
 
 ---
 
@@ -231,12 +256,12 @@ v0.1 は **Single Writer / Multiple Reader**。
 | directory fsync | 可能 | なし（best-effort） |
 | atomic replace | `rename` | `ReplaceFileW` 相当 |
 | file identity | dev + ino | volume serial + 128-bit file ID |
-| symlink | 実体 | 既定はテキスト代替 |
-| reparse point | n/a | v0.1 は拒否 |
+| symlink | 実体 | 保存・checkout とも非対応（拒否） |
+| reparse point | n/a | 拒否 |
 | long path | n/a | long path 有効化を前提。失敗時は明示エラー |
 | case sensitivity | 区別 | 大小文字衝突を検出 |
 
-v0.1 の受け入れ条件には、Windows と Linux の両方で `fsck` が通ることを含める。ARM64 は Linux と同じ経路で検証する。
+受け入れ条件には、Windows と Linux の両方で `fsck` が通ることを含める。ARM64 は Linux と同じ経路で検証する。
 
 ---
 

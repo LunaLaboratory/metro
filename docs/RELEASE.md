@@ -10,8 +10,8 @@
 sh scripts/ci.sh
 ```
 
-- 10 spec が strict で green であること（skip は環境依存。2026-11-21 の WSL では
-  1,798 passed / 7 skipped）。
+- 11 spec が strict で green であること（`v0.3-remote` を含む）。加えて
+  `v0.3-official` が debug override で green。skip は環境依存のため固定の passed 数は書かない。
 - Node 22 以上が必要（`v0.3-addon`）。22 未満は CI が起動時に拒否する。
   2026-11-19 は Node 22.14.0 と 24.22.3 で確認済み。
 - `cargo-deny` / `cargo-audit` も green であること。
@@ -155,7 +155,7 @@ npm publish --access public
 
 - daemon / addon 自動実行は v0.4 まで実装しない（D25）。
 - device-scope の install registry は作らない（D26）。package は project-local。
-- reflash の HTTP 取得は公式 index の運用開始まで無効のまま。
+- reflash の HTTP 取得は `addon cache reflash --fetch` の opt-in。既定は cache-only。
 - `@neko-makura/metro` の npm 公開は保留。
 
 ## 6. 検証結果

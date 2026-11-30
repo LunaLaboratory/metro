@@ -39,14 +39,14 @@
 ```text
 central/
 ├── .metro/
-│   ├── general.jsonc                 # 設定の正本
-│   ├── branchlines.jsonc             # central branchline 登録
-│   ├── sidelines.jsonc               # central sideline 登録
+│   ├── config.toml                   # 設定
+│   ├── branchlines.toml              # central branchline 登録
+│   ├── sidelines.toml                # central sideline 登録
 │   ├── sideline/<id>/pack            # sideline の object pack
 │   ├── branchline/<id>/sideline/<fork-id>/pack
 │   ├── locks/
-│   ├── transactions/
-│   └── recovery/
+│   ├── transactions/                 # 未実装
+│   └── recovery/                     # 未実装
 ├── .metroignore
 └── project/
     ├── project1/
@@ -58,8 +58,8 @@ branch/                                # branchline_root
 └── central/
     └── along/
         ├── .metro_branchline/
-        │   ├── general.jsonc         # branchline ローカル設定
-        │   ├── sidelines.jsonc       # fork sideline のローカル登録
+        │   ├── branchline.toml       # branchline ローカル設定
+        │   ├── sidelines.toml        # fork sideline のローカル登録
         │   └── index
         ├── .metroignore
         ├── .metrobranch-ignore
@@ -73,7 +73,7 @@ sidebranch/                            # sidebranch_root
         └── .metro_branchline/         # sideline の .metro_sideline を指す
 ```
 
-- `branchline_root` / `sidebranch_root` は central の `.metro/general.jsonc` で変更できる。
+- `branchline_root` / `sidebranch_root` は central の `.metro/config.toml` で変更できる（未実装）。
 - central branchline は `<branchline_root>/central/<name>/`。
 - sideline branchline は `<sidebranch_root>/<sideline-id>/<name>/`。
 - branchline の `.metro_branchline` は、central なら central の `.metro`、sideline なら sideline の `.metro_sideline` を `repo` として指す。
@@ -117,7 +117,7 @@ TreeEntryKind::Mount {
 - `gc` は mount head と pack を root に含める。
 - `verify` は mount 先の sideline head と pack の整合性を検査する。
 
-branchline 自体は central の tree に入らない。`branchlines.jsonc` で管理する。
+branchline 自体は central の tree に入らない。`branchlines.toml` で管理する。
 
 ---
 
@@ -134,9 +134,9 @@ branchline 自体は central の tree に入らない。`branchlines.jsonc` で�
    - `central_id`（central repo の line id。移動・コピー時の照合）
    - `line_id`
    - `index`
-   - `general.jsonc`（ローカル上書き）
-   - `sidelines.jsonc`（fork sideline のローカル登録）
-4. central の `.metro/branchlines.jsonc` に登録する。
+   - `branchline.toml`（ローカル設定）
+   - `sidelines.toml`（fork sideline のローカル登録）
+4. central の `.metro/branchlines.toml` に登録する。
 5. audit に記録する。
 
 - branchline は「external checkout を持つ line」であり、独立した履歴型ではない。
@@ -150,9 +150,9 @@ central の tree に sideline の mount がある場合、branchline 作成時�
 
 1. sideline の `.metro_sideline` を branchline 内に複製する。
 2. sideline ID を `[BranchlineID]-[SidelineID]` に変更する。
-3. branchline の `.metro_branchline/sidelines.jsonc` に登録する。
+3. branchline の `.metro_branchline/sidelines.toml` に登録する。
 4. central の `.metro/branchline/<id>/sideline/<fork-id>/` に pack の置き場を作る。
-5. central へは **間接登録**。central の `sidelines.jsonc` には出さない。
+5. central へは **間接登録**。central の `sidelines.toml` には出さない。
 
 - fork sideline は独立 store を持つ。
 - central の pack は **branchline の close / merge 時**に更新する。
@@ -166,7 +166,7 @@ central の tree に sideline の mount がある場合、branchline 作成時�
 2. working tree を複製する。
 3. `.metro_branchline` の `line_id` を更新する。
 4. 含まれる fork sideline を `[NewBranchlineID]-[SidelineID]` に再 ID する。
-5. central の `.metro/branchlines.jsonc` と pack 置き場を更新する。
+5. central の `.metro/branchlines.toml` と pack 置き場を更新する。
 6. audit に記録する。
 
 raw copy（OS のコピー）は、初回 `metro` 実行時に重複 line ID を検出し、`metro line branchline adopt` を案内する。adopt は新しい line ID と fork sideline の再 ID を行う。
@@ -196,10 +196,10 @@ raw copy（OS のコピー）は、初回 `metro` 実行時に重複 line ID を
 1. `<path>` が central で追跡済みなら、履歴を sideline に移す（現行実装は first-parent 履歴の再生。merge の第 2 親側は線形化される）。
 2. `<path>/.metro_sideline/` を初期化する。
    - object store / refs / index
-   - `general.jsonc`
+   - `config.toml`
    - `.metroignore`
 3. central の tree の `<path>` を `Mount` entry に置き換える。
-4. central の `.metro/sidelines.jsonc` に登録する。
+4. central の `.metro/sidelines.toml` に登録する。
 5. central の `.metro/sideline/<id>/pack` を更新する。
 6. audit に記録する。
 
@@ -224,7 +224,7 @@ raw copy（OS のコピー）は、初回 `metro` 実行時に重複 line ID を
 ### 7.3 close / end
 
 - `close`: `.metro_sideline` と checkout を残す。central の pack を更新する。
-- `end`: checkout を trash に移し、central の pack を更新する。`sidelines.jsonc` から削除する。
+- `end`: checkout を trash に移し、central の pack を更新する。`sidelines.toml` から削除する。
 - 未 merge の変更がある場合は警告する。
 
 ### 7.4 import
@@ -245,41 +245,22 @@ raw copy（OS のコピー）は、初回 `metro` 実行時に重複 line ID を
 
 ## 8. 設定
 
-### 8.1 general.jsonc
+### 8.1 config.toml
 
-`general.jsonc` が設定の正本。各 repo に置ける。
+設定の正本は repo ごとの TOML。
 
-- central: `.metro/general.jsonc`
-- branchline: `.metro_branchline/general.jsonc`
-- sideline: `.metro_sideline/general.jsonc`
+- central: `.metro/config.toml`
+- branchline: `.metro_branchline/branchline.toml`（`repo` / `line_id` / `name` / `central_id`）
+- sideline: `.metro_sideline/config.toml`
 
-優先順位:
+旧設計の JSONC 設定と設定コンパイラは実装していない。`policy.toml` / `owners.toml` も無い。
 
-1. ローカルの `general.jsonc`
-2. 親 repo の `general.jsonc`
-3. ユーザー設定
+### 8.2 設定の変更
 
-### 8.2 TOML へのコンパイル
-
-`general.jsonc` から次を生成する。
-
-- `config.toml`
-- `policy.toml`
-- `owners.toml`
-
-`line.toml` / `tombstones.toml` はランタイム metadata であり、`general.jsonc` から生成しない。
-
-生成ファイルの先頭に次を入れる。
-
-```text
-# generated from general.jsonc; do not edit
-# source_hash: b3:...
-```
-
-- `metro config apply` で明示的に検証・コンパイル・audit する。
-- `metro` 起動時に `general.jsonc` のハッシュ変化を検出して自動適用する。
-- `--no-auto-config` で自動適用を抑止する。
-- 生成 TOML を手で編集した場合はハッシュ不一致を検出し、警告または上書きする。
+- `metro config set <key> <value>` で `config.toml` を検証して atomic 更新する。
+- 起動時の自動コンパイル・自動適用は無い。
+- `format_version` は機能ゲート（1 / 2）。index / tree / commit の版とは独立している
+  （`FORMAT-FREEZE.md` §3）。
 
 ### 8.3 ignore
 
@@ -333,7 +314,7 @@ branchline / sideline の作成・copy・merge・end は複数 repo を更新す
 |---|---|
 | v0.1 | full line のみ。branchline / sideline は実装しない |
 | v0.2.0 | line 基本（tag / line / change / end / close / tombstone / line lock）。`V0.2-LINE.md` |
-| v0.2.1 | branchline（full checkout + `.metro_branchline`）、sparse view、`general.jsonc` コンパイル |
+| v0.2.1 | branchline（full checkout + `.metro_branchline`）、sparse view、設定コンパイラ（未実装） |
 | v0.2.2 | sideline（`.metro_sideline`、mount entry、pack）、fork sideline、cross-repo merge / transaction |
 | v0.2.3 | chunking / GC / 100k files |
 | v0.4 | nested sideline（親 sideline の `.metro_sideline` が子を管理） |
@@ -345,7 +326,7 @@ branchline / sideline の作成・copy・merge・end は複数 repo を更新す
 1. central pack の形式（単一 pack / 増分 pack / ref mirror）
 2. fork sideline の未 merge 作業のバックアップ方針（central pack は close / merge 時のみ）
 3. raw copy の adopt 手順の詳細
-4. `general.jsonc` のスキーマとバリデーション
+4. 設定コンパイラ（未実装）のスキーマとバリデーション
 5. `branchline_root` / `sidebranch_root` の既定値と相対パス解決
 6. cross-repo transaction の journal 形式と recovery 手順
 7. mount entry の object 表現と clone 時の解決順

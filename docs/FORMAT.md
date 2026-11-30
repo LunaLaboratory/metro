@@ -1,12 +1,12 @@
-# metro v0.1 FORMAT
+# metro FORMAT
 
-- 版: 1.2
+- 版: 1.3
 - 状態: **規範仕様（唯一の正本）**
-- 日付: 2026-11-07
-- 対象: v0.1 の object / index / ref / config の wire format
+- 日付: 2026-11-30（初版 2026-11-07）
+- 対象: object / index / ref / config の wire format
 
-> この文書と `SPEC.md` / `TECH.md` が矛盾する場合、v0.1 のデータ形式はこの文書を優先する。
-> `SPEC.md` / `TECH.md` はプロダクト構想と v0.2 以降の設計であり、wire format を再定義しない。
+> この文書と `SPEC.md` が矛盾する場合、データ形式はこの文書を優先する。
+> `SPEC.md` はプロダクト構想を含むが、wire format を再定義しない。
 
 ## 0. バージョン運用（D6、2026-11-07 決定）
 
@@ -102,10 +102,10 @@ message:      string
 line_id:      [u8; 16]
 ```
 
-- v0.1 は `parent_count` 0 または 1。将来の merge 用に最大 16 まで読めるが、v0.1 は 2 以上を書かない。
-- `line_id` は 128-bit。v0.1 は `central` の 1 line のみ。
-- v1 に signature / owners / policy は **含めない**。v0.2.5 の commit v2（§3.4a）で署名を定義する。
-- 未知の commit version は `UnsupportedCommitVersion`。
+- merge commit は `parent_count = 2` を書ける。reader は最大 16 まで読む。
+- `line_id` は 128-bit。commit が属する line を表す。
+- v1 に signature / owners / policy は **含めない**。署名付き commit は v2（§3.4a）。
+- 未知の commit version は `UnsupportedVersion`。
 - `message` は UTF-8。長さ上限は 1 MiB。
 
 ### 3.4a Commit v2（署名、v0.2.5）
@@ -157,9 +157,8 @@ id:   ObjectId
 ### 3.6 Blob
 
 - `type=3` の payload は生バイト列。
-- v0.1 は chunking を行わない。
 - `payload_len` は `max_object_size` 以下。
-- 大きいファイルは v0.2 の chunklist（type=5）で扱う。
+- 1 MiB 以上のファイルは chunklist（type=5、§3.7）で扱う。chunk threshold は config で変更できる。
 
 ### 3.7 ChunkList（v2）
 
@@ -209,13 +208,56 @@ flags:      u32      # bit0 = chunked（v0.3+）。bit1..31 は予約（0）
 - Windows: `volume_serial: u64` + `file_id: u128`（16 バイト）
 - `file_id` は stat cache のヒント。正しさの根拠にしない。
 
-- `head` / `index_generation` は診断用のヒントだが、v0.2 以降は不一致時に `RebaseRequired` で add/commit を拒否する（`metro index rebase` で解消）。
+- `head` / `index_generation` は診断用のヒントではない。v1 を読んだ場合も、書き込み時に
+  v2 へ移行して base を固定する。不一致時の add / commit は `RebaseRequired`
+  （`metro index rebase` または `fsck --rebuild-index` で解消）になる。
 - `checksum` が不一致なら `CorruptIndex`。
 - `entry_count` は最大 1,000,000。
 - entries は `path` の UTF-8 バイト列で**厳密に昇順**。重複・未ソートは `CorruptIndex`。
 - `flags` は bit0 = chunked。bit1..31 は予約で 0。未知 bit は `CorruptIndex`。
 - path は repo root 相対、`/` 区切り、UTF-8。
 - `.metro` で始まる path は含めない。
+
+### 4.1 Index v2（現行 writer）
+
+現在の writer は常に v2 を書く。v1 は**読み取り専用**。
+
+```text
+magic:              "METROIDX" (8 bytes)
+version:            u32 = 2
+line_id:            [u8; 16]
+base_head:          [u8; 32]        # この index が基づく ref head。unborn はゼロ
+index_generation:   u64             # base_head に対応する ref generation
+written_at_ns:      i64
+base_assumed:       u8             # 1 = v1 から読み、base を証明できない
+entry_count:        u32
+entries:            [IndexEntry; entry_count]  # path の UTF-8 バイト列で昇順
+checksum:           [u8; 32]        # 直前までの BLAKE3
+```
+
+- `entries` より前のヘッダは **81 バイト**。オフセットは
+  `magic 0..8` / `version 8..12` / `line_id 12..28` / `base_head 28..60` /
+  `index_generation 60..68` / `written_at_ns 68..76` / `base_assumed 76..77` /
+  `entry_count 77..81`。
+- `checksum` は末尾 32 バイトで、`bytes[0 .. len-32]` の BLAKE3-256。
+- `IndexEntry` のフィールドは v1 と同じ（§4）。`file_id` は stat cache のヒントで、
+  正しさの根拠にしない。
+- `base_head` / `index_generation` は**正しさの根拠**。add / commit の前に ref と比較し、
+  一致しなければ `RebaseRequired` で停止する。index の自動 rebuild / 自動 rebase はしない。
+  - staged 変更を新しい HEAD に載せ替える: `metro index rebase`
+  - staged を捨てて HEAD から作り直す: `fsck --rebuild-index`
+- v1（`version=1`）を読んだ場合、`head` を `base_head`、`index_generation` をそのまま
+  読み、`base_assumed = true` にする。v1 は毎回 `head` を現在の ref で上書きしていたため、
+  base を証明できない。次に書くときは必ず v2 になる。
+- `metro index migrate [--force]` は v1 index を `index.v1.bak` に退避して v2 に移行する。
+  v2 で `base_assumed = false` なら no-op。`base_assumed = true` の rebase には
+  `--from <commit>` が必要（`RecoveryRequired`）。
+- index の更新は **line lock**（`.metro/locks/lines/<id>.lock`）の下で行う。
+  index 専用 lock は無い。
+- `index.next` は同じ v2 encoding で、commit / reset の途中状態を表す。ref 更新後に
+  `index` へ atomic replace する。
+- `entry_count` は最大 1,000,000、index ファイルは最大 1 GiB。
+- `flags` の未知 bit は `CorruptIndex`。
 
 ---
 
@@ -229,11 +271,10 @@ generation: u64        # ref 更新ごとに +1
 checksum:   [u8; 32]   # 直前までの BLAKE3
 ```
 
-- `refs/lines/<line-id>` に保存する。
-- v0.1 は `central` の 1 ref のみ。
+- `refs/lines/<line-id>` に保存する。tag は `refs/tags/<name>` に同じ形式で保存する。
 - `head` がゼロなら unborn。
 - ref 更新は temp → fsync → atomic replace → directory fsync。
-- `generation` は ref 更新のたびに単調増加。桁あふれは `RefGenerationOverflow`。
+- `generation` は ref 更新のたびに単調増加。桁あふれは `CorruptRef`。
 - HEAD ファイルは置かない。ref が唯一の head。
 
 ---
@@ -249,37 +290,37 @@ max_object_size = 1073741824
 max_path_bytes = 32767
 
 [durability]
-mode = "critical"       # v0.1 は critical のみ
+mode = "critical"       # critical | unsafe
 
 [user]
 name = "..."
 email = "..."
 ```
 
-- `format_version` が未知なら `UnsupportedRepositoryFormat` で拒否する。v0.2 は 1 または 2 を読む。
+- `format_version` が未知なら `UnsupportedFormat` で拒否する。現行 reader は 1 または 2 を読む。
 - `format_version` は**機能ゲート**であり、保存形式の版ではない。`1` は Mount / sideline を作らない（`metro migrate` で `2` に上げる）。index は常に v2、tree は Mount / ChunkList を含むときだけ v2、commit は署名時だけ v2 を書く。`format_version = 1` の repo でも index は v2 である。
 - v1.0 の `metro init` は `1` を書き、`line sideline add` が自動で `2` に上げる。 これは互換のための遅延移行であり、wire の変更ではない。
 - v2 は Mount（tree kind=3）を許す。既存の v1 tree はそのまま読める。
 - `metro migrate` は `format_version` を 2 に上げる（lazy migration。tree を書き換えない）。
-- `line_id` は 32 hex。v0.1 は 1 line。
-- `durability.mode` は v0.1 では `critical` のみ。`none` / `all` は v0.2。
+- `line_id` は central line の 32 hex。line は複数持てる。
+- `durability.mode` は `critical`（既定）または `unsafe`。`unsafe` は fsync を省く opt-in（D30）。
 - `max_object_size` の上限は 4 GiB - 1。既定 1 GiB。
-- `max_path_bytes` は 1〜32,767。index / tree / fsck / checkout の path 長検査に使う（D8、v0.2.3）。
+- `max_path_bytes` は 1〜32,767。index / tree / fsck / checkout の path 長検査に使う（D8）。
 
 ---
 
 ## 7. 制限
 
-| 項目 | v0.1 |
+| 項目 | 現行 |
 |---|---|
-| object type | commit / tree / blob のみ |
-| chunking | なし |
-| tag | なし（type 4 は予約） |
-| signature | なし（commit v1 に含めない） |
+| object type | commit / tree / blob / chunklist |
+| chunking | 1 MiB 以上を content-defined chunking |
+| tag | ref のみ（type 4 は予約） |
+| signature | commit v2 で任意（Ed25519） |
 | owners / policy | なし |
-| line | 1 つ（central）のみ |
-| merge | なし（parent_count 0/1） |
-| tree kind | 1/2 のみ。3..15 は予約 |
+| line | 複数（central + line / branchline / sideline） |
+| merge | あり（commit の parent は最大 16 まで読む） |
+| tree kind | 1=blob / 2=tree / 3=Mount / 4=ChunkList |
 | max object | 1 GiB 既定 |
 | max path | 32,767 bytes |
 | max tree depth | 1024 |
@@ -328,6 +369,7 @@ payload:
 
 ObjectId = e3559d2789346e3fd0809d4c747c331d40139d6b2d9b11edaa0178e1127a7bb2
 raw = 4d4554524f4f424a00020136000000010000000900000068656c6c6f2e747874a4810000015ae6d1eaee2a8bd0355e74dcf46cedf08f4d0cb12f1e034f1b77bf35931f4bdc
+```
 
 ### 8.4 Commit with one parent = none
 

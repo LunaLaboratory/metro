@@ -50,7 +50,7 @@
 
 - `line branchline copy` / `adopt`
 - fork sideline の registry / pack / fsck の完全対応、`.metrobranch-ignore`
-- `official revoke` の確認、`addon install <url>`、実装と文書が食い違うエラーコード
-- `TECH.md` の全面改訂（現行仕様への置換）
-- `FORMAT.md` への index v2 規範追記
-- 仕様書の `.jsonc` / `.toml` 表記統一
+- `official revoke` の確認、`addon install <url>` の実装（現行はローカルファイルのみ）
+- D1（2026-11-30）で `TECH.md` 全面改訂、`FORMAT.md` の index v2、`.jsonc` → `.toml`、
+  `PACKAGE.md` / `verify/README.md` / `OFFICIAL-SITE.md` / `HANDOVER.md` / `CI.md` /
+  エラーコード表を処理済み。残りは D2–D5。

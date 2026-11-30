@@ -1,15 +1,15 @@
-# metro v0.1 TRANSACTIONS
+# metro TRANSACTIONS
 
-- 版: 1.0-draft
-- 状態: v0.1 の commit point と障害時の扱いの規範
-- 日付: 2026-11-02
+- 版: 1.1
+- 状態: 現行実装の commit point と障害時の扱いの規範
+- 日付: 2026-11-30（初版 2026-11-02）
 - 関連: `FORMAT.md`、`STORAGE.md`、`RECOVERY.md`
 
 ---
 
 ## 1. 原則
 
-v0.1 は複数ファイルの rollback を行わない。代わりに、次の性質で整合性を保つ。
+現行実装は複数ファイルの rollback を行わない。代わりに、次の性質で整合性を保つ。
 
 1. **Object は immutable**。一度書けた object は変更しない。
 2. **Object は content-addressed**。同じ内容は同じ ID になる。
@@ -20,7 +20,7 @@ v0.1 は複数ファイルの rollback を行わない。代わりに、次の�
 7. **不完全な temp file は検出可能**。自動削除はしない。
 8. **Rollback のための before-image は持たない**。失敗した操作は、ref が動いていなければ何も起きていない。
 
-v0.1 では `transactions/` ディレクトリを作らない。複数操作の journal は v0.2。
+現行実装は `transactions/` ディレクトリを作らない。複数操作の journal は未実装（§8）。
 
 ---
 
@@ -33,6 +33,7 @@ v0.1 では `transactions/` ディレクトリを作らない。複数操作の 
 | `commit` | ref の atomic replace | 何も起きていない（orphan object は残る） | commit は成立。index を recovery で追従 |
 | `reset --soft` | ref の atomic replace | ref は旧状態 | ref は新状態。index は次で追従 |
 | `reset --mixed` | ref の atomic replace | ref は旧状態 | ref は新状態。index を rebuild |
+| `reset --hard` | ref の atomic replace | ref は旧状態。worktree は部分更新 | ref は新状態。index を rename で追従 |
 | `checkout` | なし（working tree のみ） | 部分 checkout。ref は不変 | 完了。ref は不変 |
 | `fsck` | なし（読み取り） | - | - |
 
@@ -51,7 +52,7 @@ v0.1 では `transactions/` ディレクトリを作らない。複数操作の 
    .metro/lines/<id>/index.next に書く
 6. index.next を fsync する
 7. 新しい ref（head = 新 commit、generation = 旧 generation + 1）を
-   .metro/tmp/ に書き、fsync する
+   同じディレクトリの temp に書き、fsync する
 8. ref を atomic replace する   ← commit point
 9. ref の親ディレクトリを fsync する
 10. index.next を index に atomic replace する
@@ -69,14 +70,17 @@ v0.1 では `transactions/` ディレクトリを作らない。複数操作の 
 | crash 位置 | 状態 | 復旧 |
 |---|---|---|
 | 1-4 | ref 不変。orphan object / temp | `fsck` が report。commit は未成立 |
-| 5-6 | index.next あり、ref 不変 | index.next を破棄（head が ref と一致しない） |
+| 5-6 | index.next あり、ref 不変 | index が ref と一致すれば next を破棄。index も不一致なら next を破棄して `RebaseRequired` |
 | 7-8 前 | ref temp あり、ref 不変 | temp を破棄。commit は未成立 |
 | 8 後、10 前 | ref 更新済み、index.next あり | index.next を index に rename |
 | 10 後、12 前 | commit + index 完了、audit なし | audit は best-effort。`fsck` が warning |
 | 12 後 | 完了 | - |
 
-- `index.next` の `head` と `index_generation` が現在の ref と一致する場合だけ rename する。
-- 一致しない `index.next` は破棄する。ref 更新前に書かれたものだから。
+- `index.next` が現在の ref と一致すれば適用（rename）する。
+- 一致せず、現在の index が ref と一致する場合は next を破棄する（ref 更新前に書かれた next）。
+- next も index も ref と一致しない場合は next を破棄し、**`RebaseRequired`** で停止する。
+  自動で rebase / rebuild しない。`metro index rebase`（staged を載せ替える）または
+  `metro fsck --rebuild-index`（staged を捨てる）を明示実行する。
 - `index` が失われた場合、`fsck --rebuild-index` で ref から再構築する。commit 済みの内容は失われない。
 
 ---
@@ -86,15 +90,14 @@ v0.1 では `transactions/` ディレクトリを作らない。複数操作の 
 ```text
 1. index を読む（壊れていれば fsck --rebuild-index を案内）
 2. 指定 path の stat / hash を取り、entry を更新する
-3. 新しい index を index.next に書く
-4. index.next を fsync する
-5. index.next を index に atomic replace する
-6. 親ディレクトリを fsync する
+3. 新しい index を index に atomic write する（temp → fsync → rename）
+4. 親ディレクトリを fsync する
 ```
 
 - ref は変更しない。
 - `add -A` は tracked path の削除だけを stage する。untracked file は stage しない。
-- index の `head` / `index_generation` は現在の ref に合わせる（診断用）。
+- index の `head` / `index_generation` は現在の ref と一致していなければならない。
+  不一致なら `RebaseRequired` で停止する（`metro index rebase` で解消）。
 - crash 時は index が旧状態か新状態のどちらか。temp は `fsck --prune-temp` で掃除できる。
 
 ---
@@ -125,7 +128,23 @@ v0.1 では `transactions/` ディレクトリを作らない。複数操作の 
 ```
 
 - working tree は変更しない。staged 変更は失われるが、working tree の変更は残る。
-- `--hard` は v0.1 では提供しない。
+
+### 5.3 --hard
+
+```text
+1. target の tree から index / worktree を構築する
+2. index.next に「新 head / 新 generation / 新 entries」を書く
+3. target の tree を worktree に反映する
+4. 新しい ref を atomic replace（commit point。head = target、generation + 1）
+5. index.next を index に rename する
+```
+
+- tracked file の dirty 変更は上書きする（明示的な破壊操作）。untracked / ignored file は
+  削除しない。
+- merge 中は拒否する。先に `metro merge --abort` が必要。
+- index 書き込み後、ref 更新前に crash した場合、HEAD は旧状態で worktree だけが新しい。
+  `recover` が未適用の `index.next` を破棄し、再実行で完了する。
+- 旧世代のドキュメントにある「`--hard` は v0.1 では提供しない」は現在は該当しない。
 
 ---
 
@@ -146,11 +165,10 @@ v0.1 では `transactions/` ディレクトリを作らない。複数操作の 
 
 ```text
 1. .metro/ とサブディレクトリを作る
-2. objects/ tmp/, lines/<id>/, refs/lines/, locks/, audit/ を作る
-3. write.lock を persistent file として作る
-4. config.toml を最後に atomic write する
-5. ref は unborn（head = 0）
-6. index は空
+2. objects/, objects/tmp/, lines/<id>/, refs/lines/, locks/, audit/ を作る
+3. config.toml を最後に atomic write する
+4. 空の index v2 と unborn ref（head = 0）を書く
+5. write.lock / per-line lock は最初のロック取得時に作られる（init では作らない）
 ```
 
 - `config.toml` が存在するディレクトリで `init` した場合は拒否する。
@@ -159,16 +177,14 @@ v0.1 では `transactions/` ディレクトリを作らない。複数操作の 
 
 ---
 
-## 8. v0.2 以降
+## 8. 未実装（backlog）
 
-以下は v0.1 では実装しない。
+以下は 2026-11-30 時点で未実装。
 
-- 複数操作の journal（`transactions/`）
-- before-image と rollback
-- cross-repo transaction（branchline / sideline）
+- 複数操作の journal（`transactions/`）と before-image / rollback
+- cross-repo transaction（branchline / sideline の coordinator）
 - pack / chunk の transaction
-- GC と未到達 object の削除
-- `reset --hard`
 - owner / policy / signature の検証トランザクション
 
-v0.2 では、`TRANSACTIONS.md` を拡張し、commit point と recovery の規則を再定義する。
+`reset --hard` と GC は実装済み。`reset --hard` の手順は §5.3、GC は `GC.md` を参照。
+addon の `repo.apply` は独自の `applying` marker と backup で rollback する（`ADDON-V2.md`）。

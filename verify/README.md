@@ -65,18 +65,18 @@ Current specs:
 | `v0.2.5-signing` | 58 | 100 | 90 | commit signatures, keys and policy |
 | `v0.3-storage` | 182 | 100 | 90 | pack / GC roots / corruption / crash / chunking |
 | `v0.3-merge` | 37 | 100 | 90 | three-way merge, conflicts and abort |
-| `v0.3-remote` | 29 | 100 | 90 | fetch / push / pull / clone over SSH and file（CLI 無効化中は CI 対象外） |
+| `v0.3-remote` | 29 | 100 | 90 | fetch / push / pull / clone over SSH and file（remote CLI 有効） |
 | `v0.3-reset` | 24 | 100 | 90 | `reset --hard` and crash recovery |
 | `v0.3-view` | 39 | 100 | 90 | sparse views and immutable pins |
-| `v0.3-package` | 55 | 100 | 90 | signed `.mpkg` install, trust, dependencies and registry |
+| `v0.3-package` | 55 | 100 | 90 | signed `.maps` install, trust, dependencies and registry |
 | `v0.3-addon` | 67 | 100 | 90 | `addon run`, Timetable lifecycle, MetroAPI read-only, permissions, capability grant, repo.apply / rollback and worktree guards（node 必須。CI 追加は node を持つ環境で） |
 | `v0.3-official` | 40 | 100 | 90 | official key / allowlist / platform / device revoke / official `repo.commit`（debug override） |
 
 The extreme gate is hard but not rigged: every check is an observable
 behaviour or invariant, and the reference implementation scores 500/500. There
-is no reserved, capped or unreachable score. Our CI runs nine with
-`--strict`, which requires every automated point. `v0.3-remote` is paused while
-the remote/origin CLI is disabled.
+is no reserved, capped or unreachable score. Our CI runs eleven specs with
+`--strict` (every v0.3 spec including `v0.3-remote`), plus `v0.3-official` with
+the debug-only official override.
 
 ## Self-test (grader sensitivity)
 

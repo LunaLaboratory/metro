@@ -329,20 +329,26 @@ package example-tool 1.2.3
 
 ## 7. エラー
 
+`repo.apply` / MetroAPI が `data.code` に入れる実装済みのコード。
+
 | code | 意味 |
 |---|---|
-| `CAPABILITY_UNKNOWN` | 未知の capability |
-| `CAPABILITY_CONFLICT` | permissions と capabilities の併記 |
-| `PERMISSION_DENIED` | grant なし / stale / revoked |
-| `GRANT_STALE` | version / digest / repo / user / device 不一致 |
-| `OFFICIAL_REQUIRED` | `repo.commit` が official-only |
-| `TREE_DIGEST_MISMATCH` | 展開ツリーが registry と不一致 |
+| `METHOD_NOT_FOUND` | 未定義の method |
+| `INVALID_PARAMS` | 型・必須・未知 params・未知 capability・permissions と capabilities の併記 |
+| `NOT_FOUND` | commit / line / path が存在しない |
+| `RESOURCE_EXHAUSTED` | サイズ・件数の上限超過 |
+| `STALE_CURSOR` | cursor が無効 |
+| `INTERNAL_ERROR` | その他の内部エラー |
+| `PERMISSION_DENIED` | grant なし / stale / revoked、capability 不足、official-only の `repo.commit` |
 | `WORKTREE_DIRTY` | 対象が dirty / untracked |
 | `STAGING_INVALID` | symlink / 特殊 file / 上限超過 |
 | `APPLY_TIMEOUT` | 300 秒超過 |
-| `ROLLBACK_MISSING` | txid が存在しない |
+| `ROLLBACK_MISSING` | txid が存在しない、または rollback 情報が壊れている |
 
 エラーは Timetable の `error` として返し、`data.code` に上記を入れる。
+`GRANT_STALE` / `OFFICIAL_REQUIRED` / `CAPABILITY_UNKNOWN` / `CAPABILITY_CONFLICT` /
+`TREE_DIGEST_MISMATCH` という個別コードは**実装していない**。grant / official / capability の
+失敗は `PERMISSION_DENIED` または `INVALID_PARAMS` に集約する。
 
 ---
 

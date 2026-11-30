@@ -55,7 +55,7 @@ worktree: `E:\metro-wt-sideline` / `E:\metro-wt-fsck` / `E:\metro-wt-line`。
 ### H（line lifecycle + import）
 - `line end <branchline-line>` と `line close` が branchline を安全に扱う:
   - checkout を削除または trash へ移動し、`.metro_branchline` を残さない
-  - `branchlines.jsonc` / fork sideline の登録を更新する
+  - `branchlines.toml` / fork sideline の登録を更新する
   - 未 merge の fork sideline があれば警告し、`--force` なしでは中止する
 - `line sideline import <path> <pack-dir>`（または `--from <repo>`）を追加:
   - 指定した sideline pack（`.metro/sidelines/<id>/objects`）から object を読み、

@@ -260,24 +260,28 @@ metro recover
 - writer lock の下で `index.next` の apply / discard、index の再構築を行う。
 - `fsck` の警告から案内される復旧コマンド。
 
-> **2026-11-28 追記（未リリース）**: `metro recover --list [--limit N]` と
-> `metro recover --to <commit>` を追加した。HEAD が存在しない object を指す
-> unsafe 電源断の復旧用。詳細は `RECOVERY.md` §2.3。次のパッチ（0.3.2 予定）に含める。
+> **2026-11-28 追記**: `metro recover --list [--limit N]` と
+> `metro recover --to <commit>` は実装済み。HEAD が存在しない object を指す
+> unsafe 電源断の復旧用。詳細は `RECOVERY.md` §2.3。
 
 ---
 
 ## 6. 終了コード
 
-| code | 意味 |
-|---|---|
-| 0 | 成功 |
-| 1 | 一般エラー |
-| 2 | usage |
-| 3 | 整合性エラー / 破損 |
-| 4 | 未対応 / 一時的な競合（`UnsupportedFormat`、`RepositoryBusy` など）。JSON の `retryable` は個別に判定 |
+| exit | 意味 | 例 |
+|---:|---|---|
+| 0 | 成功 | 通常完了 |
+| 1 | 一般エラー | 運用失敗、`RebaseRequired`、`DirtyWorktree`、addon 実行失敗 |
+| 2 | usage | 未知の flag、引数不足 |
+| 3 | 整合性エラー | 破損 ref / index / object、format 破損 |
+| 4 | retryable / 未対応 format | `LockBusy`、`RefConflict`、`UnsupportedFormat` |
 
-- v0.1 は policy がないため 5 以降は使わない。
+- 5 以降は使わない（policy 用のコードは無い）。
+- `UnsupportedFormat` は整合性エラーでもあるが、exit 4 が優先される。
+- 実装: `crates/metro-core/src/error.rs` の `is_retryable` / `is_unsupported` / `is_integrity`、
+  `crates/metro-cli/src/main.rs` の `CliError::exit_code`。
 - `--json` のエラーは stderr に `{"error":{"code":"...","message":"...","retryable":false}}`。
+  `code` は `usage` / `error` / `retryable` / `corrupt_repository` / `addon` のいずれか。
 
 ---
 
@@ -321,19 +325,16 @@ metro recover
 
 ---
 
-## 9. v0.2 以降
+## 9. v0.1 以降の履歴
 
-- `tag` / `line` / `change` / `end` / `close`
-- branchline / sideline
-- `merge`
-- `remote`
-- `reset --hard`
-- `key` / `verify` / `owners` / `policy`
-- `gc`
-- `view` / `pinned`
-- `addon list` / `addon run <name> [-- <args>...]`（D23 P3）
-- `general.jsonc` と設定コンパイル
-- editor / `shell-init`
+以下は v0.1 時点のロードマップ。現在の実装状況:
+
+- 実装済み: `tag` / `line` / `change` / `end` / `close` / branchline / sideline /
+  `merge` / `remote` / `reset --hard` / `key` / `verify` / `gc` / `view` / `pin` /
+  `addon` 一式。
+- 未実装: `owners` / `policy`（commit に埋め込まない）、設定コンパイラ
+  （現行は `config.toml` を直接使う）。
+- editor 連携は `shell-init` と `$EDITOR` のみ。
 
 ---
 
@@ -345,12 +346,10 @@ metro recover
 - `checkout` は working tree と index を更新し、ref は動かさない。
 - `reset --soft` / `--mixed` は ref を動かし、`index.next` で index を追従させる。
 - `fsck --rebuild-index` は staged 変更を捨てる。
-- symlink は v0.1 では stage / checkout ともに拒否する（`SymlinkUnsupported`）。
+- symlink は stage / checkout ともに拒否する（`SymlinkUnsupported`）。
 - commit の `tz_offset_min` は現状 `0`（UTC 表示）。ローカル TZ の取得は未実装。
 - `file_id` は現状ゼロ。stat cache の最適化は未実装。
 - `status` は毎回 working tree をハッシュするため、大規模 repo では遅い。
-- retryable（exit 4）: writer lock busy、ref CAS conflict。
-- integrity（exit 3）: 破損 ref / index / object、未対応 format。
 
 ---
 

@@ -192,22 +192,25 @@ SDK / addon は `repo.apply` の待機中、**10 秒以内ごとに** `addon.pro
 
 ## 7. error
 
-MetroAPI v2 は v1 の error に加えて次を返す。
+MetroAPI v2 が `data.code` に入れる実装済みのコード。
 
 | code | 意味 |
 |---|---|
-| `PERMISSION_DENIED` | grant なし / stale / revoked |
-| `CAPABILITY_UNKNOWN` | 未知の capability |
-| `OFFICIAL_REQUIRED` | `repo.commit` が official-only |
+| `PERMISSION_DENIED` | grant なし / stale / revoked、capability 不足、official-only の `repo.commit` |
+| `INVALID_PARAMS` | 未知 capability、permissions と capabilities の併記、型・必須・未知 params |
 | `WORKTREE_DIRTY` | 対象が dirty / untracked |
 | `STAGING_INVALID` | symlink / 特殊 file / 上限超過 |
 | `APPLY_TIMEOUT` | 300 秒超過 |
-| `APPLY_CONFLICT` | lock / 状態競合 |
-| `ROLLBACK_MISSING` | txid が存在しない |
+| `ROLLBACK_MISSING` | txid が存在しない、または rollback 情報が壊れている |
+| `NOT_FOUND` | commit / line / path が存在しない |
+| `RESOURCE_EXHAUSTED` | サイズ・件数の上限超過 |
+| `INTERNAL_ERROR` | その他の内部エラー |
 
 - `data.code` に入れる。
 - `message` は診断用。v2 で固定しない。
 - `PERMISSION_DENIED` はどの capability が不足したかを `data.capability` に入れる。
+- `GRANT_STALE` / `OFFICIAL_REQUIRED` / `CAPABILITY_UNKNOWN` / `CAPABILITY_CONFLICT` /
+  `TREE_DIGEST_MISMATCH` という個別コードは実装していない。上表のコードに集約する。
 
 ---
 
