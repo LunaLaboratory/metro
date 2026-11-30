@@ -87,7 +87,7 @@ commands:
   close <name|id> [--force]
   end <name|id> [--reason <text>] [--force]
   tag [<name>] [<rev>] | tag -d <name>
-    gc [--prune-now [--grace-days <N>] [--force]] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta] [--dry-run]
+  gc [--prune-now [--grace-days <N>] [--force]] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta] [--dry-run]
   merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
   view set|add <name> <path>... | view list | view show <name>
   view apply <name> | view clear | view delete <name>
@@ -112,7 +112,7 @@ commands:
   official list [--json]
   official allowlist [--json]
   official verify <file.maps> [--json]
-  official revoke <key_id> [--reason <text>] [--json]
+  official revoke <key_id> [--reason <text>] [--yes] [--json]
   migrate [--check] [--json]
   remote add <name> <url> | remote list
   fetch [<remote>] [<line>]
@@ -278,15 +278,15 @@ fn usage_text(command: &str) -> Option<&'static str> {
     let text = match command {
         "init" => "usage: metro init [--durability critical|unsafe] [<dir>]",
         "add" => "usage: metro add [-f|--force] <path>... | metro add -A",
-        "commit" => "usage: metro commit -m <msg> [--sign <key-id>]",
+        "commit" => "usage: metro commit -m <msg> [--amend] [--sign <key-id>]",
         "config" => "usage: metro config get <key> | metro config set <key> <value> [--yes]",
         "status" => "usage: metro status [--short]",
         "log" => "usage: metro log [-n <count>] [--oneline]",
-        "diff" => "usage: metro diff [--staged] [<rev>] [<rev1> <rev2>] [-- <path>...]",
+        "diff" => "usage: metro diff [--staged] [--all] [<rev>] [<rev1> <rev2>] [-- <path>...]",
         "show" => "usage: metro show <rev>",
         "checkout" => "usage: metro checkout [--force] <rev>",
         "reset" => "usage: metro reset --soft|--mixed|--hard <rev>",
-        "fsck" => "usage: metro fsck [--rebuild-index] [--prune-temp] [--orphans] [--json]",
+        "fsck" => "usage: metro fsck [--rebuild-index] [--prune-temp] [--orphans] [--prune-corrupt [--dry-run]] [--json]",
         "index" => "usage: metro index migrate [--force] | metro index rebase [--from <rev>]",
         "recover" => "usage: metro recover [--to <rev> | --list [--limit <n>]] [--json]",
         "line" => "usage: metro line add|list|show|rename|branchline|sideline|end|close ...",
@@ -297,11 +297,11 @@ fn usage_text(command: &str) -> Option<&'static str> {
         "close" => "usage: metro close <name|id> [--force]",
         "end" => "usage: metro end <name|id> [--reason <text>] [--force]",
         "tag" => "usage: metro tag [<name>] [<rev>] | metro tag -d <name>",
-        "gc" => "usage: metro gc [--dry-run] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta]",
+        "gc" => "usage: metro gc [--dry-run] [--prune-now [--grace-days <N>] [--force]] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta]",
         "merge" => "usage: metro merge <rev> [--abort] [--sign <key-id>] [-m <msg>]",
         "view" => "usage: metro view set|add <name> <path>... | metro view list|show|apply|clear|delete",
         "pin" => "usage: metro pin add <name> <rev|id> | metro pin list|show|remove",
-        "key" => "usage: metro key generate | list | trust <id> --owner <name> | revoke <id>",
+        "key" => "usage: metro key generate | metro key import <file> | metro key list | metro key trust <id> [--owner <name>] [--pub <file>] | metro key revoke <id>",
         "verify" => "usage: metro verify [<rev>] [--all]",
         "addon" => "usage: metro addon build|install|grant|revoke|apply|list|show|verify|remove|run|cache",
         "addon run" => "usage: metro addon run <name> [-- <args>...]",
@@ -311,7 +311,7 @@ fn usage_text(command: &str) -> Option<&'static str> {
         "remote" => "usage: metro remote add <name> <url> | metro remote list",
         "fetch" => "usage: metro fetch [<remote>] [<line>]",
         "push" => "usage: metro push [<remote>] [<line>]",
-        "pull" => "usage: metro pull [<remote>] [<line>]",
+        "pull" => "usage: metro pull [<remote>] [<line>] [--sign <key-id>]",
         "clone" => "usage: metro clone <url> <dir> [--line <name>]",
         "serve" => "usage: metro serve --stdio <repo>",
         _ => return None,
@@ -1485,6 +1485,11 @@ fn cmd_gc(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
         position += 1;
     }
+    if sidelines && (grace_days.is_some() || force) {
+        return Err(usage(
+            "gc: --sidelines does not combine with --grace-days or --force (sideline sweeps always prune every unreachable object)",
+        ));
+    }
     if force && !prune_now {
         return Err(usage("--force requires --prune-now"));
     }
@@ -2192,12 +2197,14 @@ fn cmd_official(global: &Global, args: &[String]) -> Result<u8, CliError> {
 
 fn cmd_official_revoke(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut json = global.json;
+    let mut yes = false;
     let mut key_id: Option<String> = None;
     let mut reason: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--json" => json = true,
+            "--yes" | "-y" => yes = true,
             "--reason" => {
                 index += 1;
                 let value = args
@@ -2222,6 +2229,16 @@ fn cmd_official_revoke(global: &Global, args: &[String]) -> Result<u8, CliError>
         return Err(usage(
             "official revoke key_id must be 16 lowercase hex characters",
         ));
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(runtime(
+                "official revoke requires --yes when stdin is not a terminal",
+            ));
+        }
+        if !confirm_official_revoke(&key_id, reason.as_deref())? {
+            return Err(runtime("official revoke aborted"));
+        }
     }
     let mut config = DeviceConfig::load().map_err(CliError::Core)?;
     let already = config
@@ -2256,6 +2273,28 @@ fn cmd_official_revoke(global: &Global, args: &[String]) -> Result<u8, CliError>
         println!("revoked {key_id}");
     }
     Ok(EXIT_OK)
+}
+
+/// Ask on stderr; only "y"/"yes" confirms. Used for irreversible local
+/// actions (`official revoke`) that do not change repository state.
+fn confirm_official_revoke(key_id: &str, reason: Option<&str>) -> Result<bool, CliError> {
+    let prompt = match reason {
+        Some(reason) => format!("Revoke official key {key_id}? (reason: {reason}) [y/N] "),
+        None => format!("Revoke official key {key_id}? [y/N] "),
+    };
+    eprint!("{prompt}");
+    use std::io::Write as _;
+    std::io::stderr()
+        .flush()
+        .map_err(|error| runtime(format!("prompt: {error}")))?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|error| runtime(format!("prompt: {error}")))?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 fn is_lower_hex16(value: &str) -> bool {
@@ -3557,6 +3596,12 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let path =
         path.ok_or_else(|| usage("addon install <file> [--update] [--force] [--grant <caps>]"))?;
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return Err(runtime(
+            "addon install accepts local .maps files only; URL install is not supported. \
+             Fetch it with `metro addon cache reflash --fetch <name[@version]>` instead.",
+        ));
+    }
     require_maps_archive(&path, "addon install")?;
 
     let bytes =
@@ -6502,8 +6547,10 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
     if positionals.len() > 2 {
         return Err(usage("diff takes at most two revisions"));
     }
-    if staged && !positionals.is_empty() {
-        return Err(usage("--staged cannot be combined with revisions"));
+    if staged && positionals.len() > 1 {
+        return Err(usage(
+            "--staged accepts at most one revision (metro diff --staged [<rev>]); two revisions cannot be combined with --staged",
+        ));
     }
 
     let repo = global.open()?;
@@ -6519,6 +6566,15 @@ fn cmd_diff(global: &Global, args: &[String]) -> Result<u8, CliError> {
             "HEAD".to_owned(),
             "index".to_owned(),
         ),
+        1 if staged => {
+            let revision = positionals[0].clone();
+            (
+                Side::Revision(revision.clone()),
+                Side::Index,
+                revision,
+                "index".to_owned(),
+            )
+        }
         0 => (
             Side::Index,
             Side::Worktree,
