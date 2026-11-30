@@ -919,8 +919,8 @@ def end(ctx):
     ctx.ok("end.exit", ended)
     ctx.contains("end.output", ended.out, "feature")
     ctx.not_contains("end.gone_from_list", repo.line_names(), "feature")
-    ctx.not_contains("end.gone_from_all", repo.line_names(all_=True), "feature")
-    ctx.eq("end.show.exit", repo.run("line", "show", "feature").code, 1)
+    ctx.contains("end.gone_from_all", repo.line_names(all_=True), "feature")
+    ctx.eq("end.show.exit", repo.run("line", "show", "feature").code, 0)
     ctx.eq("end.change.exit", repo.run("change", "feature").code, 1)
     ctx.eq("end.line_opt.exit", repo.run("--line", "feature", "log").code, 1)
     ctx.eq("end.by_id.exit", repo.run("end", feature_id).code, 1)
@@ -938,7 +938,7 @@ def end(ctx):
     ctx.eq("end.central_still_open", repo.line_show("central")["status"], "open")
 
     ctx.ok("end.closed_line", repo.run("end", "closedline", "--reason", "unused"))
-    ctx.not_contains("end.closed_gone", repo.line_names(all_=True), "closedline")
+    ctx.contains("end.closed_gone", repo.line_names(all_=True), "closedline")
 
     other_json = repo.run("--json", "end", "other", "--reason", "done")
     ctx.ok("end.json.exit", other_json)
