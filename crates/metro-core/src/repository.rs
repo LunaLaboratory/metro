@@ -672,6 +672,11 @@ impl Repository {
         Ok(metas)
     }
 
+    /// Ended lines, keyed by line id, sorted by id.
+    pub fn list_tombstones(&self) -> Result<Vec<(String, line::Tombstone)>, CoreError> {
+        Ok(self.lines.read_tombstones()?.lines.into_iter().collect())
+    }
+
     pub fn line_meta(&self, spec: &str) -> Result<LineMeta, CoreError> {
         let id = self.resolve_line(spec)?;
         match self.lines.read(id)? {
@@ -1372,6 +1377,7 @@ impl Repository {
                 name: relative.clone(),
                 path: relative.clone(),
                 created_ns: now_ns(),
+                merged_into: None,
             };
             registry.sidelines.insert(entry.id.clone(), entry.clone());
             registry.write(&self.metro_dir)?;
@@ -1822,6 +1828,7 @@ impl Repository {
             name: relative.clone(),
             path: relative.clone(),
             created_ns: now_ns(),
+            merged_into: None,
         };
         registry.sidelines.insert(entry.id.clone(), entry.clone());
         registry.write(&self.metro_dir)?;
@@ -1831,15 +1838,35 @@ impl Repository {
     }
 
     /// Update the parent's Mount head to the sideline's current HEAD.
+    ///
+    /// A fork sideline (`[BranchlineID]-[SidelineID]`) is looked up in the
+    /// branchline-local registry when it is not in the central registry. When
+    /// the original (base) sideline is registered in the central registry, the
+    /// fork entry records `merged_into` with that base id.
     pub fn merge_sideline(&self, path: &str) -> Result<MountEntry, CoreError> {
         let relative = worktree::normalize_relative(path)?;
         self.with_line_tx(|tx| {
-            let registry = Sidelines::read(&self.metro_dir)?;
-            let entry = registry
+            let central = Sidelines::read(&self.metro_dir)?;
+            let local_dir = self.root.join(branchline::BRANCHLINE_DIR);
+            let local_entry = if local_dir.is_dir() {
+                Sidelines::read(&local_dir)?
+                    .sidelines
+                    .values()
+                    .find(|entry| entry.path == relative && is_fork_sideline_id(&entry.id))
+                    .cloned()
+            } else {
+                None
+            };
+            let central_entry = central
                 .sidelines
                 .values()
                 .find(|entry| entry.path == relative)
-                .ok_or_else(|| CoreError::SidelineNotFound(relative.clone()))?;
+                .cloned();
+            let (entry, in_local) = match (central_entry, local_entry) {
+                (Some(entry), _) => (entry, false),
+                (None, Some(entry)) => (entry, true),
+                (None, None) => return Err(CoreError::SidelineNotFound(relative.clone())),
+            };
             let root = worktree::safe_worktree_path(&self.root, &entry.path)?;
             let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?
                 .with_lock_timeout(self.lock_timeout);
@@ -1874,10 +1901,42 @@ impl Repository {
                 head,
                 self.durability(),
             );
-            let _ = self.pack_sideline(&relative)?;
+            if in_local {
+                let forks = vec![ForkSideline {
+                    id: entry.id.clone(),
+                    path: entry.path.clone(),
+                    local_head: Some(head),
+                    packed_head: None,
+                }];
+                self.pack_branchline_forks(&self.line_id.to_hex(), &self.root, &forks)?;
+            } else {
+                let _ = self.pack_sideline(&relative)?;
+            }
+            self.mark_sideline_merged(&entry, in_local)?;
             self.checkout_mounts(std::slice::from_ref(&mount), false)?;
             Ok(mount)
         })
+    }
+
+    /// Persist `merged_into` on a fork sideline entry after its Mount moved.
+    ///
+    /// The suffix of a fork id is the original (central) sideline id. Non-fork
+    /// entries are left alone.
+    fn mark_sideline_merged(&self, entry: &SidelineEntry, in_local: bool) -> Result<(), CoreError> {
+        let Some(base) = fork_base_sideline_id(&entry.id) else {
+            return Ok(());
+        };
+        let dir = if in_local {
+            self.root.join(branchline::BRANCHLINE_DIR)
+        } else {
+            self.metro_dir.clone()
+        };
+        let mut registry = Sidelines::read(&dir)?;
+        let Some(stored) = registry.sidelines.get_mut(&entry.id) else {
+            return Ok(());
+        };
+        stored.merged_into = Some(base.to_owned());
+        registry.write(&dir)
     }
 
     /// Registry entries whose line is `id`. A line has at most one checkout in
@@ -2330,6 +2389,7 @@ impl Repository {
                 head: format!("{head}"),
                 ended_ns: now_ns(),
                 reason: reason.to_owned(),
+                name: meta.name.clone(),
             },
         );
         self.lines.write_tombstones(&tombstones)?;
@@ -7280,6 +7340,14 @@ fn is_fork_sideline_id(id: &str) -> bool {
     }
 }
 
+/// The original sideline id encoded in a fork sideline id's suffix.
+fn fork_base_sideline_id(id: &str) -> Option<&str> {
+    if !is_fork_sideline_id(id) {
+        return None;
+    }
+    id.split_once('-').map(|(_, sideline)| sideline)
+}
+
 /// True for a 32-character lowercase hex id (line / sideline ids).
 fn is_hex_id(value: &str) -> bool {
     value.len() == 32
@@ -7937,6 +8005,9 @@ mod tests {
         let tombstone = tombstones.lines.get(&feature_id.to_hex()).unwrap();
         assert_eq!(tombstone.head, format!("{first}"));
         assert_eq!(tombstone.reason, "done");
+        assert_eq!(tombstone.name, "feature");
+        let listed = repo.list_tombstones().unwrap();
+        assert!(listed.iter().any(|(id, _)| id == &feature_id.to_hex()));
         assert!(repo.fsck().unwrap().ok());
     }
 
@@ -8275,12 +8346,62 @@ mod tests {
 
         let mount = repo.merge_sideline("sub").unwrap();
         assert_eq!(mount.head, head);
+        let entry = repo
+            .list_sidelines()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.path == "sub")
+            .unwrap();
+        assert!(entry.merged_into.is_none());
         let status = repo.status().unwrap();
         assert!(status
             .mounts
             .iter()
             .any(|existing| existing.path == "sub" && existing.head == head));
         assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn merge_sideline_records_merged_into_for_a_fork() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        let base = repo.add_sideline("sub").unwrap();
+
+        // Import a copy of the pack under a composite fork id.
+        let fork_id = format!("{}-{}", "ab".repeat(16), base.id);
+        let fork_pack = dir.0.join("fork-pack");
+        copy_dir_all(
+            &dir.0.join(".metro").join("sidelines").join(&base.id),
+            &fork_pack,
+        )
+        .unwrap();
+        let meta_path = fork_pack.join("pack.toml");
+        let text = fs::read_to_string(&meta_path).unwrap();
+        fs::write(
+            &meta_path,
+            text.replace(
+                &format!("sideline_id = \"{}\"", base.id),
+                &format!("sideline_id = \"{fork_id}\""),
+            ),
+        )
+        .unwrap();
+
+        let imported = repo.import_sideline("fork", &fork_pack).unwrap();
+        assert_eq!(imported.id, fork_id);
+        assert!(imported.merged_into.is_none());
+
+        let mount = repo.merge_sideline("fork").unwrap();
+        assert_eq!(mount.path, "fork");
+        let fork = repo
+            .list_sidelines()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == fork_id)
+            .unwrap();
+        assert_eq!(fork.merged_into.as_deref(), Some(base.id.as_str()));
     }
 
     #[test]

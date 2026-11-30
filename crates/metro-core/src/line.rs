@@ -59,6 +59,10 @@ pub struct Tombstone {
     pub ended_ns: i64,
     #[serde(default)]
     pub reason: String,
+    /// Line name at the time it ended. Missing in tombstones written before
+    /// this field was added.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 #[derive(Clone, Debug)]

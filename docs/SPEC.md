@@ -154,9 +154,9 @@ line = {
 - 現在の line、または引数で指定した line を終了する。
 - 作業ツリーが dirty なら拒否する。`--force` で続行できる。
 - checkout を `.metro/trash/<id>/<timestamp>/` に移動する。
-- `refs/lines/<id>` を削除し、`refs/tombstones/<id>` を head に作成する。
-- `tombstones.toml` に名前・base・実行者・日時・trash 先を記録する。head の正本は ref。
-- line は一覧から消える。名前は再利用できる。
+- `refs/lines/<id>` と `line.toml` を削除する。`refs/tombstones/<id>` は作らない。
+- `tombstones.toml` に name・head・ended_ns・reason を記録する。
+- line は既定の一覧から消える（`line list --all` では ended として表示される）。名前は再利用できる。
 - 移動失敗時は `ending` 状態で残し、`metro recover` で復旧する。
 - `central` は終了できない。
 
@@ -186,18 +186,14 @@ line = {
 
 ```toml
 [lines."<line-id>"]
-id = "..."
-name = "feature-x"
-base = "..."
-ended_at = "2026-11-01T12:00:00+09:00"
-ended_by = "key:..."
+head = "<commit-id>"
+ended_ns = 1730000000000000000
 reason = "end"
-trash = ".metro/trash/<id>/<ts>"
-merge_commit = ""   # v0.2
+name = "feature-x"   # optional; tombstones written before this field omit it
 ```
 
-- 最終 head の正本は `refs/tombstones/<id>`。`tombstones.toml` には head を重複して持たない。
-- `refs/tombstones/<id>` が head を保持するため、gc でも履歴が消えない。
+- 最終 head は `tombstones.toml` に記録する（`refs/tombstones/<id>` は作らない）。
+- `tombstones.toml` の head を gc の root に含めるため、ended line の履歴は消えない。
 - `metro verify --all` は tombstone も検査する。
 - tombstone の削除は v0.2 の `metro gc --purge-tombstones` でのみ行う。
 
@@ -661,7 +657,7 @@ metro shell-init <bash|zsh|pwsh>
 - dirty なら拒否。`--force` で続行。
 - `end`: checkout を `.metro/trash/<id>/<ts>/` に移動する。
 - `close`: checkout は残す。
-- `end`: ref を tombstone ref に置き換え、一覧から消す。
+- `end`: ref と `line.toml` を削除し、`tombstones.toml` に記録して一覧から消す。
 - `close`: state を closed にし、ref は保持。一覧に `(closed)`。
 - `central` は対象外。
 
@@ -764,13 +760,15 @@ require_signature = false
 
 ## 13. merge（v0.2）
 
-- `end` / `close` は既定で `base` に merge する。
-- `--into <line>` で merge 先を変更できる。
+- `end` / `close` は base への自動 merge を行わない。merge が必要な場合は事前に
+  `metro merge <line>` を実行する。
+- `--into <line>` は未実装。
 - fast-forward 可能なら merge commit を作らない。
 - できない場合は 3-way merge commit を作る。
-- `close` は merge commit まで head を進めてから archive する。
+- `close` は checkout と ref を残し、line を `closed` にする。head は merge commit に進めない。
 - `change` で復帰した line は merge 後から再開する。
-- `end` は merge 後に line を削除し、tombstone に merge commit を記録する。
+- `end` は checkout を trash に移し、ref と `line.toml` を削除する。tombstone には
+  end 時点の head を記録する（merge commit ではない）。
 - conflict は中断し、手動解決後に再実行する。
 - `metro merge <line>` を v0.2 で追加する。
 

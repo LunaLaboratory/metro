@@ -865,17 +865,24 @@ fn cmd_line_sideline_list(global: &Global, args: &[String]) -> Result<u8, CliErr
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"id\":{},\"name\":{},\"path\":{}}}",
+                "{{\"id\":{},\"name\":{},\"path\":{},\"merged_into\":{}}}",
                 json_string(&entry.id),
                 json_string(&entry.name),
-                json_string(&entry.path)
+                json_string(&entry.path),
+                match &entry.merged_into {
+                    Some(id) => json_string(id),
+                    None => "null".to_owned(),
+                }
             ));
         }
         out.push_str("]}");
         println!("{out}");
     } else {
         for entry in entries {
-            println!("{}  {}", &entry.id[..8], entry.path);
+            match entry.merged_into {
+                Some(id) => println!("{}  {}  -> {}", &entry.id[..8], entry.path, &id[..8]),
+                None => println!("{}  {}", &entry.id[..8], entry.path),
+            }
         }
     }
     Ok(EXIT_OK)
@@ -1200,13 +1207,27 @@ fn cmd_line_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
         let id = line_id_of(&meta)?;
         lines.push((meta, repo.line_head(id)?, id == current));
     }
+    let tombstones = if all {
+        repo.list_tombstones()?
+    } else {
+        Vec::new()
+    };
     if json {
         let mut out = String::from("{\"lines\":[");
-        for (position, (meta, head, is_current)) in lines.iter().enumerate() {
-            if position > 0 {
+        let mut first = true;
+        for (meta, head, is_current) in &lines {
+            if !first {
                 out.push(',');
             }
+            first = false;
             out.push_str(&line_json(meta, *head, *is_current));
+        }
+        for (id, tombstone) in &tombstones {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&ended_line_json(id, tombstone));
         }
         out.push_str("]}");
         println!("{out}");
@@ -1214,6 +1235,11 @@ fn cmd_line_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
         let width = lines
             .iter()
             .map(|(meta, _, _)| meta.name.len())
+            .chain(
+                tombstones
+                    .iter()
+                    .map(|(id, tombstone)| tombstone_display_name(id, tombstone).len()),
+            )
             .max()
             .unwrap_or(0);
         for (meta, head, is_current) in lines {
@@ -1224,6 +1250,24 @@ fn cmd_line_list(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 meta.status,
                 short_or_unborn(head),
                 &meta.id[..8],
+                width = width
+            );
+        }
+        for (id, tombstone) in tombstones {
+            let name = tombstone_display_name(&id, &tombstone);
+            let reason = if tombstone.reason.is_empty() {
+                "-"
+            } else {
+                &tombstone.reason
+            };
+            println!(
+                "  {:<width$}  {:<7}  {:<8}  ({})  {}  ended_ns={}",
+                name,
+                "ended",
+                short_hex_string(&tombstone.head),
+                &id[..8],
+                reason,
+                tombstone.ended_ns,
                 width = width
             );
         }
@@ -1250,7 +1294,36 @@ fn cmd_line_show(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let spec = spec.ok_or_else(|| usage("line show requires a name or id"))?;
     let repo = global.open()?;
-    let meta = repo.line_meta(&spec)?;
+    let meta = match repo.line_meta(&spec) {
+        Ok(meta) => meta,
+        Err(CoreError::LineNotFound(_)) => {
+            let tombstone = repo.list_tombstones()?.into_iter().find(|(id, tombstone)| {
+                id == &spec || (!tombstone.name.is_empty() && tombstone.name == spec)
+            });
+            let Some((id, tombstone)) = tombstone else {
+                return Err(CoreError::LineNotFound(spec).into());
+            };
+            if json {
+                println!("{{\"line\":{}}}", ended_line_json(&id, &tombstone));
+            } else {
+                println!("name:        {}", tombstone_display_name(&id, &tombstone));
+                println!("id:          {id}");
+                println!("status:      ended");
+                println!("head:        {}", tombstone.head);
+                println!(
+                    "reason:      {}",
+                    if tombstone.reason.is_empty() {
+                        "-"
+                    } else {
+                        &tombstone.reason
+                    }
+                );
+                println!("ended_ns:    {}", tombstone.ended_ns);
+            }
+            return Ok(EXIT_OK);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let id = line_id_of(&meta)?;
     let head = repo.line_head(id)?;
     if json {
@@ -1345,6 +1418,29 @@ fn line_json(meta: &LineMeta, head: ObjectId, current: bool) -> String {
         json_string(&meta.parent_line),
         current
     )
+}
+
+fn ended_line_json(id: &str, tombstone: &metro_core::line::Tombstone) -> String {
+    format!(
+        "{{\"id\":{},\"name\":{},\"status\":\"ended\",\"head\":{},\"parent\":null,\"parent_line\":\"\",\"current\":false,\"ended_ns\":{},\"reason\":{}}}",
+        json_string(id),
+        json_string(&tombstone.name),
+        json_string(&tombstone.head),
+        tombstone.ended_ns,
+        json_string(&tombstone.reason)
+    )
+}
+
+fn tombstone_display_name(id: &str, tombstone: &metro_core::line::Tombstone) -> String {
+    if tombstone.name.is_empty() {
+        id.to_owned()
+    } else {
+        tombstone.name.clone()
+    }
+}
+
+fn short_hex_string(value: &str) -> String {
+    value.chars().take(8).collect()
 }
 
 fn print_line_json(meta: &LineMeta, head: ObjectId, current: bool) {
