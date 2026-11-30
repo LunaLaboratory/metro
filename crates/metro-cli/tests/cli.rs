@@ -353,6 +353,28 @@ fn help_subcommand_prints_short_usage() {
 }
 
 #[test]
+fn short_usage_lists_shipped_v1_1_flags() {
+    let dir = TestDir::new();
+    for (command, expected) in [
+        ("commit", "--amend"),
+        ("diff", "--all"),
+        ("gc", "--prune-now"),
+        ("gc", "--grace-days"),
+        ("gc", "--force"),
+        ("gc", "--sidelines"),
+        ("key", "import"),
+        ("key", "--pub"),
+        ("pull", "--sign"),
+        ("fsck", "--prune-corrupt"),
+    ] {
+        let output = metro(&dir, &["help", command]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(text.contains(expected), "metro help {command}: {text}");
+    }
+}
+
+#[test]
 fn json_errors_are_structured() {
     let dir = TestDir::new();
     let output = metro(&dir, &["--json", "status"]);
@@ -1242,6 +1264,23 @@ fn remote_cli_is_enabled() {
 }
 
 #[test]
+fn addon_install_rejects_urls_and_points_at_cache_reflash() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    for url in [
+        "https://example.invalid/demo.maps",
+        "http://example.invalid/demo.maps",
+    ] {
+        let output = metro(&dir, &["addon", "install", url]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let text = stderr(&output);
+        assert!(text.contains("local .maps files only"), "{text}");
+        assert!(text.contains("addon cache reflash --fetch"), "{text}");
+        assert!(!text.contains("usage:"), "{text}");
+    }
+}
+
+#[test]
 fn addon_cache_load_list_unload_and_reflash_stub() {
     let dir = TestDir::new();
     let init = metro(&dir, &["init"]);
@@ -1451,6 +1490,54 @@ fn key_import_and_trust_pub() {
         "{}",
         stderr(&wrong)
     );
+}
+
+#[test]
+fn official_revoke_requires_confirmation_and_yes_skips_it() {
+    let dir = TestDir::new();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let device = dir.path().join("device.toml");
+    let envs = [
+        ("HOME", home.as_path()),
+        ("USERPROFILE", home.as_path()),
+        ("METRO_DEVICE_CONFIG", device.as_path()),
+    ];
+    let key_id = "0123456789abcdef";
+
+    // stdin is not a terminal here, so the confirmation cannot be answered.
+    let refused = metro_env(&dir, &["official", "revoke", key_id], &envs);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(stderr(&refused).contains("--yes"), "{}", stderr(&refused));
+    assert!(
+        !device.exists(),
+        "refused revoke must not write the device config"
+    );
+
+    let confirmed = metro_env(
+        &dir,
+        &["official", "revoke", key_id, "--yes", "--json"],
+        &envs,
+    );
+    assert_eq!(confirmed.status.code(), Some(0), "{}", stderr(&confirmed));
+    assert!(
+        stdout(&confirmed).contains("\"already\":false"),
+        "{}",
+        stdout(&confirmed)
+    );
+
+    let again = metro_env(
+        &dir,
+        &["official", "revoke", key_id, "--yes", "--json"],
+        &envs,
+    );
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    assert!(
+        stdout(&again).contains("\"already\":true"),
+        "{}",
+        stdout(&again)
+    );
+    assert!(device.is_file(), "confirmed revoke must persist");
 }
 
 #[test]
@@ -1667,14 +1754,26 @@ fn gc_sidelines_dry_run_reports_and_deletes_nothing() {
         "gc --sidelines kept an unreachable object"
     );
 
-    for option in ["--pack", "--prune-packed", "--compact", "--prune-now"] {
-        let output = metro(&dir, &["gc", "--sidelines", option]);
+    for options in [
+        vec!["--pack"],
+        vec!["--prune-packed"],
+        vec!["--compact"],
+        vec!["--prune-now"],
+        vec!["--grace-days", "3"],
+        vec!["--force"],
+    ] {
+        let mut args = vec!["gc", "--sidelines"];
+        args.extend(options.iter().copied());
+        let output = metro(&dir, &args);
         assert_eq!(
             output.status.code(),
             Some(2),
-            "--sidelines {option}: {}",
+            "--sidelines {options:?}: {}",
             stderr(&output)
         );
+        let text = stderr(&output);
+        assert!(text.contains("--sidelines"), "{text}");
+        assert!(text.contains(options[0]), "--sidelines {options:?}: {text}");
     }
 }
 
@@ -2632,6 +2731,46 @@ fn commit_amend_refuses_an_unborn_head() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn diff_staged_compares_the_index_with_a_revision() {
+    let dir = TestDir::new();
+    assert!(metro(&dir, &["init"]).status.success());
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    assert!(metro(&dir, &["add", "a.txt"]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "first"]).status.success());
+    assert!(metro(&dir, &["tag", "v1"]).status.success());
+    fs::write(dir.path().join("a.txt"), b"two\n").unwrap();
+    assert!(metro(&dir, &["add", "a.txt"]).status.success());
+    assert!(metro(&dir, &["commit", "-m", "second"]).status.success());
+    // Stage a third version without committing it.
+    fs::write(dir.path().join("a.txt"), b"three\n").unwrap();
+    assert!(metro(&dir, &["add", "a.txt"]).status.success());
+
+    let head = metro(&dir, &["diff", "--staged"]);
+    assert!(head.status.success(), "{}", stderr(&head));
+    let text = stdout(&head);
+    assert!(text.contains("--- HEAD/a.txt"), "{text}");
+    assert!(text.contains("-two"), "{text}");
+    assert!(text.contains("+three"), "{text}");
+
+    let tagged = metro(&dir, &["diff", "--staged", "v1"]);
+    assert!(tagged.status.success(), "{}", stderr(&tagged));
+    let text = stdout(&tagged);
+    assert!(text.contains("--- v1/a.txt"), "{text}");
+    assert!(text.contains("-one"), "{text}");
+    assert!(text.contains("+three"), "{text}");
+    assert!(
+        !text.contains("-two"),
+        "staged diff must compare the index with v1, not HEAD: {text}"
+    );
+
+    let bad = metro(&dir, &["diff", "--staged", "v1", "HEAD"]);
+    assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));
+    let text = stderr(&bad);
+    assert!(text.contains("--staged"), "{text}");
+    assert!(text.contains("two revisions"), "{text}");
 }
 
 #[test]

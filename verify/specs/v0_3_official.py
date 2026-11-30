@@ -312,10 +312,10 @@ def device_revoke(ctx):
     before = repo.run("official", "verify", archive, "--json", env=env)
     ctx.eq("official.revoke.before", official_json(before)["official"], True, headshot=True)
 
-    revoked = repo.run("official", "revoke", key_id, "--reason", "test", "--json", env=env)
+    revoked = repo.run("official", "revoke", key_id, "--reason", "test", "--yes", "--json", env=env)
     ctx.eq("official.revoke.exit", revoked.code, 0, headshot=True)
     ctx.eq("official.revoke.already", json.loads(revoked.out)["revoked"]["already"], False, headshot=True)
-    again = repo.run("official", "revoke", key_id, "--json", env=env)
+    again = repo.run("official", "revoke", key_id, "--yes", "--json", env=env)
     ctx.eq("official.revoke.idempotent", json.loads(again.out)["revoked"]["already"], True, headshot=True)
 
     after = repo.run("official", "verify", archive, "--json", env=env)
