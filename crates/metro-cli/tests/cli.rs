@@ -83,6 +83,20 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn copy_dir_recursive(source: &Path, target: &Path) {
+    fs::create_dir_all(target).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let destination = target.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &destination);
+        } else {
+            fs::copy(&path, &destination).unwrap();
+        }
+    }
+}
+
 #[test]
 fn full_local_workflow() {
     let dir = TestDir::new();
@@ -487,6 +501,64 @@ fn line_rename_and_show_json() {
 }
 
 #[test]
+fn line_list_all_and_show_include_ended_lines() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    let added = metro(&dir, &["line", "add", "feature", "--json"]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let added: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
+    let id = added["line"]["id"].as_str().unwrap().to_owned();
+
+    let ended = metro(
+        &dir,
+        &["line", "end", "feature", "--reason", "done", "--json"],
+    );
+    assert!(ended.status.success(), "{}", stderr(&ended));
+
+    // The default list keeps hiding ended lines.
+    let default_output = metro(&dir, &["line", "list", "--json"]);
+    let default_text = stdout(&default_output);
+    let default: serde_json::Value = serde_json::from_slice(&default_output.stdout).unwrap();
+    assert!(
+        !default["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line["id"] == id.as_str()),
+        "{default_text}"
+    );
+
+    let all = metro(&dir, &["line", "list", "--all", "--json"]);
+    assert!(all.status.success(), "{}", stderr(&all));
+    let all: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+    let ended_line = all["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["id"] == id.as_str())
+        .expect("ended line in --all");
+    assert_eq!(ended_line["status"], "ended");
+    assert_eq!(ended_line["name"], "feature");
+    assert_eq!(ended_line["reason"], "done");
+    assert!(ended_line["ended_ns"].as_i64().is_some());
+    assert!(ended_line["head"].as_str().is_some());
+
+    // `line show` resolves an ended line by name and by id.
+    for spec in ["feature", id.as_str()] {
+        let shown = metro(&dir, &["line", "show", spec, "--json"]);
+        assert!(shown.status.success(), "{}", stderr(&shown));
+        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(shown["line"]["id"], id.as_str());
+        assert_eq!(shown["line"]["status"], "ended");
+        assert_eq!(shown["line"]["reason"], "done");
+    }
+}
+
+#[test]
 fn metro_line_env_selects_a_line() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);
@@ -567,7 +639,14 @@ fn end_line_removes_it_from_list() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let output = metro(&dir, &["line", "show", "feature"]);
-    assert_eq!(output.status.code(), Some(1));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("status:      ended"),
+        "{}",
+        stdout(&output)
+    );
+    let output = metro(&dir, &["line", "list"]);
+    assert!(!stdout(&output).contains("feature"), "{}", stdout(&output));
     let output = metro(&dir, &["end", "central"]);
     assert_eq!(output.status.code(), Some(1));
 }
@@ -810,6 +889,63 @@ fn sideline_merge_up_to_date_succeeds() {
         "{}",
         stdout(&output)
     );
+}
+
+#[test]
+fn sideline_merge_records_merged_into_for_a_fork() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub").join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "first"]);
+
+    let added = metro(&dir, &["line", "sideline", "add", "sub", "--json"]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let base: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
+    let base_id = base["sideline"]["id"].as_str().unwrap().to_owned();
+
+    // Import a copy of the pack under a composite fork id.
+    let fork_id = format!("{}-{base_id}", "ab".repeat(16));
+    let pack = dir.path().join(".metro").join("sidelines").join(&base_id);
+    let fork_pack = dir.path().join("fork-pack");
+    copy_dir_recursive(&pack, &fork_pack);
+    let meta_path = fork_pack.join("pack.toml");
+    let text = fs::read_to_string(&meta_path).unwrap();
+    let updated = text.replace(
+        &format!("sideline_id = \"{base_id}\""),
+        &format!("sideline_id = \"{fork_id}\""),
+    );
+    assert_ne!(updated, text, "pack.toml did not name the sideline id");
+    fs::write(&meta_path, updated).unwrap();
+
+    let imported = metro(
+        &dir,
+        &[
+            "line",
+            "sideline",
+            "import",
+            "fork",
+            "--from",
+            fork_pack.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(imported.status.success(), "{}", stderr(&imported));
+
+    let merged = metro(&dir, &["line", "sideline", "merge", "fork", "--json"]);
+    assert!(merged.status.success(), "{}", stderr(&merged));
+
+    let listed = metro(&dir, &["line", "sideline", "list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let body: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let fork = body["sidelines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == fork_id.as_str())
+        .expect("fork sideline in list");
+    assert_eq!(fork["merged_into"], base_id.as_str());
 }
 
 #[test]
