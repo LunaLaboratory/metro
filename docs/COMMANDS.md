@@ -180,7 +180,7 @@ metro log [-n <count>] [--oneline]
 
 ```text
 metro diff
-metro diff --staged
+metro diff --staged [<rev>]   # <rev> を指定すると <rev> → index の差分
 metro diff <rev>
 metro diff <rev1> <rev2>
 metro diff [--staged] [<rev>] -- <path>...
@@ -453,3 +453,4 @@ metro addon apply --rollback <txid>
   archive digest allowlist、platform entry）を満たす場合だけ grant できる。
   run 時は line を pin し、commit は pin line にのみ行う。
 - `metro official list|allowlist|verify <file.maps>` で official key / allowlist を確認できる。
+- `metro official revoke <id>` は TTY で確認する（`--yes` で省略、非 TTY は `--yes` 必須）。

@@ -2087,7 +2087,7 @@ impl Repository {
             entries.insert(
                 id.clone(),
                 BranchlineSidelineEntry {
-                    id: id,
+                    id,
                     path: path.clone(),
                     head,
                     central_id,
