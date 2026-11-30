@@ -22,7 +22,7 @@
 | index file | v1 / v2 | v2 で `base_head` / `base_assumed`。flags bit0 = chunked |
 | ref file | v1（固定長 84 bytes） | magic `METROREF` || version u32 || head || generation || checksum |
 | config.toml | v1 / v2 | `format_version` は**機能ゲート**（下記 §3） |
-| device config | v1 | `~/.config/metro/device.toml` |
+| device config | v1 | `%LOCALAPPDATA%\metro\config.toml`（Windows）/ `$XDG_CONFIG_HOME/metro/config.toml`（未設定なら `~/.config/metro/config.toml`）。`METRO_DEVICE_CONFIG` で上書き |
 | Mount | tree v2 kind=3 | sideline の head を指す |
 | signature | commit v2 | Ed25519（64 bytes） |
 | addon index | schema 1 | host / checksum / file |
@@ -73,8 +73,8 @@ object / tree / index / pack の版とは独立している。
 4. pack は保存表現であり、object ID / remote protocol の互換には影響しない。
 5. 変更は major bump（`schema` / `format_version`）と migration 手順を必須とする。
    object の in-place 書き換えはしない（content-addressed を壊すため）。
-6. freeze 対象外（版を持たないメタデータ）: `lines.toml` / tombstones /
-   `sidelines.toml` / `pack.toml` / `pins.toml` / `branchline.toml` / `remotes.toml` /
+6. freeze 対象外（版を持たないメタデータ）: `line.toml` / `tombstones.toml` /
+   `sidelines.toml` / `pack.toml` / `pins.toml` / `branchlines.toml` / `remotes.toml` /
    addon cache index / audit log。これらは additive にのみ変更し、未知フィールドは無視する。
    破壊的変更が必要になった時点で個別に版を導入する。
 

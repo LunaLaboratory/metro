@@ -1,6 +1,6 @@
 # package / addon 仕様（D23 決定済み）
 
-- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）・A1（manifest=2 / capability / grant）・A2（repo.apply / rollback）・A3（repo.commit official / line pin）は実装済み。P4 の cache / index / reflash 配線も実装済み（HTTP fetch は無効化）。daemon・自動実行・書き込み API は D25 により v0.4 へ延期。D30–D33（unsafe / official native / capability / `metro-vrw`）は実装済み、D31 は再承認待ち**
+- 状態: **決定済み。P1（manifest / `.maps`）・P2（検証・install registry）・P3（addon RPC / `addon run`）・A1（manifest=2 / capability / grant）・A2（repo.apply / rollback）・A3（repo.commit official / line pin）は実装済み。P4 の cache / index / reflash 配線も実装済み（HTTP fetch は `--fetch` の opt-in）。daemon・自動実行・書き込み API は D25 により v0.4 へ延期。D30–D33（unsafe / official native / capability / `metro-vrw`）は実装済み、D31 は再承認待ち**
 - 日付: 2026-11-16
 - 関連: `DECISIONS.md` D23 / `V0.2.5-SIGNING.md` / `REMOTE.md`
 
@@ -262,7 +262,7 @@ RPC は 1 行 1 JSON:
 
 ```text
 metro addon build <dir> --key <id> --out <file>
-metro addon install <file|url> [--update] [--force]
+metro addon install <file> [--update] [--force]
 metro addon list [--all]
 metro addon show <name>
 metro addon verify <name|file>
@@ -287,7 +287,7 @@ metro addon cache reflash <name[@version|@latest]>
 - update は same name の別 version を install して registry を置換（旧版は rename で退避後に削除）。
   capability が増えた場合は再同意する。
 - remove は registry から外し、ディレクトリを削除。repo の object / ref には触れない。
-  grant も削除する。
+  grant store は削除しない（grant は別管理で、残っていても再 install / run 時に再検証される）。
 - addon run は compat / 信頼 / 権限 / grant を再検証し、子プロセスを起動して RPC を中継する。
   write は D32 の staging + `repo.apply` のみ（`docs/VRW.md` §7）。
 - enable / disable は初期実装では「addon run の可否」だけ。自動フックは無い。
@@ -458,8 +458,11 @@ read archive (size limit)
 
 - 依存は「存在・semver 範囲・依存先の署名鍵の trust/revoke・循環」を install 時と
   `addon verify` の両方で検査する。自動解決・自動 install はしない。
-- P2 の install 元は **ローカルファイル**のみ。HTTP(S) URL の取得は transport の
-  再利用（P5）で追加する。`file://` も P2 では未対応。
+- install 元は **ローカルファイルのみ**。HTTP(S) URL を直接 install することはできない
+  （URL からの取得は `addon cache reflash --fetch` に限る）。`file://` も未対応。
+- `addon install <url>` という構文は存在しない。archive を取得したい場合は
+  `addon cache reflash --fetch` で cache に入れてから `addon run` するか、
+  archive をローカルに保存して `addon install <file>` する。
 - 依存されているパッケージの remove は拒否する。`--force` は依存を壊すことを明示する。
 - `addon verify <name>` は registry の digest と、インストール済みツリーから再構築した
   canonical tar の digest を比較する。ファイルの追加・削除・改変を検出する。
@@ -488,7 +491,7 @@ read archive (size limit)
 > index は `/v1/package/index` に置く。詳細は `docs/OFFICIAL-SITE.md` §10。
 
 reflash は「device の公式 index cache を読み、archive を取得し、検証して cache に置く」
-処理として実装する。この build では HTTP fetch だけを意図的に無効化している。
+処理として実装済み。取得は既定で cache-only で、`--fetch` を付けたときだけ HTTP を使う。
 
 ```text
 <device cache>/index.json                  # global index
@@ -508,8 +511,8 @@ reflash は「device の公式 index cache を読み、archive を取得し、�
   `HttpFetcher` で per-addon index と archive を HTTPS 取得する（timeout 30s、
   redirect なし、64 MiB 上限、`authorize_url` で host を制限）。
   index は parse 後に device cache へ atomic write する。
-- 実 HTTP を有効化するときは `AddonFetcher` の実装だけを差し替える。
-  呼び出し側の schema・cache 形式・検証順序は変えない。
+- `--fetch` は明示 opt-in であり、install や他のコマンドが暗黙に HTTP 取得することはない。
+  呼び出し側の schema・cache 形式・検証順序は `--fetch` の有無で変えない。
 
 ### 11.7 device config
 

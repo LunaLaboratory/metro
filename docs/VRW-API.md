@@ -200,7 +200,7 @@ pub enum WorktreeChange {
 | `line.toml`, `current` | line registry | repo lock |
 | `views/`, `view` | view | repo lock |
 | `pins.toml` | pin | repo lock |
-| `branchline.toml`, `sideline.toml` | sideline registry | repo lock |
+| `branchlines.toml`, `sidelines.toml` | branchline / sideline registry | repo lock |
 | `remotes.toml`, `merge.toml` | remote / merge state | repo lock |
 | `audit/` | audit | VRW の `audit()` を優先 |
 | `packages/` | addon package registry / tree | core / CLI のみ |

@@ -1,8 +1,9 @@
 # CI / CD（metro）
 
 - 状態: **ローカル運用（remote なし）**。CI-2 は `scripts/ci.sh` で確立し、ローカルで rc=0 を確認。
-  nightly は WSL cron / Windows タスクで手動登録。GitHub workflows は将来 remote を作る場合のテンプレート
-- 関連: `scripts/ci.sh` / `scripts/nightly-bench.sh` / `scripts/bench-compare.py` / `.github/workflows/`
+  nightly は WSL cron / Windows タスクで手動登録。GitHub workflows は将来 remote を作る場合の
+  テンプレートで、このリポジトリには含まれない
+- 関連: `scripts/ci.sh` / `scripts/nightly-bench.sh` / `scripts/bench-compare.py`
 
 ---
 
@@ -14,7 +15,7 @@
 開発者（Windows）
    │ .\scripts\ci-wsl.ps1  （または WSL で sh scripts/ci.sh）
    ▼
-WSL2 Ubuntu 24.04 / ext4
+WSL2 Ubuntu 26.04 / ext4
    └─ scripts/ci.sh  … 全ゲート（唯一の実装）
    │
    ▼
@@ -86,9 +87,10 @@ cargo install cargo-audit --locked
 ## 3. 将来 remote を置く場合の runner 設計（現在は未使用）
 
 remote（GitHub private など）を決めた時点で、以下を有効化する。`.github/workflows/ci.yml` /
-`nightly.yml` はこの構成を前提に用意してある。
+`nightly.yml` はこの構成を前提にしたテンプレートだが、**このリポジトリには含まれていない**
+（必要になった時点で作成する）。
 
-- Windows host 上の WSL2 Ubuntu 24.04 に runner を置き、repo を ext4 上に clone する。
+- Windows host 上の WSL2 Ubuntu 26.04 に runner を置き、repo を ext4 上に clone する。
 - ラベル: `self-hosted`, `metro-ci`（cold 用は追加で `metro-cold`）。
 - runner は**使い捨てに近い**運用にする（作業ツリーと `CARGO_TARGET_DIR` 以外を保持しない）。
 - `CARGO_TARGET_DIR` は repository variable `METRO_CARGO_TARGET_DIR` で指定可能
@@ -132,26 +134,29 @@ sudo env PATH="$PATH" MODE=cold FILES=100000 REPEATS=3 \
 
 自動化する場合（任意）:
 
-- WSL cron: `0 3 * * * cd /mnt/d/Workspace/worktree/metro/projects/software/metro && CARGO_TARGET_DIR=$HOME/metro-target FILES=100000 REPEATS=3 OUT=$HOME/metro-target/bench-history sh scripts/nightly-bench.sh >> $HOME/metro-target/nightly.log 2>&1`
-- Windows タスク: 上記を `wsl.exe -d Ubuntu-24.04 -e bash -lc "..."` で毎日実行する。
+- WSL cron: `0 3 * * * cd "$HOME/metro" && CARGO_TARGET_DIR=$HOME/metro-target FILES=100000 REPEATS=3 OUT=$HOME/metro-target/bench-history sh scripts/nightly-bench.sh >> $HOME/metro-target/nightly.log 2>&1`
+- Windows タスク: 上記を `wsl.exe -d Ubuntu-26.04 -e bash -lc "..."` で毎日実行する。
 - cold は root が必要なため、通常の nightly とは別ジョブ（手動または専用タスク）にする。
 - 自動登録は環境変更になるため、このリポジトリでは行っていない。必要ならユーザーが登録する。
 
 - `scripts/baseline.py --vcs metro` で add / commit / status / diff / checkout / gc / fsck / size を計測。
 - 結果は `OUT/<mode>/<UTC timestamp>/results.jsonl`、比較サマリは同 `summary.md`。
 - `scripts/bench-compare.py` は直近 7 run の中央値と比較し、`--threshold`（既定 20%）を超える
-  劣化を `--fail` で失敗扱いにする。nightly workflow は `FAIL=1` で実行する。
+  劣化を `--fail` で失敗扱いにする。nightly は `FAIL=1` で実行する。
   cold と warm を混ぜない: `MODE=warm` は非 root、`MODE=cold` は root を強制する。
   `baseline.py` は cold 対象の op 名を常に `cold` と表示するが、非 root では実際には
   `drop_caches` しない（= warm）。履歴ディレクトリを mode 別に分けているため比較は混ざらない。
 - 100k は 1 run でも数分かかる。nightly は `REPEATS=3` を既定にし、中央値で比較する。
 - `docs/bench/` への記録は、意味のある変化があったときだけ手動で行う（nightly の全履歴は artifact）。
 
-## 4.1 追加 workflow（P1）
+## 4.1 追加 workflow（テンプレート・未作成）
 
-- `.github/workflows/windows.yml`: `windows-latest` で `cargo fmt` / `cargo test --workspace` /
-  `--features fault` を実行。Windows のパス・reparse point・addon 起動を継続検証する。
-- `.github/workflows/sdk.yml`: Node 22 / 24 の matrix で、`sdk` の
+以下は remote を置いた場合のテンプレート。`.github/` はこのリポジトリに存在しない。
+
+- `.github/workflows/windows.yml`（未作成）: `windows-latest` で `cargo fmt` /
+  `cargo test --workspace` / `--features fault` を実行。Windows のパス・
+  reparse point・addon 起動を継続検証する。
+- `.github/workflows/sdk.yml`（未作成）: Node 22 / 24 の matrix で、`sdk` の
   `npm install` / `npm test` / `npm pack --dry-run` / version 検査を実行。
 - `scripts/perf-gate.sh` は 2k の閾値を実測比で締め、次を gate する。
   - clean diff の `blob_reads == 0`、10 files 変更で `<= 10`
@@ -167,9 +172,10 @@ sudo env PATH="$PATH" MODE=cold FILES=100000 REPEATS=3 \
 | CI-2 | PR / push 自動検証 | **ローカルで確立**（`scripts/ci.sh`。PR という概念は remote 追加後） |
 | CI-3 | nightly benchmark | **スクリプト・smoke 済み。自動実行はユーザーが cron / タスク登録**。100k 比較は `FAIL=1` |
 | CI-4 | 署名付きリリース | 未着手（D22 の後） |
-| CI-5 | SDK / Windows CI | **追加済み**（`.github/workflows/sdk.yml` / `windows.yml`） |
+| CI-5 | SDK / Windows workflow | **未作成**（`.github/` は存在しない。テンプレートのみ） |
 
 - リポジトリの公開範囲・remote は未決定のまま。外部へ push しない方針。
 - 日常運用: 区切りのよい時点で `.\scripts\ci-wsl.ps1` を実行し、rc=0 を確認してから commit / 引き継ぎ。
 - nightly の cold は sudo が必要なので、必要なときだけ手動で実行する。
-- 次は D22（view / pinned）。`docs/CI.md` のローカル CI を回しながら進める。
+- 次は v1.3 の line / branchline 整合（copy / adopt、fork registry）と docs の継続的な整合。
+  `docs/CI.md` のローカル CI を回しながら進める。

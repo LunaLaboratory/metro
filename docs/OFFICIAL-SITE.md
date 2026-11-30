@@ -45,9 +45,10 @@
 
 ### 2.1 base と URL
 
-> **2026-11-22 改訂:** addon archive の URL は §10.1 に変更した
-> （`/v1/addon/<name>/<name>_<tag>.maps`）。下表の archive 行は v1.0 時点の
-> 記録として残す。metro 本体の配布は §10.2、その index は §10.3。
+> **2026-11-22 改訂（2026-11-30 反映）:** addon archive の URL は §10.1 の
+> name ディレクトリ形式（`/v1/addon/<name>/<name>_<tag>.maps`）が現行契約。
+> 下表は現行の実装（`official_archive_url()`）に合わせて更新した。
+> metro 本体の配布は §10.2、その index は §10.3。
 
 ```text
 OFFICIAL_BASE = https://nekomakura.space/metro
@@ -59,8 +60,8 @@ OFFICIAL_PATH_PREFIX = /metro
 |---|---|---|
 | global index | `https://nekomakura.space/metro/v1/addon/index` | `official_global_index_url()` |
 | per-addon index | `https://nekomakura.space/metro/v1/addon/<name>/index` | `official_addon_index_url(name)` |
-| 版付き archive | `https://nekomakura.space/metro/v1/addon/<name>_<tag>.maps` | `official_archive_url(name, version)` |
-| latest archive | `https://nekomakura.space/metro/v1/addon/<name>_latest.maps` | `official_archive_url(name, "latest")` |
+| 版付き archive | `https://nekomakura.space/metro/v1/addon/<name>/<name>_<tag>.maps` | `official_archive_url(name, version)` |
+| latest archive | `https://nekomakura.space/metro/v1/addon/<name>/<name>_latest.maps` | `official_archive_url(name, "latest")` |
 
 `<tag>` は semver から機械的に決まる（`version_tag`）。
 
@@ -203,10 +204,10 @@ www/
 
 | パス | Cache-Control（案） | 理由 |
 |---|---|---|
-| `/v1/addon/<versioned>.maps` | `public, max-age=31536000, immutable` | 版付きは不変。上書き禁止 |
+| `/v1/addon/<name>/<name>_<tag>.maps` | `public, max-age=31536000, immutable` | 版付きは不変。上書き禁止 |
 | `/v1/addon/index` | `public, max-age=60` | 更新を早く反映 |
 | `/v1/addon/<name>/index` | `public, max-age=60` | 同上 |
-| `/v1/addon/<name>_latest.maps` | `public, max-age=60` | 実体コピーなので更新あり |
+| `/v1/addon/<name>/<name>_latest.maps` | `public, max-age=60` | 実体コピーなので更新あり |
 
 - `ETag` / `Last-Modified` は付けてよい。
 - `Content-Type` は `.maps` を `application/octet-stream`、`index` を `application/json`。
@@ -442,7 +443,8 @@ v1.3 で `official_package_artifact_url` は `official_package_archive_url` に�
 - `/v1/addon/demo/demo_v1-2-3.maps` が取得でき、index の checksum と一致する。
 - 旧 URL `/v1/addon/demo_v1-2-3.maps` は 404（互換 alias を置かない）。
 - `/v1/package/index` の `latest` が存在する版を指す。
-- `/v1/package/v0-3-0.exe` と `/v1/package/v0-3-0` が取得でき、checksum と一致する。
+- `/v1/package/v0-3-0.tar.gz` が取得でき、checksum と一致する。
+- 旧 `/v1/package/v0-3-0.exe` と `/v1/package/v0-3-0` は 404。
 - index の `file` と実際のファイル名が一致する。
 
 ## 11. 空の package index（v1.2 / 2026-11-23）
