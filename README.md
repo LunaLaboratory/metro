@@ -101,7 +101,7 @@ v0.1 の規範:
 
 - 基本: `init` / `add` / `commit` / `status` / `log` / `diff` / `show` / `checkout` / `reset --soft|--mixed|--hard` / `fsck` / `recover`
 - line: `tag` / `line add|list|show|rename` / `change` / `end` / `close`
-- branchline: `line branchline add|list|remove`
+- branchline: `line branchline add|list|remove|copy|adopt`
 - sideline: `line sideline add|list|merge|restore|remove|import`（Mount tree entry）
 - ストレージ: chunking（閾値は repo 単位） / pack / `gc --pack|--prune-packed|--compact` / 到達可能性 GC
 - 署名: `key generate|list|trust|revoke` / `verify` / commit v2 / owners / policy / audit hash chain
@@ -165,6 +165,10 @@ metro migrate [--check]
 - `line end` / `close` は branchline checkout を安全に処理する（未 merge の fork sideline は `--force` が必要）。
 - `metro diff` は既定で tracked のみ。`--all` で untracked / ignored を含める。
 - `metro checkout <rev>` は HEAD を動かさない（注記を表示）。戻すには `metro checkout HEAD`。
+- `line branchline copy <src> <dst>` / `adopt <name>` で checkout を複製・登録（line id と fork sideline は再発行）。`.metrobranch-ignore` は branchline 内で有効。
+- `line list --all` / `line show` は終了した line（tombstone）も表示する。
+- `line sideline list --json` は merge 済みの fork に `merged_into` を出す。
+- `official revoke` は TTY で確認する（`--yes` で省略）。
 - `metro key import <file>` / `key trust <id> --pub <file>` で署名鍵を取り込む。`pull --sign` で merge に署名。
 - `metro index rebase` は外部 push で index の base がずれたとき、staged を保ったまま載せ替える。
   conflict は `--ours` / `--theirs`、v1 index の base は `--from <commit>`、破棄は `--discard-staged`。

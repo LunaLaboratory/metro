@@ -1988,16 +1988,16 @@ impl Repository {
 
         let local_registry = BranchlineSidelines::read(&checkout.join(branchline::BRANCHLINE_DIR))?;
         for entry in local_registry.sidelines.values() {
-            if !is_fork_sideline_id(&entry.fork_id) {
+            if !is_fork_sideline_id(&entry.id) {
                 continue;
             }
             let local_head = fork_sideline_head(checkout, &entry.path)?
                 .or_else(|| ObjectId::from_hex(&entry.head).ok())
                 .filter(|head| !head.is_zero());
             forks.insert(
-                entry.fork_id.clone(),
+                entry.id.clone(),
                 ForkSideline {
-                    id: entry.fork_id.clone(),
+                    id: entry.id.clone(),
                     path: entry.path.clone(),
                     local_head,
                     packed_head: None,
@@ -2087,7 +2087,7 @@ impl Repository {
             entries.insert(
                 id.clone(),
                 BranchlineSidelineEntry {
-                    fork_id: id,
+                    id: id,
                     path: path.clone(),
                     head,
                     central_id,
@@ -8716,10 +8716,10 @@ mod tests {
             .expect("fork registry entry");
         let fork = Repository::open_named(branch_dir.join("sub"), ".metro_sideline").unwrap();
         let fork_id = fork.sideline_id().unwrap();
-        assert_eq!(entry.fork_id, fork_id);
+        assert_eq!(entry.id, fork_id);
         assert_eq!(entry.path, "sub");
         assert_eq!(
-            entry.fork_id,
+            entry.id,
             format!("{}-{}", branch.line_id, entry.central_id)
         );
         assert_eq!(
@@ -8773,7 +8773,7 @@ mod tests {
         let registry = BranchlineSidelines::read(&copy_dir).unwrap();
         assert_eq!(registry.sidelines.len(), 1);
         let entry = registry.sidelines.values().next().unwrap();
-        assert_eq!(entry.fork_id, format!("{}-{suffix}", copy.line_id));
+        assert_eq!(entry.id, format!("{}-{suffix}", copy.line_id));
         assert_eq!(entry.central_id, suffix);
         assert_eq!(entry.path, "sub");
         assert_eq!(entry.head, copy_fork.head().unwrap().to_hex());
@@ -8869,7 +8869,7 @@ mod tests {
         let registry = BranchlineSidelines::read(&adopt_dir).unwrap();
         assert_eq!(registry.sidelines.len(), 1);
         assert_eq!(
-            registry.sidelines.values().next().unwrap().fork_id,
+            registry.sidelines.values().next().unwrap().id,
             format!("{}-{suffix}", adopted.line_id)
         );
         assert_eq!(repo.list_branchlines().unwrap().len(), 2);

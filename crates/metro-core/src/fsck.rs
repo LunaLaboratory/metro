@@ -1222,6 +1222,7 @@ mod tests {
                 name: "sub".to_owned(),
                 path: "sub".to_owned(),
                 created_ns: 0,
+                merged_into: None,
             },
         );
         registry.write(&registry_dir).unwrap();

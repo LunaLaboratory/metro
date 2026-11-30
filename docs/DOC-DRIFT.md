@@ -54,3 +54,22 @@
 - D1（2026-11-30）で `TECH.md` 全面改訂、`FORMAT.md` の index v2、`.jsonc` → `.toml`、
   `PACKAGE.md` / `verify/README.md` / `OFFICIAL-SITE.md` / `HANDOVER.md` / `CI.md` /
   エラーコード表を処理済み。残りは D2–D5。
+
+## 5. 追記（2026-11-30）: 残件をすべて処理
+
+D1〜D5 を並行実装し、以下を解消した。
+
+- **D1 docs**: `TECH.md` を現行仕様に改訂、`FORMAT.md` に index v2 規範、
+  `STORAGE.md` / `TRANSACTIONS.md` の index / lock 記述、`.jsonc` → `.toml` 統一、
+  `PACKAGE.md` の `--fetch`、`OFFICIAL-SITE.md` の addon URL、`HANDOVER.md` / `CI.md` の
+  monorepo 残滓、`verify/README.md` の spec 件数。
+- **D2 lines**: `line branchline copy` / `adopt`、`.metro_branchline/sidelines.toml`
+  （fork registry）、`.metrobranch-ignore`。
+- **D3 lines**: sideline `merged_into`、`line list --all` / `line show` の tombstone 表示、
+  end/close の SPEC 整合（自動 merge しない）。
+- **D4 CLI**: 短縮 usage の v1.1 フラグ、`diff --staged <rev>`、`gc --sidelines` の
+  不正フラグ拒否、`official revoke` の TTY 確認（`--yes`）、`addon install` の URL エラー。
+- **D5 fsck**: `fsck --all-lines` が branchline fork Mount を line ごとに解決。
+
+残る既知の限界: `fsck`（単一 line、branchline 内）は central 解決のまま、
+fork pack の `line_id` は未検証、`.metrobranch-ignore` は branchline root のみ。

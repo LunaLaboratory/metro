@@ -99,10 +99,11 @@ impl Branchlines {
 /// recorded when the registry is written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchlineSidelineEntry {
-    /// Composite `[BranchlineID]-[SidelineID]`. The alias reads the older
-    /// `SidelineEntry` files that used `id` for the same value.
-    #[serde(alias = "id")]
-    pub fork_id: String,
+    /// Composite `[BranchlineID]-[SidelineID]`. Serialized as `id` so the file
+    /// is also readable as a `Sidelines` registry; `fork_id` is accepted for
+    /// files written by earlier builds.
+    #[serde(rename = "id", alias = "fork_id")]
+    pub id: String,
     pub path: String,
     /// Fork HEAD hex; empty in legacy files and then rediscovered from the
     /// `.metro_sideline` sidecar.

@@ -13,9 +13,11 @@ pub const SIDELINES_FILE: &str = "sidelines.toml";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidelineEntry {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     /// Repo-relative path with `/` separators.
     pub path: String,
+    #[serde(default)]
     pub created_ns: i64,
     /// Original sideline id this fork sideline was merged into. `None` for
     /// non-fork sidelines and for forks that have not been merged yet.
