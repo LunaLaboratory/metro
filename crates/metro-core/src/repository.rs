@@ -18,7 +18,10 @@ use metro_storage::{Durability, ObjectStore, StorageError};
 use metro_vrw::{atomic_replace_with, atomic_write, WriterLock};
 use metro_vrw::{Actor, Policy as VrwPolicy, RepoPath, Scope, Vrw};
 
-use crate::branchline::{self, BranchlineConfig, BranchlineEntry, Branchlines};
+use crate::branchline::{
+    self, BranchlineConfig, BranchlineEntry, BranchlineSidelineEntry, BranchlineSidelines,
+    Branchlines,
+};
 use crate::config::RepoConfig;
 use crate::error::CoreError;
 use crate::index::{validate_index_path, Index, IndexEntry};
@@ -702,6 +705,24 @@ impl Repository {
             .read(self.line_id)?
             .map(|meta| meta.name)
             .unwrap_or_else(|| line::CENTRAL_NAME.to_owned());
+        self.create_line_locked(tx, name, source_head, &source_name)
+    }
+
+    /// Create a line whose ref starts at an already resolved `source_head`.
+    ///
+    /// `add_line` / `add_branchline` resolve a revision first; copy and adopt
+    /// pass the source branchline HEAD (which may be zero for an empty line).
+    fn create_line_locked(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        name: &str,
+        source_head: ObjectId,
+        source_name: &str,
+    ) -> Result<LineMeta, CoreError> {
+        line::validate_name(name)?;
+        if self.lines.find_by_name(name)?.is_some() {
+            return Err(CoreError::LineExists(name.to_owned()));
+        }
         let id = generate_line_id();
         let generation = if source_head.is_zero() { 0 } else { 1 };
         RefStore::new(&self.metro_dir, id).write(
@@ -922,6 +943,7 @@ impl Repository {
                     fork.set_sideline_id(format!("{}-{original}", meta.id))?;
                 }
             }
+            self.write_branchline_sideline_registry(&branch_dir, &meta.id)?;
 
             let view = Repository::open(central_root)?
                 .select_line(id)?
@@ -944,6 +966,264 @@ impl Repository {
             );
             Ok(entry)
         })
+    }
+
+    /// Copy a registered branchline checkout to a new one.
+    ///
+    /// `dst` is either a new branchline name (the checkout is created under
+    /// `.metro/branches/<dst>`) or an absolute path directly under that
+    /// directory. The copy gets a fresh line id, and every fork sideline id is
+    /// re-prefixed from the source line id to the new one.
+    pub fn copy_branchline(&self, src: &str, dst: &str) -> Result<BranchlineEntry, CoreError> {
+        if self.root.join(branchline::BRANCHLINE_DIR).is_dir() {
+            return Err(CoreError::NotImplemented(
+                "copy inside a branchline is not supported",
+            ));
+        }
+        self.with_repo_tx(|tx| {
+            let mut registry = Branchlines::read(&self.metro_dir)?;
+            let source_entry = registry
+                .branches
+                .get(src)
+                .cloned()
+                .ok_or_else(|| CoreError::Config(format!("unknown branchline: {src}")))?;
+            let source_dir = self.metro_dir.join("branches").join(src);
+            if !source_dir.is_dir() {
+                return Err(CoreError::Config(format!(
+                    "branchline {src} has no checkout at {}",
+                    source_dir.display()
+                )));
+            }
+            let (destination, name) = self.resolve_branchline_destination(dst)?;
+            if registry.branches.contains_key(&name) {
+                return Err(CoreError::LineExists(name));
+            }
+            if destination.exists() {
+                if !destination.is_dir() {
+                    return Err(CoreError::Config(format!(
+                        "branchline destination is not a directory: {}",
+                        destination.display()
+                    )));
+                }
+                if fs::read_dir(&destination)?.next().is_some() {
+                    return Err(CoreError::Config(format!(
+                        "branchline destination is not empty: {}",
+                        destination.display()
+                    )));
+                }
+            }
+
+            let old_id =
+                LineId::from_hex(&source_entry.line_id).map_err(|_| CoreError::InvalidLineId)?;
+            let source_head = self.line_head(old_id)?;
+            let source_name = self
+                .lines
+                .read(old_id)?
+                .map(|meta| meta.name)
+                .unwrap_or_else(|| src.to_owned());
+            let meta = self.create_line_locked(tx, &name, source_head, &source_name)?;
+
+            copy_dir_all(&source_dir, &destination)?;
+            let config = BranchlineConfig {
+                repo: "../..".to_owned(),
+                line_id: meta.id.clone(),
+                name: name.clone(),
+                central_id: Some(self.central_line_id().to_hex()),
+            };
+            config.write(&destination)?;
+            self.rewrite_fork_sideline_prefix(&destination, &source_entry.line_id, &meta.id)?;
+            self.write_branchline_sideline_registry(&destination, &meta.id)?;
+            self.copy_fork_pack_dirs(&source_entry.line_id, &meta.id)?;
+
+            let entry = BranchlineEntry {
+                name: name.clone(),
+                line_id: meta.id,
+                path: destination.display().to_string(),
+            };
+            registry.branches.insert(name, entry.clone());
+            registry.write(&self.metro_dir)?;
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "branchline.copy",
+                source_head,
+                self.durability(),
+            );
+            Ok(entry)
+        })
+    }
+
+    /// Register an existing copied checkout under `.metro/branches`.
+    ///
+    /// The checkout must carry a `.metro_branchline/branchline.toml` pointing
+    /// at this repository. When its line id is already in use (the usual case
+    /// for a raw copy), a fresh line id is assigned and fork sideline ids are
+    /// re-prefixed, exactly like [`Repository::copy_branchline`].
+    pub fn adopt_branchline(
+        &self,
+        name: &str,
+        checkout: &Path,
+    ) -> Result<BranchlineEntry, CoreError> {
+        line::validate_name(name)?;
+        let checkout = fs::canonicalize(checkout).map_err(|_| {
+            CoreError::Config(format!(
+                "branchline checkout does not exist: {}",
+                checkout.display()
+            ))
+        })?;
+        let branches_root = self.metro_dir.join("branches");
+        let canonical_root = fs::canonicalize(&branches_root).map_err(|_| {
+            CoreError::Config("repository has no .metro/branches directory".to_owned())
+        })?;
+        if checkout.parent() != Some(canonical_root.as_path()) {
+            return Err(CoreError::Config(format!(
+                "branchline checkout must be directly under {}",
+                canonical_root.display()
+            )));
+        }
+        let directory_name = checkout
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| CoreError::InvalidPath(checkout.display().to_string()))?;
+        if directory_name != name {
+            return Err(CoreError::Config(format!(
+                "branchline checkout directory {directory_name:?} does not match <name> {name:?}"
+            )));
+        }
+        let config = BranchlineConfig::read(&checkout)?.ok_or_else(|| {
+            CoreError::Config(format!(
+                "{} is not a branchline checkout (missing .metro_branchline/branchline.toml)",
+                checkout.display()
+            ))
+        })?;
+        let configured = PathBuf::from(&config.repo);
+        let configured = if configured.is_absolute() {
+            configured
+        } else {
+            checkout.join(configured)
+        };
+        let configured = fs::canonicalize(&configured).unwrap_or(configured);
+        let expected = fs::canonicalize(&self.metro_dir).unwrap_or_else(|_| self.metro_dir.clone());
+        if configured != expected {
+            return Err(CoreError::Config(format!(
+                "branchline points to {} instead of this repository",
+                configured.display()
+            )));
+        }
+        if let Some(central_id) = &config.central_id {
+            if *central_id != self.central_line_id().to_hex() {
+                return Err(CoreError::Config(
+                    "branchline belongs to a different repository".to_owned(),
+                ));
+            }
+        }
+
+        self.with_repo_tx(|tx| {
+            let mut registry = Branchlines::read(&self.metro_dir)?;
+            if registry.branches.contains_key(name) {
+                return Err(CoreError::LineExists(name.to_owned()));
+            }
+            for entry in registry.branches.values() {
+                let candidate = self.metro_dir.join("branches").join(&entry.name);
+                if let Ok(candidate) = fs::canonicalize(candidate) {
+                    if candidate == checkout {
+                        return Err(CoreError::Config(format!(
+                            "checkout is already registered as branchline {}",
+                            entry.name
+                        )));
+                    }
+                }
+            }
+
+            let old_id = LineId::from_hex(&config.line_id).map_err(|_| CoreError::InvalidLineId)?;
+            let duplicate = old_id == self.central_line
+                || registry
+                    .branches
+                    .values()
+                    .any(|entry| entry.line_id == config.line_id)
+                || self.lines.read(old_id)?.is_some();
+            let (line_id, head) = if duplicate {
+                let head = self.line_head(old_id)?;
+                let source_name = self
+                    .lines
+                    .read(old_id)?
+                    .map(|meta| meta.name)
+                    .unwrap_or_else(|| config.name.clone());
+                let meta = self.create_line_locked(tx, name, head, &source_name)?;
+                (meta.id, head)
+            } else {
+                (config.line_id.clone(), self.line_head(old_id)?)
+            };
+
+            let rewritten = BranchlineConfig {
+                repo: "../..".to_owned(),
+                line_id: line_id.clone(),
+                name: name.to_owned(),
+                central_id: Some(self.central_line_id().to_hex()),
+            };
+            rewritten.write(&checkout)?;
+            if duplicate {
+                self.rewrite_fork_sideline_prefix(&checkout, &config.line_id, &line_id)?;
+                self.copy_fork_pack_dirs(&config.line_id, &line_id)?;
+            }
+            self.write_branchline_sideline_registry(&checkout, &line_id)?;
+
+            let entry = BranchlineEntry {
+                name: name.to_owned(),
+                line_id,
+                path: checkout.display().to_string(),
+            };
+            registry.branches.insert(name.to_owned(), entry.clone());
+            registry.write(&self.metro_dir)?;
+            let _ = crate::audit::record_with(
+                &self.metro_dir,
+                "branchline.adopt",
+                head,
+                self.durability(),
+            );
+            Ok(entry)
+        })
+    }
+
+    /// Resolve `copy_branchline`'s `dst` to a checkout path and branchline name.
+    ///
+    /// A valid line name means `.metro/branches/<dst>`. Anything else must be
+    /// an absolute path whose parent is exactly `.metro/branches`, because
+    /// `open_branchline` derives the central repository from that layout.
+    fn resolve_branchline_destination(&self, dst: &str) -> Result<(PathBuf, String), CoreError> {
+        if line::validate_name(dst).is_ok() {
+            return Ok((self.metro_dir.join("branches").join(dst), dst.to_owned()));
+        }
+        let path = PathBuf::from(dst);
+        if !path.is_absolute() {
+            return Err(CoreError::Config(
+                "branchline destination must be a name or an absolute path under .metro/branches"
+                    .to_owned(),
+            ));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| CoreError::InvalidPath(dst.to_owned()))?;
+        let branches_root = self.metro_dir.join("branches");
+        let canonical_root = fs::canonicalize(&branches_root).unwrap_or(branches_root);
+        let canonical_parent = fs::canonicalize(parent).map_err(|_| {
+            CoreError::Config(format!(
+                "branchline destination parent does not exist: {}",
+                parent.display()
+            ))
+        })?;
+        if canonical_parent != canonical_root {
+            return Err(CoreError::Config(format!(
+                "branchline destination must be directly under {}",
+                canonical_root.display()
+            )));
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| CoreError::InvalidPath(dst.to_owned()))?
+            .to_owned();
+        line::validate_name(&name)?;
+        Ok((canonical_parent.join(&name), name))
     }
 
     pub fn list_branchlines(&self) -> Result<Vec<BranchlineEntry>, CoreError> {
@@ -1647,16 +1927,18 @@ impl Repository {
     ) -> Result<Vec<ForkSideline>, CoreError> {
         let mut forks: BTreeMap<String, ForkSideline> = BTreeMap::new();
 
-        let local_registry = Sidelines::read(&checkout.join(branchline::BRANCHLINE_DIR))?;
+        let local_registry = BranchlineSidelines::read(&checkout.join(branchline::BRANCHLINE_DIR))?;
         for entry in local_registry.sidelines.values() {
-            if !is_fork_sideline_id(&entry.id) {
+            if !is_fork_sideline_id(&entry.fork_id) {
                 continue;
             }
-            let local_head = fork_sideline_head(checkout, &entry.path)?;
+            let local_head = fork_sideline_head(checkout, &entry.path)?
+                .or_else(|| ObjectId::from_hex(&entry.head).ok())
+                .filter(|head| !head.is_zero());
             forks.insert(
-                entry.id.clone(),
+                entry.fork_id.clone(),
                 ForkSideline {
-                    id: entry.id.clone(),
+                    id: entry.fork_id.clone(),
                     path: entry.path.clone(),
                     local_head,
                     packed_head: None,
@@ -1711,6 +1993,122 @@ impl Repository {
         }
 
         Ok(forks.into_values().collect())
+    }
+
+    /// Rewrite a branchline local fork registry from its `.metro_sideline`
+    /// sidecars.
+    ///
+    /// The registry lives at `.metro_branchline/sidelines.toml` and records
+    /// `{ fork_id, path, head, central_id }` for every fork in `checkout`.
+    fn write_branchline_sideline_registry(
+        &self,
+        checkout: &Path,
+        line_hex: &str,
+    ) -> Result<usize, CoreError> {
+        let mut entries = BTreeMap::new();
+        for path in sideline_sidecar_paths(checkout)? {
+            let root = worktree::safe_worktree_path(checkout, &path)?;
+            let nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?;
+            let Some(id) = nested.sideline_id() else {
+                continue;
+            };
+            if !is_fork_sideline_id(&id) {
+                continue;
+            }
+            let Some((prefix, central_id)) = id.split_once('-') else {
+                continue;
+            };
+            if prefix != line_hex {
+                return Err(CoreError::Config(format!(
+                    "fork sideline {id} does not belong to branchline {line_hex}"
+                )));
+            }
+            let central_id = central_id.to_owned();
+            let head = nested.head()?.to_hex();
+            entries.insert(
+                id.clone(),
+                BranchlineSidelineEntry {
+                    fork_id: id,
+                    path: path.clone(),
+                    head,
+                    central_id,
+                },
+            );
+        }
+        let count = entries.len();
+        BranchlineSidelines { sidelines: entries }.write(checkout)?;
+        Ok(count)
+    }
+
+    /// Re-prefix every fork sideline id in `checkout` from `old` to `new`.
+    ///
+    /// Only composite `[old]-[sideline]` ids are touched; plain sidelines are
+    /// left alone. The local registry is rewritten separately so its `head`
+    /// and `central_id` stay consistent with the sidecars.
+    fn rewrite_fork_sideline_prefix(
+        &self,
+        checkout: &Path,
+        old: &str,
+        new: &str,
+    ) -> Result<usize, CoreError> {
+        if old == new {
+            return Ok(0);
+        }
+        let prefix = format!("{old}-");
+        let mut rewritten = 0;
+        for path in sideline_sidecar_paths(checkout)? {
+            let root = worktree::safe_worktree_path(checkout, &path)?;
+            let mut nested = Repository::open_named(&root, sideline::SIDELINE_DIR)?;
+            let Some(id) = nested.sideline_id() else {
+                continue;
+            };
+            let Some(rest) = id.strip_prefix(&prefix) else {
+                continue;
+            };
+            nested.set_sideline_id(format!("{new}-{rest}"))?;
+            rewritten += 1;
+        }
+        Ok(rewritten)
+    }
+
+    /// Copy central fork packs from one branchline line id to another and
+    /// rewrite each `pack.toml`'s `sideline_id`.
+    fn copy_fork_pack_dirs(&self, old: &str, new: &str) -> Result<usize, CoreError> {
+        if old == new {
+            return Ok(0);
+        }
+        let source_root = self.metro_dir.join("branchline").join(old).join("sideline");
+        if !source_root.is_dir() {
+            return Ok(0);
+        }
+        let prefix = format!("{old}-");
+        let destination_root = self.metro_dir.join("branchline").join(new).join("sideline");
+        let mut copied = 0;
+        for entry in fs::read_dir(&source_root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = id.strip_prefix(&prefix) else {
+                continue;
+            };
+            let new_id = format!("{new}-{rest}");
+            let destination = destination_root.join(&new_id);
+            copy_dir_all(&entry.path(), &destination)?;
+            let meta_path = destination.join("pack.toml");
+            if meta_path.is_file() {
+                let text = fs::read_to_string(&meta_path)?;
+                let mut meta: PackMeta = toml::from_str(&text)
+                    .map_err(|error| CoreError::Config(format!("pack.toml: {error}")))?;
+                meta.sideline_id = new_id;
+                let text = toml::to_string_pretty(&meta)
+                    .map_err(|error| CoreError::Config(error.to_string()))?;
+                metro_vrw::write_internal_file(&meta_path, text.as_bytes())?;
+            }
+            copied += 1;
+        }
+        Ok(copied)
     }
 
     /// Descriptions of fork sidelines whose head is not the head of the
@@ -8176,6 +8574,194 @@ mod tests {
         let central = Repository::open_named(dir.0.join("sub"), ".metro_sideline").unwrap();
         assert_ne!(central.head().unwrap(), fork_head);
         assert!(!dir.0.join("sub/b.txt").exists());
+    }
+
+    #[test]
+    fn add_branchline_writes_the_local_fork_registry() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+
+        let branch = repo.add_branchline("feat", None).unwrap();
+        let branch_dir = PathBuf::from(&branch.path);
+        let registry = BranchlineSidelines::read(&branch_dir).unwrap();
+        let entry = registry
+            .sidelines
+            .values()
+            .next()
+            .expect("fork registry entry");
+        let fork = Repository::open_named(branch_dir.join("sub"), ".metro_sideline").unwrap();
+        let fork_id = fork.sideline_id().unwrap();
+        assert_eq!(entry.fork_id, fork_id);
+        assert_eq!(entry.path, "sub");
+        assert_eq!(
+            entry.fork_id,
+            format!("{}-{}", branch.line_id, entry.central_id)
+        );
+        assert_eq!(
+            entry.head,
+            fork.head().unwrap().to_hex(),
+            "registry head matches the fork"
+        );
+    }
+
+    #[test]
+    fn copy_branchline_gets_fresh_line_and_fork_ids() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+        let source = repo.add_branchline("feat", None).unwrap();
+        let source_dir = PathBuf::from(&source.path);
+        let source_fork_id = Repository::open_named(source_dir.join("sub"), ".metro_sideline")
+            .unwrap()
+            .sideline_id()
+            .unwrap();
+        let suffix = source_fork_id
+            .strip_prefix(&format!("{}-", source.line_id))
+            .expect("fork id is prefixed with the branchline id")
+            .to_owned();
+
+        // Materialize a central fork pack so copy also renames pack directories.
+        let forks = repo.fork_sidelines(&source.line_id, &source_dir).unwrap();
+        repo.pack_branchline_forks(&source.line_id, &source_dir, &forks)
+            .unwrap();
+
+        let copy = repo.copy_branchline("feat", "feat-copy").unwrap();
+        assert_ne!(copy.line_id, source.line_id);
+        assert_eq!(copy.name, "feat-copy");
+        let copy_dir = PathBuf::from(&copy.path);
+        assert!(copy_dir.starts_with(repo.metro_dir().join("branches")));
+
+        let config = BranchlineConfig::read(&copy_dir).unwrap().unwrap();
+        assert_eq!(config.line_id, copy.line_id);
+        assert_eq!(config.name, "feat-copy");
+        assert_eq!(config.repo, "../..");
+
+        let copy_fork = Repository::open_named(copy_dir.join("sub"), ".metro_sideline").unwrap();
+        assert_eq!(
+            copy_fork.sideline_id().unwrap(),
+            format!("{}-{suffix}", copy.line_id)
+        );
+
+        let registry = BranchlineSidelines::read(&copy_dir).unwrap();
+        assert_eq!(registry.sidelines.len(), 1);
+        let entry = registry.sidelines.values().next().unwrap();
+        assert_eq!(entry.fork_id, format!("{}-{suffix}", copy.line_id));
+        assert_eq!(entry.central_id, suffix);
+        assert_eq!(entry.path, "sub");
+        assert_eq!(entry.head, copy_fork.head().unwrap().to_hex());
+
+        let new_pack = repo
+            .metro_dir()
+            .join("branchline")
+            .join(&copy.line_id)
+            .join("sideline")
+            .join(format!("{}-{suffix}", copy.line_id));
+        assert!(new_pack.is_dir());
+        assert!(new_pack.join("pack.toml").is_file());
+
+        let opened = Repository::open_branchline(&copy_dir).unwrap();
+        assert_eq!(opened.line_id().to_hex(), copy.line_id);
+        assert_eq!(
+            opened.head().unwrap(),
+            repo.line_head(LineId::from_hex(&source.line_id).unwrap())
+                .unwrap()
+        );
+        assert_eq!(repo.list_branchlines().unwrap().len(), 2);
+
+        // An explicit absolute destination under .metro/branches is accepted.
+        let explicit = repo.metro_dir().join("branches").join("feat-explicit");
+        let copied = repo
+            .copy_branchline("feat", explicit.to_str().unwrap())
+            .unwrap();
+        assert_eq!(copied.name, "feat-explicit");
+        assert!(explicit.join(".metro_branchline/branchline.toml").is_file());
+    }
+
+    #[test]
+    fn copy_branchline_refuses_unknown_and_non_empty_destinations() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.add_branchline("feat", None).unwrap();
+
+        let error = repo.copy_branchline("nope", "copy").unwrap_err();
+        assert!(format!("{error}").contains("unknown branchline"), "{error}");
+
+        let occupied = repo.metro_dir().join("branches").join("occupied");
+        fs::create_dir_all(&occupied).unwrap();
+        fs::write(occupied.join("keep.txt"), b"keep\n").unwrap();
+        let error = repo.copy_branchline("feat", "occupied").unwrap_err();
+        assert!(format!("{error}").contains("not empty"), "{error}");
+
+        // An existing empty directory is allowed.
+        fs::create_dir_all(repo.metro_dir().join("branches").join("empty")).unwrap();
+        assert!(repo.copy_branchline("feat", "empty").is_ok());
+        assert!(repo.copy_branchline("feat", "feat").is_err());
+    }
+
+    #[test]
+    fn adopt_branchline_assigns_fresh_line_for_a_copied_checkout() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+        let source = repo.add_branchline("feat", None).unwrap();
+        let source_dir = PathBuf::from(&source.path);
+
+        let adopt_dir = repo.metro_dir().join("branches").join("feat-adopt");
+        copy_dir_all(&source_dir, &adopt_dir).unwrap();
+        let copied_config = BranchlineConfig::read(&adopt_dir).unwrap().unwrap();
+        assert_eq!(copied_config.line_id, source.line_id);
+        assert_eq!(copied_config.name, "feat");
+
+        let source_fork_id = Repository::open_named(adopt_dir.join("sub"), ".metro_sideline")
+            .unwrap()
+            .sideline_id()
+            .unwrap();
+        let suffix = source_fork_id
+            .strip_prefix(&format!("{}-", source.line_id))
+            .expect("fork id is prefixed with the branchline id")
+            .to_owned();
+
+        let adopted = repo.adopt_branchline("feat-adopt", &adopt_dir).unwrap();
+        assert_ne!(adopted.line_id, source.line_id);
+        let config = BranchlineConfig::read(&adopt_dir).unwrap().unwrap();
+        assert_eq!(config.line_id, adopted.line_id);
+        assert_eq!(config.name, "feat-adopt");
+        assert_eq!(
+            Repository::open_named(adopt_dir.join("sub"), ".metro_sideline")
+                .unwrap()
+                .sideline_id()
+                .unwrap(),
+            format!("{}-{suffix}", adopted.line_id)
+        );
+        let registry = BranchlineSidelines::read(&adopt_dir).unwrap();
+        assert_eq!(registry.sidelines.len(), 1);
+        assert_eq!(
+            registry.sidelines.values().next().unwrap().fork_id,
+            format!("{}-{suffix}", adopted.line_id)
+        );
+        assert_eq!(repo.list_branchlines().unwrap().len(), 2);
+
+        // Registering the same checkout again is refused, as is a name that
+        // does not match the checkout directory.
+        assert!(repo.adopt_branchline("feat-adopt", &adopt_dir).is_err());
+        assert!(repo.adopt_branchline("other", &adopt_dir).is_err());
+
+        let plain = repo.metro_dir().join("branches").join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let error = repo.adopt_branchline("plain", &plain).unwrap_err();
+        assert!(format!("{error}").contains("not a branchline"), "{error}");
     }
 
     #[test]

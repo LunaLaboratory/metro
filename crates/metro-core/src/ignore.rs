@@ -1,6 +1,7 @@
-//! Repository ignore rules (`.gitignore` and `.metroignore`).
+//! Repository ignore rules (`.gitignore`, `.metroignore` and the
+//! branchline-only `.metrobranch-ignore`).
 //!
-//! Both files are read from every directory. Patterns use the subset of
+//! All files are read from every directory. Patterns use the subset of
 //! gitignore syntax implemented by [`glob`] plus the gitignore conventions
 //! described in `docs/SPEC.md` §8.3:
 //!
@@ -13,6 +14,11 @@
 //!
 //! `.metroignore` is evaluated after `.gitignore` in the same directory, so it
 //! can override `.gitignore`. Deeper files override shallower ones.
+//!
+//! `.metrobranch-ignore` is only loaded at the root of a branchline checkout
+//! (a directory holding `.metro_branchline/branchline.toml`) and is evaluated
+//! last at that level, so a branchline can override its own `.metroignore`
+//! without affecting central or another branchline.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -20,6 +26,7 @@ use std::path::Path;
 
 use glob::{MatchOptions, Pattern};
 
+use crate::branchline::{BRANCHLINE_CONFIG, BRANCHLINE_DIR};
 use crate::error::CoreError;
 
 fn match_options() -> MatchOptions {
@@ -53,7 +60,8 @@ struct Rule {
 }
 
 impl IgnoreRules {
-    /// Load `.gitignore` and `.metroignore` from `root/dir`.
+    /// Load `.gitignore`, `.metroignore` (and, at a branchline root,
+    /// `.metrobranch-ignore`) from `root/dir`.
     ///
     /// `dir` is a `/`-separated path relative to `root` (`""` for the root).
     pub fn load_level(&mut self, root: &Path, dir: &str) -> Result<(), CoreError> {
@@ -73,6 +81,21 @@ impl IgnoreRules {
             let text = fs::read_to_string(&path)
                 .map_err(|error| CoreError::Ignore(format!("{}: {error}", path.display())))?;
             parse_rules(&text, &path, &mut parsed)?;
+        }
+        // `.metrobranch-ignore` belongs to the branchline checkout root only.
+        // Parse it last so it can negate `.metroignore` entries from the same
+        // directory (highest precedence at the branchline level).
+        if dir.is_empty() {
+            let marker = root.join(BRANCHLINE_DIR).join(BRANCHLINE_CONFIG);
+            if marker.is_file() {
+                let path = root.join(".metrobranch-ignore");
+                if path.is_file() {
+                    let text = fs::read_to_string(&path).map_err(|error| {
+                        CoreError::Ignore(format!("{}: {error}", path.display()))
+                    })?;
+                    parse_rules(&text, &path, &mut parsed)?;
+                }
+            }
         }
         if !parsed.is_empty() {
             self.levels
@@ -279,6 +302,57 @@ mod tests {
         rules.load_level(&root, "repo").unwrap();
         assert!(rules.is_ignored("repo/a.log", false));
         assert!(!rules.is_ignored("repo/keep.log", false));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metrobranch_ignore_applies_only_at_a_branchline_root() {
+        let root = temp_root("branchignore");
+        let branch = root.join("branch");
+        fs::create_dir_all(branch.join(".metro_branchline")).unwrap();
+        fs::write(
+            branch.join(".metro_branchline/branchline.toml"),
+            b"repo = \"../..\"\nline_id = \"00\"\nname = \"feat\"\n",
+        )
+        .unwrap();
+        fs::write(branch.join(".metroignore"), "*.log\n").unwrap();
+        fs::write(branch.join(".metrobranch-ignore"), "!keep.log\n").unwrap();
+
+        let mut rules = IgnoreRules::default();
+        rules.load_level(&branch, "").unwrap();
+        assert!(rules.is_ignored("debug.log", false));
+        assert!(!rules.is_ignored("keep.log", false));
+
+        // A plain repository ignores the branchline-only file.
+        let plain = root.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join(".metroignore"), "*.log\n").unwrap();
+        fs::write(plain.join(".metrobranch-ignore"), "!keep.log\n").unwrap();
+        let mut plain_rules = IgnoreRules::default();
+        plain_rules.load_level(&plain, "").unwrap();
+        assert!(plain_rules.is_ignored("keep.log", false));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metrobranch_ignore_is_not_loaded_below_the_branchline_root() {
+        let root = temp_root("branchignore-nested");
+        let branch = root.join("branch");
+        fs::create_dir_all(branch.join(".metro_branchline")).unwrap();
+        fs::write(
+            branch.join(".metro_branchline/branchline.toml"),
+            b"repo = \"../..\"\nline_id = \"00\"\nname = \"feat\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(branch.join("sub")).unwrap();
+        fs::write(branch.join("sub/.metrobranch-ignore"), "*.tmp\n").unwrap();
+
+        let mut rules = IgnoreRules::default();
+        rules.load_level(&branch, "").unwrap();
+        rules.load_level(&branch, "sub").unwrap();
+        assert!(!rules.is_ignored("sub/a.tmp", false));
+
         fs::remove_dir_all(root).unwrap();
     }
 

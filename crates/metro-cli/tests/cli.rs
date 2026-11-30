@@ -350,6 +350,14 @@ fn help_subcommand_prints_short_usage() {
     let missing = metro(&dir, &["help", "nonesuch"]);
     assert_eq!(missing.status.code(), Some(1), "{}", stderr(&missing));
     assert!(!stderr(&missing).contains("usage:"), "{}", stderr(&missing));
+
+    let branchline = metro(&dir, &["help", "line", "branchline"]);
+    assert!(branchline.status.success(), "{}", stderr(&branchline));
+    assert!(
+        stdout(&branchline).contains("add|list|remove|copy|adopt"),
+        "{}",
+        stdout(&branchline)
+    );
 }
 
 #[test]
@@ -679,6 +687,145 @@ fn branchline_commands_run_from_the_external_checkout() {
 
     let output = metro(&dir, &["line", "branchline", "list"]);
     assert!(stdout(&output).contains("feat"), "{}", stdout(&output));
+}
+
+fn helper_copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            helper_copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn branchline_copy_and_adopt_register_new_lines() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "first"]);
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/s.txt"), b"sub\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "second"]);
+    assert!(metro(&dir, &["migrate"]).status.success());
+    assert!(metro(&dir, &["line", "sideline", "add", "sub"])
+        .status
+        .success());
+    let added = metro(&dir, &["line", "branchline", "add", "feat"]);
+    assert!(added.status.success(), "{}", stderr(&added));
+
+    let copy = metro(&dir, &["line", "branchline", "copy", "feat", "feat-copy"]);
+    assert!(copy.status.success(), "{}", stderr(&copy));
+    let copy_dir = dir.path().join(".metro").join("branches").join("feat-copy");
+    assert!(copy_dir.join("a.txt").is_file());
+    let registry = copy_dir.join(".metro_branchline").join("sidelines.toml");
+    assert!(registry.is_file());
+    let registry_text = fs::read_to_string(&registry).unwrap();
+    assert!(registry_text.contains("central_id"), "{registry_text}");
+    let config_text =
+        fs::read_to_string(copy_dir.join(".metro_branchline/branchline.toml")).unwrap();
+    assert!(
+        config_text.contains("name = \"feat-copy\""),
+        "{config_text}"
+    );
+
+    let status = metro_in(&copy_dir, &["status"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert!(
+        stdout(&status).contains("On line feat-copy"),
+        "{}",
+        stdout(&status)
+    );
+
+    let listed = metro(&dir, &["line", "branchline", "list", "--json"]);
+    let listed = stdout(&listed);
+    assert!(listed.contains("\"feat\""), "{listed}");
+    assert!(listed.contains("\"feat-copy\""), "{listed}");
+
+    let again = metro(&dir, &["line", "branchline", "copy", "feat", "feat-copy"]);
+    assert_eq!(again.status.code(), Some(1), "{}", stderr(&again));
+    let unknown = metro(&dir, &["line", "branchline", "copy", "nope", "other"]);
+    assert_eq!(unknown.status.code(), Some(1), "{}", stderr(&unknown));
+
+    // A raw copy (OS copy) is adopted with a fresh line id.
+    let adopt_dir = dir
+        .path()
+        .join(".metro")
+        .join("branches")
+        .join("feat-adopt");
+    helper_copy_tree(
+        &dir.path().join(".metro").join("branches").join("feat"),
+        &adopt_dir,
+    );
+    let feat_config = fs::read_to_string(
+        dir.path()
+            .join(".metro/branches/feat/.metro_branchline/branchline.toml"),
+    )
+    .unwrap();
+    let adopt = metro(&dir, &["line", "branchline", "adopt", "feat-adopt"]);
+    assert!(adopt.status.success(), "{}", stderr(&adopt));
+    let adopt_config =
+        fs::read_to_string(adopt_dir.join(".metro_branchline/branchline.toml")).unwrap();
+    assert!(
+        adopt_config.contains("name = \"feat-adopt\""),
+        "{adopt_config}"
+    );
+    let line_id = |text: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("line_id = "))
+            .map(|value| value.trim().trim_matches('"').to_owned())
+            .unwrap()
+    };
+    assert_ne!(line_id(&feat_config), line_id(&adopt_config));
+
+    let adopt_from_inside_dir = dir
+        .path()
+        .join(".metro")
+        .join("branches")
+        .join("feat-adopt-inside");
+    helper_copy_tree(
+        &dir.path().join(".metro").join("branches").join("feat"),
+        &adopt_from_inside_dir,
+    );
+    let inside = metro_in(
+        &adopt_from_inside_dir,
+        &["line", "branchline", "adopt", "feat-adopt-inside"],
+    );
+    assert!(inside.status.success(), "{}", stderr(&inside));
+
+    let repeated = metro(&dir, &["line", "branchline", "adopt", "feat-adopt"]);
+    assert_eq!(repeated.status.code(), Some(1), "{}", stderr(&repeated));
+
+    let plain = dir.path().join(".metro").join("branches").join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let not_branchline = metro(&dir, &["line", "branchline", "adopt", "plain"]);
+    assert_eq!(not_branchline.status.code(), Some(1));
+    assert!(
+        stderr(&not_branchline).contains("not a branchline"),
+        "{}",
+        stderr(&not_branchline)
+    );
+}
+
+#[test]
+fn branchline_copy_rejects_usage_errors() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let output = metro(&dir, &["line", "branchline", "copy", "only-one"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("branchline copy <src> <dst-name|path>"),
+        "{}",
+        stderr(&output)
+    );
+    let output = metro(&dir, &["line", "branchline", "adopt"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
 }
 
 #[test]
