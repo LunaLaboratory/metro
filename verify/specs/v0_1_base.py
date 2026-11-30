@@ -82,7 +82,7 @@ def v01_errors(ctx):
         ("show.none", ["show"]),
         ("show.two", ["show", "a", "b"]),
         ("diff.three", ["diff", "a", "b", "c"]),
-        ("diff.staged_rev", ["diff", "--staged", "HEAD"]),
+        ("diff.staged_two", ["diff", "--staged", "a", "b"]),
         ("checkout.none", ["checkout"]),
         ("checkout.two", ["checkout", "a", "b"]),
         ("reset.none", ["reset"]),
