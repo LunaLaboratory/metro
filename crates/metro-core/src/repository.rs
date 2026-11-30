@@ -6875,7 +6875,7 @@ impl Repository {
 }
 
 /// True for a composite fork sideline id (`[BranchlineID]-[SidelineID]`).
-fn is_fork_sideline_id(id: &str) -> bool {
+pub(crate) fn is_fork_sideline_id(id: &str) -> bool {
     match id.split_once('-') {
         Some((branchline, sideline)) => is_hex_id(branchline) && is_hex_id(sideline),
         None => false,

@@ -682,6 +682,42 @@ fn branchline_commands_run_from_the_external_checkout() {
 }
 
 #[test]
+fn fsck_all_lines_resolves_branchline_fork_sidelines() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub").join("a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "."]);
+    metro(&dir, &["commit", "-m", "first"]);
+    metro(&dir, &["migrate"]);
+
+    assert!(metro(&dir, &["line", "sideline", "add", "sub"])
+        .status
+        .success());
+    let added = metro(&dir, &["line", "branchline", "add", "feat"]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let checkout = dir.path().join(".metro").join("branches").join("feat");
+
+    // The branchline mounts the forked sideline, not the central one. `fsck
+    // --all-lines` must resolve it in the branchline checkout instead of the
+    // central registry.
+    let output = metro(&dir, &["fsck", "--all-lines"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("0 error(s)"),
+        "{}",
+        stdout(&output)
+    );
+
+    // The fork checkout is still the branchline sideline, not the central one.
+    assert!(checkout
+        .join("sub")
+        .join(".metro_sideline")
+        .join("config.toml")
+        .is_file());
+}
+
+#[test]
 fn migrate_reports_format_v2() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);
