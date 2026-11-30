@@ -1,13 +1,15 @@
-use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use metro_domain::{LineId, Object, ObjectId, TreeEntryKind, MAX_TREE_DEPTH};
 use metro_storage::ObjectStore;
 
+use crate::branchline::{self, Branchlines};
 use crate::error::CoreError;
 use crate::reachability::{self, LineSnapshot, ReachabilityError, RootKind, Roots};
 use crate::repository::Repository;
-use crate::sideline::{self, Sidelines};
+use crate::sideline::{self, PackMeta, Sidelines};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsckIssue {
@@ -193,12 +195,45 @@ fn head_tree(cache: &reachability::VerifiedObjects, head: ObjectId) -> Option<Ob
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MountLimits {
+    max_object_size: u32,
+    max_path_bytes: usize,
+}
+
+/// Where a line checks its Mounts out from.
+///
+/// Central lines all share the central worktree and registry. Branchline lines
+/// have their own checkout (`.metro/branches/<name>`) and use a fork registry
+/// under `.metro_branchline/`; their sideline packs live under
+/// `.metro/branchline/<line-id>/sideline/<fork-id>` instead of the central
+/// `.metro/sidelines/<id>`.
+#[derive(Clone, Debug)]
+enum MountOwner {
+    Central,
+    Branchline {
+        label: String,
+        line_hex: String,
+        checkout: PathBuf,
+    },
+    /// A registered branchline whose checkout is gone (for example after
+    /// `line branchline remove`). Its line is kept, so warn only when its HEAD
+    /// tree actually contains mounts.
+    MissingBranchline {
+        label: String,
+    },
+}
+
 /// Verify every sideline Mount of the current trees (docs/LINES.md §5):
 ///
-/// 1. the mount path exists in the worktree and contains `.metro_sideline`,
-/// 2. the sideline repository opens and its HEAD equals the mount head,
-/// 3. the central backup pack (`.metro/sidelines/<id>/objects`) contains every
-///    object reachable from the mount head.
+/// 1. the mount path exists in the line's worktree and contains
+///    `.metro_sideline`,
+/// 2. the sideline repository opens and its HEAD equals the mount head
+///    (central) or still descends from the mount head (branchline fork),
+/// 3. the backup pack contains every object reachable from the head. Central
+///    lines require `.metro/sidelines/<id>`; branchline lines use their fork
+///    pack (`.metro/branchline/<line-id>/sideline/<fork-id>`) and accept a
+///    fork that has never been packed.
 ///
 /// Problems are errors, not warnings. The function is only called when the
 /// reachability walk actually saw a Mount, so repositories without sidelines
@@ -207,8 +242,8 @@ fn add_mount_checks(
     report: &mut FsckReport,
     worktree_root: &Path,
     metro_dir: &Path,
-    max_object_size: u32,
-    max_path_bytes: usize,
+    limits: MountLimits,
+    owner: &MountOwner,
     heads: &[ObjectId],
     cache: &reachability::VerifiedObjects,
 ) -> Result<(), CoreError> {
@@ -221,10 +256,37 @@ fn add_mount_checks(
     if found.is_empty() {
         return Ok(());
     }
+    match owner {
+        MountOwner::Central => {
+            check_central_mounts(report, worktree_root, metro_dir, limits, &found)
+        }
+        MountOwner::Branchline {
+            label,
+            line_hex,
+            checkout,
+        } => check_branchline_mounts(report, label, line_hex, checkout, metro_dir, limits, &found),
+        MountOwner::MissingBranchline { label } => {
+            report.warn(format!(
+                "line {label}: branchline checkout is missing; mount checks skipped"
+            ));
+            Ok(())
+        }
+    }
+}
+
+/// Central lines: the mount must match the central sideline checkout and have
+/// a complete central backup.
+fn check_central_mounts(
+    report: &mut FsckReport,
+    worktree_root: &Path,
+    metro_dir: &Path,
+    limits: MountLimits,
+    found: &BTreeSet<(String, ObjectId)>,
+) -> Result<(), CoreError> {
     let registry = Sidelines::read(metro_dir)?;
 
     for (path, head) in found {
-        let dir = match crate::worktree::safe_worktree_path(worktree_root, &path) {
+        let dir = match crate::worktree::safe_worktree_path(worktree_root, path) {
             Ok(dir) => dir,
             Err(error) => {
                 report.error("mount_path", format!("mount {path}: {error}"));
@@ -253,7 +315,7 @@ fn add_mount_checks(
             }
         };
         match nested.head() {
-            Ok(nested_head) if nested_head == head => {}
+            Ok(nested_head) if nested_head == *head => {}
             Ok(nested_head) => report.error(
                 "mount_head",
                 format!(
@@ -266,7 +328,11 @@ fn add_mount_checks(
             ),
         }
 
-        let Some(entry) = registry.sidelines.values().find(|entry| entry.path == path) else {
+        let Some(entry) = registry
+            .sidelines
+            .values()
+            .find(|entry| entry.path == *path)
+        else {
             report.error(
                 "mount_registry",
                 format!(
@@ -287,10 +353,10 @@ fn add_mount_checks(
             );
             continue;
         }
-        let pack = ObjectStore::new(&pack_root, max_object_size);
+        let pack = ObjectStore::new(&pack_root, limits.max_object_size);
         let mut roots = Roots::default();
-        roots.push(head, RootKind::Mount, format!("mount {path} head"));
-        let analysis = reachability::walk(&pack, &roots, max_path_bytes);
+        roots.push(*head, RootKind::Mount, format!("mount {path} head"));
+        let analysis = reachability::walk(&pack, &roots, limits.max_path_bytes);
         for issue in &analysis.errors {
             report.error(
                 "mount_pack",
@@ -328,6 +394,317 @@ fn add_mount_checks(
     Ok(())
 }
 
+/// Branchline lines: resolve the Mount against the branchline checkout and its
+/// fork registry. A fork that has advanced past the mount head is a normal
+/// unmerged state; it is only an error when the fork HEAD no longer descends
+/// from the mount head (or cannot be read).
+fn check_branchline_mounts(
+    report: &mut FsckReport,
+    label: &str,
+    line_hex: &str,
+    checkout: &Path,
+    metro_dir: &Path,
+    limits: MountLimits,
+    found: &BTreeSet<(String, ObjectId)>,
+) -> Result<(), CoreError> {
+    let registry_dir = checkout.join(branchline::BRANCHLINE_DIR);
+    let registry_path = Sidelines::path(&registry_dir);
+    let has_registry = registry_path.is_file();
+    let registry = Sidelines::read(&registry_dir)?;
+
+    for (path, mount_head) in found {
+        let prefix = format!("line {label}: mount {path}");
+        let dir = match crate::worktree::safe_worktree_path(checkout, path) {
+            Ok(dir) => dir,
+            Err(error) => {
+                report.error("mount_path", format!("{prefix}: {error}"));
+                continue;
+            }
+        };
+        if !dir.join(sideline::SIDELINE_DIR).is_dir() {
+            report.error(
+                "mount_checkout",
+                format!(
+                    "{prefix}: {} does not contain {}",
+                    dir.display(),
+                    sideline::SIDELINE_DIR
+                ),
+            );
+            continue;
+        }
+        let nested = match Repository::open_named(&dir, sideline::SIDELINE_DIR) {
+            Ok(nested) => nested,
+            Err(error) => {
+                report.error(
+                    "mount_open",
+                    format!("{prefix}: cannot open sideline repository: {error}"),
+                );
+                continue;
+            }
+        };
+        let local_head = match nested.head() {
+            Ok(head) => head,
+            Err(error) => {
+                report.error(
+                    "mount_open",
+                    format!("{prefix}: cannot read sideline HEAD: {error}"),
+                );
+                continue;
+            }
+        };
+        let Some(fork_id) = nested.sideline_id() else {
+            report.error(
+                "mount_registry",
+                format!("{prefix}: fork sideline has no sideline_id"),
+            );
+            continue;
+        };
+        if !is_fork_of_line(&fork_id, line_hex) {
+            report.error(
+                "mount_registry",
+                format!("{prefix}: sideline id {fork_id} is not a fork of branchline {line_hex}"),
+            );
+            continue;
+        }
+        if has_registry {
+            match registry
+                .sidelines
+                .values()
+                .find(|entry| entry.path == *path)
+            {
+                Some(entry) if entry.id == fork_id => {}
+                Some(entry) => {
+                    report.error(
+                        "mount_registry",
+                        format!(
+                            "{prefix}: registered as {} but the checkout uses {}",
+                            entry.id, fork_id
+                        ),
+                    );
+                    continue;
+                }
+                None => {
+                    report.error(
+                        "mount_registry",
+                        format!(
+                            "{prefix}: not registered in {}/{}",
+                            branchline::BRANCHLINE_DIR,
+                            sideline::SIDELINES_FILE
+                        ),
+                    );
+                    continue;
+                }
+            }
+        }
+        if let Some(problem) = fork_head_problem(nested.store(), local_head, *mount_head) {
+            report.error("mount_head", format!("{prefix}: {problem}"));
+        }
+
+        let pack_root = metro_dir
+            .join("branchline")
+            .join(line_hex)
+            .join("sideline")
+            .join(&fork_id);
+        if pack_root.exists() {
+            check_fork_pack(report, &prefix, &pack_root, &fork_id, local_head, limits);
+        }
+    }
+    Ok(())
+}
+
+/// True when `id` is a composite `[BranchlineID]-[SidelineID]` fork id for the
+/// given branchline.
+fn is_fork_of_line(id: &str, line_hex: &str) -> bool {
+    crate::repository::is_fork_sideline_id(id)
+        && id
+            .strip_prefix(line_hex)
+            .is_some_and(|rest| rest.strip_prefix('-').is_some())
+}
+
+/// Report why `local_head` cannot stand for a fork of `mount_head`, if any.
+///
+/// A fork may advance past the mount head without being merged; the branchline
+/// tree only records the fork point. A reset or corrupted HEAD is an error.
+fn fork_head_problem(
+    store: &ObjectStore,
+    local_head: ObjectId,
+    mount_head: ObjectId,
+) -> Option<String> {
+    match store.read(local_head) {
+        Ok(Object::Commit(_)) => {}
+        Ok(other) => {
+            return Some(format!(
+                "fork HEAD {local_head} is {:?}, not a commit",
+                other.object_type()
+            ))
+        }
+        Err(error) => {
+            return Some(format!(
+                "fork HEAD {local_head} is missing or unreadable: {error}"
+            ))
+        }
+    }
+    if local_head == mount_head {
+        return None;
+    }
+    let mut stack = vec![local_head];
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if id == mount_head {
+            return None;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        match store.read(id) {
+            Ok(Object::Commit(commit)) => stack.extend(commit.parents().iter().copied()),
+            Ok(_) => return Some(format!("commit {id} is not a commit")),
+            Err(error) => return Some(format!("cannot read commit {id}: {error}")),
+        }
+    }
+    Some(format!(
+        "fork HEAD {local_head} does not descend from mount head {mount_head}"
+    ))
+}
+
+/// Verify an existing fork pack. Unlike central sidelines a fork may have no
+/// pack yet (it has never been closed/ended), so absence is accepted.
+fn check_fork_pack(
+    report: &mut FsckReport,
+    prefix: &str,
+    pack_root: &Path,
+    fork_id: &str,
+    local_head: ObjectId,
+    limits: MountLimits,
+) {
+    let meta_path = pack_root.join("pack.toml");
+    let text = match fs::read_to_string(&meta_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            report.error(
+                "mount_pack",
+                format!(
+                    "{prefix}: fork backup {} is missing pack.toml",
+                    pack_root.display()
+                ),
+            );
+            return;
+        }
+        Err(error) => {
+            report.error(
+                "mount_pack",
+                format!("{prefix}: cannot read fork backup metadata: {error}"),
+            );
+            return;
+        }
+    };
+    let meta: PackMeta = match toml::from_str(&text) {
+        Ok(meta) => meta,
+        Err(error) => {
+            report.error(
+                "mount_pack",
+                format!("{prefix}: fork backup pack.toml: {error}"),
+            );
+            return;
+        }
+    };
+    if meta.sideline_id != fork_id {
+        report.error(
+            "mount_pack",
+            format!(
+                "{prefix}: fork backup records sideline {} instead of {fork_id}",
+                meta.sideline_id
+            ),
+        );
+        return;
+    }
+    let packed_head = match ObjectId::from_hex(&meta.head) {
+        Ok(head) => head,
+        Err(_) => {
+            report.error(
+                "mount_pack",
+                format!("{prefix}: fork backup records an invalid head"),
+            );
+            return;
+        }
+    };
+    if packed_head != local_head {
+        report.error(
+            "mount_pack",
+            format!(
+                "{prefix}: fork backup head {packed_head} does not match checkout head {local_head}"
+            ),
+        );
+    }
+    if !pack_root.join("objects").is_dir() {
+        report.error(
+            "mount_pack",
+            format!(
+                "{prefix}: fork backup {} is missing its objects directory",
+                pack_root.display()
+            ),
+        );
+        return;
+    }
+    let pack = ObjectStore::new(pack_root, limits.max_object_size);
+    let mut roots = Roots::default();
+    roots.push(
+        packed_head,
+        RootKind::Mount,
+        format!("{prefix} fork backup head"),
+    );
+    let analysis = reachability::walk(&pack, &roots, limits.max_path_bytes);
+    for issue in &analysis.errors {
+        report.error(
+            "mount_pack",
+            format!("{prefix}: fork backup: {}", issue.message),
+        );
+    }
+    let missing: Vec<ObjectId> = analysis
+        .reachable
+        .iter()
+        .copied()
+        .filter(|id| !pack.exists(*id))
+        .collect();
+    if !missing.is_empty() {
+        const LISTED: usize = 10;
+        let listed: Vec<String> = missing
+            .iter()
+            .take(LISTED)
+            .map(|id| id.to_string())
+            .collect();
+        let more = if missing.len() > LISTED {
+            format!(" (+{} more)", missing.len() - LISTED)
+        } else {
+            String::new()
+        };
+        report.error(
+            "mount_pack",
+            format!(
+                "{prefix}: fork backup is missing {} object(s): {}{more}",
+                missing.len(),
+                listed.join(", ")
+            ),
+        );
+    }
+}
+
+/// Registered branchline checkouts by line id, derived from the central
+/// registry (`entry.path` is display-only).
+fn branchline_checkouts(metro_dir: &Path) -> Result<BTreeMap<String, PathBuf>, CoreError> {
+    let registry = Branchlines::read(metro_dir)?;
+    let branches_root = metro_dir.join("branches");
+    let mut checkouts = BTreeMap::new();
+    for entry in registry.branches.values() {
+        let checkout = match crate::worktree::safe_worktree_path(&branches_root, &entry.name) {
+            Ok(path) => path,
+            Err(_) => continue,
+        };
+        checkouts.insert(entry.line_id.clone(), checkout);
+    }
+    Ok(checkouts)
+}
+
 /// Check a single line (the current line of a repository handle).
 pub fn run(
     store: &ObjectStore,
@@ -361,8 +738,11 @@ pub fn run(
             &mut report,
             worktree_root,
             metro_dir,
-            max_object_size,
-            max_path_bytes,
+            MountLimits {
+                max_object_size,
+                max_path_bytes,
+            },
+            &MountOwner::Central,
             &heads,
             &cache,
         )?;
@@ -417,10 +797,30 @@ pub fn run_all(
 ) -> Result<FsckReport, CoreError> {
     let mut merged = FsckReport::default();
     let (ids, cache) = verify_objects(store, &mut merged)?;
+    let mount_limits = MountLimits {
+        max_object_size,
+        max_path_bytes,
+    };
     let mut warnings = BTreeSet::new();
     let mut roots = Roots::default();
     let mut refs_readable = true;
-    let mut line_heads = BTreeSet::new();
+    // Mounts are resolved per line: central lines share the central worktree
+    // and registry, branchline lines use their own checkout and fork registry.
+    let (checkouts, registry_ok) = match branchline_checkouts(metro_dir) {
+        Ok(checkouts) => (checkouts, true),
+        Err(error) => {
+            merged.error(
+                "branchline_registry",
+                format!("cannot read {}: {error}", branchline::BRANCHLINES_FILE),
+            );
+            (BTreeMap::new(), false)
+        }
+    };
+    let mut central_heads = BTreeSet::new();
+    // (label, line hex, checkout, head)
+    let mut branchline_checks: Vec<(String, String, PathBuf, ObjectId)> = Vec::new();
+    // (label, head): registered branchline whose checkout disappeared
+    let mut missing_checks: Vec<(String, ObjectId)> = Vec::new();
 
     for (id, name) in inputs.lines {
         let snapshot = reachability::snapshot_line_cached(&cache, metro_dir, *id, name);
@@ -432,7 +832,16 @@ pub fn run_all(
         refs_readable &= snapshot.head.is_some();
         if let Some(head) = snapshot.head {
             if !head.is_zero() {
-                line_heads.insert(head);
+                let line_hex = id.to_hex();
+                match checkouts.get(&line_hex) {
+                    Some(checkout) if checkout.is_dir() => {
+                        branchline_checks.push((name.clone(), line_hex, checkout.clone(), head))
+                    }
+                    Some(_) => missing_checks.push((name.clone(), head)),
+                    None => {
+                        central_heads.insert(head);
+                    }
+                }
             }
         }
     }
@@ -475,17 +884,45 @@ pub fn run_all(
     merged.stats.objects = ids.len();
     merged.stats.header_reads = ids.len();
 
-    if analysis.stats.mounts > 0 {
-        let heads: Vec<ObjectId> = line_heads.into_iter().collect();
-        add_mount_checks(
-            &mut merged,
-            worktree_root,
-            metro_dir,
-            max_object_size,
-            max_path_bytes,
-            &heads,
-            &cache,
-        )?;
+    if analysis.stats.mounts > 0 && registry_ok {
+        if !central_heads.is_empty() {
+            let heads: Vec<ObjectId> = central_heads.into_iter().collect();
+            add_mount_checks(
+                &mut merged,
+                worktree_root,
+                metro_dir,
+                mount_limits,
+                &MountOwner::Central,
+                &heads,
+                &cache,
+            )?;
+        }
+        for (label, line_hex, checkout, head) in branchline_checks {
+            add_mount_checks(
+                &mut merged,
+                worktree_root,
+                metro_dir,
+                mount_limits,
+                &MountOwner::Branchline {
+                    label,
+                    line_hex,
+                    checkout,
+                },
+                &[head],
+                &cache,
+            )?;
+        }
+        for (label, head) in missing_checks {
+            add_mount_checks(
+                &mut merged,
+                worktree_root,
+                metro_dir,
+                mount_limits,
+                &MountOwner::MissingBranchline { label },
+                &[head],
+                &cache,
+            )?;
+        }
     }
 
     if refs_readable {
@@ -719,6 +1156,159 @@ mod tests {
         repo.add_sideline("sub").unwrap();
         repo.pack_sideline("sub").unwrap();
         repo
+    }
+
+    /// A repository with a sideline in `sub/` and a branchline that forks it.
+    fn branchline_sideline_repo(
+        dir: &TestDir,
+    ) -> (Repository, crate::branchline::BranchlineEntry, PathBuf) {
+        let mut repo = repo(dir);
+        fs::create_dir_all(dir.0.join("sub")).unwrap();
+        fs::write(dir.0.join("sub/a.txt"), b"one\n").unwrap();
+        repo.stage_file("sub/a.txt").unwrap();
+        repo.commit("first").unwrap();
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+        let entry = repo.add_branchline("feat", None).unwrap();
+        let checkout = PathBuf::from(&entry.path);
+        (repo, entry, checkout)
+    }
+
+    fn fork_commit(checkout: &Path) -> ObjectId {
+        let fork =
+            Repository::open_named(checkout.join("sub"), crate::sideline::SIDELINE_DIR).unwrap();
+        fs::write(checkout.join("sub/b.txt"), b"two\n").unwrap();
+        fork.stage_file("b.txt").unwrap();
+        fork.commit("fork").unwrap()
+    }
+
+    #[test]
+    fn fsck_all_lines_resolves_a_diverged_branchline_fork_sideline() {
+        let dir = TestDir::new();
+        let (repo, _entry, checkout) = branchline_sideline_repo(&dir);
+        let fork_head = fork_commit(&checkout);
+
+        // The fork advanced past the mount recorded in the branchline tree.
+        // That is the normal unmerged state, not a stale central mount.
+        let report = repo.fsck_all_lines().unwrap();
+        assert!(report.ok(), "errors: {:?}", report.errors);
+
+        // Merging the fork updates the branchline mount to the fork head. The
+        // central sideline still points at the fork point, so resolving the
+        // mount against the central checkout would report a false mismatch.
+        let branch = Repository::open_branchline(&checkout).unwrap();
+        let mount = branch.merge_sideline("sub").unwrap();
+        assert_eq!(mount.head, fork_head);
+        drop(branch);
+
+        let report = repo.fsck_all_lines().unwrap();
+        assert!(report.ok(), "errors: {:?}", report.errors);
+    }
+
+    #[test]
+    fn fsck_all_lines_uses_the_branchline_fork_registry() {
+        let dir = TestDir::new();
+        let (repo, _entry, checkout) = branchline_sideline_repo(&dir);
+        let fork =
+            Repository::open_named(checkout.join("sub"), crate::sideline::SIDELINE_DIR).unwrap();
+        let fork_id = fork.sideline_id().unwrap();
+        let registry_dir = checkout.join(branchline::BRANCHLINE_DIR);
+
+        let mut registry = Sidelines::default();
+        registry.sidelines.insert(
+            fork_id.clone(),
+            sideline::SidelineEntry {
+                id: fork_id.clone(),
+                name: "sub".to_owned(),
+                path: "sub".to_owned(),
+                created_ns: 0,
+            },
+        );
+        registry.write(&registry_dir).unwrap();
+        let report = repo.fsck_all_lines().unwrap();
+        assert!(report.ok(), "errors: {:?}", report.errors);
+
+        // A registry without the mount path means the fork is not registered.
+        Sidelines::default().write(&registry_dir).unwrap();
+        let report = repo.fsck_all_lines().unwrap();
+        assert!(!report.ok(), "fsck accepted an unregistered fork sideline");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "mount_registry"),
+            "errors: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn fsck_all_lines_reports_a_corrupt_branchline_fork_pack() {
+        let dir = TestDir::new();
+        let (repo, entry, checkout) = branchline_sideline_repo(&dir);
+        fork_commit(&checkout);
+
+        // Closing the line writes the fork pack under
+        // `.metro/branchline/<line>/sideline/<fork>`.
+        repo.close_line("feat", true).unwrap();
+        let fork =
+            Repository::open_named(checkout.join("sub"), crate::sideline::SIDELINE_DIR).unwrap();
+        let fork_id = fork.sideline_id().unwrap();
+        let pack_root = repo
+            .metro_dir()
+            .join("branchline")
+            .join(&entry.line_id)
+            .join("sideline")
+            .join(&fork_id);
+        assert!(pack_root.join("pack.toml").is_file(), "pack not written");
+
+        let head = fork.head().unwrap();
+        let store = ObjectStore::new(&pack_root, repo.config().max_object_size);
+        let object_path = store.object_path(head);
+        assert!(object_path.is_file(), "pack is missing the fork head");
+        fs::remove_file(object_path).unwrap();
+
+        let report = repo.fsck_all_lines().unwrap();
+        assert!(!report.ok(), "fsck accepted an incomplete fork pack");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "mount_pack" && issue.message.contains("fork backup")),
+            "errors: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn fsck_all_lines_reports_a_corrupt_branchline_fork_head() {
+        let dir = TestDir::new();
+        let (repo, _entry, checkout) = branchline_sideline_repo(&dir);
+        fork_commit(&checkout);
+
+        let fork =
+            Repository::open_named(checkout.join("sub"), crate::sideline::SIDELINE_DIR).unwrap();
+        let reference = fork.ref_state().unwrap();
+        fork.refs()
+            .write(
+                Some(reference),
+                crate::refs::Ref {
+                    head: ObjectId::from_bytes([0x7f; 32]),
+                    generation: reference.generation + 1,
+                },
+            )
+            .unwrap();
+
+        let report = repo.fsck_all_lines().unwrap();
+        assert!(!report.ok(), "fsck accepted a missing fork HEAD");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "mount_head" && issue.message.contains("fork HEAD")),
+            "errors: {:?}",
+            report.errors
+        );
     }
 
     #[test]
