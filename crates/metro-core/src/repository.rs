@@ -8718,10 +8718,7 @@ mod tests {
         let fork_id = fork.sideline_id().unwrap();
         assert_eq!(entry.id, fork_id);
         assert_eq!(entry.path, "sub");
-        assert_eq!(
-            entry.id,
-            format!("{}-{}", branch.line_id, entry.central_id)
-        );
+        assert_eq!(entry.id, format!("{}-{}", branch.line_id, entry.central_id));
         assert_eq!(
             entry.head,
             fork.head().unwrap().to_hex(),
