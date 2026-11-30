@@ -72,6 +72,8 @@ commands:
   line branchline add <name> [--from <rev>]
   line branchline list
   line branchline remove <name> [--force]
+  line branchline copy <src> <dst-name|path>
+  line branchline adopt <name> [--path <dir>]
   line sideline add <path>
   line sideline list
   line sideline merge <path>
@@ -288,6 +290,9 @@ fn usage_text(command: &str) -> Option<&'static str> {
         "index" => "usage: metro index migrate [--force] | metro index rebase [--from <rev>]",
         "recover" => "usage: metro recover [--to <rev> | --list [--limit <n>]] [--json]",
         "line" => "usage: metro line add|list|show|rename|branchline|sideline|end|close ...",
+        "line branchline" => {
+            "usage: metro line branchline add|list|remove|copy|adopt ... (copy dst: branchline name or absolute path under .metro/branches)"
+        }
         "change" => "usage: metro change <name|id> [--force]",
         "close" => "usage: metro close <name|id> [--force]",
         "end" => "usage: metro end <name|id> [--reason <text>] [--force]",
@@ -877,17 +882,23 @@ fn cmd_line_sideline_list(global: &Global, args: &[String]) -> Result<u8, CliErr
 }
 
 fn cmd_line_branchline(global: &Global, args: &[String]) -> Result<u8, CliError> {
-    let subcommand = args
-        .first()
-        .ok_or_else(|| usage("line branchline requires add or list"))?;
+    let subcommand = args.first().ok_or_else(|| {
+        usage_for(
+            "line branchline",
+            "line branchline requires add, list, remove, copy or adopt",
+        )
+    })?;
     let rest = &args[1..];
     match subcommand.as_str() {
         "add" => cmd_line_branchline_add(global, rest),
         "list" | "ls" => cmd_line_branchline_list(global, rest),
         "remove" | "rm" => cmd_line_branchline_remove(global, rest),
-        other => Err(usage(format!(
-            "unknown line branchline subcommand: {other}"
-        ))),
+        "copy" => cmd_line_branchline_copy(global, rest),
+        "adopt" => cmd_line_branchline_adopt(global, rest),
+        other => Err(usage_for(
+            "line branchline",
+            format!("unknown line branchline subcommand: {other}"),
+        )),
     }
 }
 
@@ -994,6 +1005,127 @@ fn cmd_line_branchline_remove(global: &Global, args: &[String]) -> Result<u8, Cl
         println!("{{\"removed\":{}}}", json_string(&name));
     } else {
         println!("removed branchline {name} (line and history kept)");
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_branchline_copy(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            value if value.starts_with('-') => {
+                return Err(usage_for(
+                    "line branchline",
+                    format!("unknown branchline copy option: {value}"),
+                ))
+            }
+            value => positional.push(value.to_owned()),
+        }
+    }
+    if positional.len() != 2 {
+        return Err(usage_for(
+            "line branchline",
+            "branchline copy <src> <dst-name|path>",
+        ));
+    }
+    let src = &positional[0];
+    let dst = if metro_core::line::validate_name(&positional[1]).is_ok() {
+        positional[1].clone()
+    } else {
+        let path = PathBuf::from(&positional[1]);
+        if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir().map_err(CoreError::from)?.join(path)
+        }
+        .display()
+        .to_string()
+    };
+
+    let repo = global.open()?;
+    let entry = repo.copy_branchline(src, &dst)?;
+    if json {
+        println!(
+            "{{\"branchline\":{{\"name\":{},\"line_id\":{},\"path\":{}}}}}",
+            json_string(&entry.name),
+            json_string(&entry.line_id),
+            json_string(&entry.path)
+        );
+    } else if !global.quiet {
+        println!(
+            "copied branchline {src} to {} (line {})",
+            entry.name, entry.line_id
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_line_branchline_adopt(global: &Global, args: &[String]) -> Result<u8, CliError> {
+    let mut json = global.json;
+    let mut path: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--path" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| usage_for("line branchline", "--path requires a directory"))?;
+                path = Some(PathBuf::from(value));
+            }
+            value if value.starts_with('-') => {
+                return Err(usage_for(
+                    "line branchline",
+                    format!("unknown branchline adopt option: {value}"),
+                ))
+            }
+            value => {
+                if name.is_some() {
+                    return Err(usage_for(
+                        "line branchline",
+                        "branchline adopt takes exactly one name",
+                    ));
+                }
+                name = Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let name =
+        name.ok_or_else(|| usage_for("line branchline", "branchline adopt <name> [--path <dir>]"))?;
+    let repo = global.open()?;
+    let checkout = match path {
+        Some(path) if path.is_absolute() => path,
+        Some(path) => std::env::current_dir().map_err(CoreError::from)?.join(path),
+        // Inside the copied checkout the current root is the best default;
+        // from central, adopt the conventional `.metro/branches/<name>` copy.
+        None if repo
+            .root()
+            .join(".metro_branchline")
+            .join("branchline.toml")
+            .is_file() =>
+        {
+            repo.root().to_path_buf()
+        }
+        None => repo.metro_dir().join("branches").join(&name),
+    };
+    let entry = repo.adopt_branchline(&name, &checkout)?;
+    if json {
+        println!(
+            "{{\"branchline\":{{\"name\":{},\"line_id\":{},\"path\":{}}}}}",
+            json_string(&entry.name),
+            json_string(&entry.line_id),
+            json_string(&entry.path)
+        );
+    } else if !global.quiet {
+        println!(
+            "adopted branchline {} at {} (line {})",
+            entry.name, entry.path, entry.line_id
+        );
     }
     Ok(EXIT_OK)
 }

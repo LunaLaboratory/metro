@@ -50,7 +50,9 @@ pub use addon_apply::{
 pub use addon_cache::{AddonCache, CacheMetadata, CachedAddon, CachedAddonView};
 pub use addon_grant::{Capability, GrantEntry, GrantIdentity, GrantState, GrantStore, Grants};
 pub use addon_index::{AddonIndex, GlobalIndex, HostTrust, IndexError};
-pub use branchline::{BranchlineConfig, BranchlineEntry, Branchlines};
+pub use branchline::{
+    BranchlineConfig, BranchlineEntry, BranchlineSidelineEntry, BranchlineSidelines, Branchlines,
+};
 pub use device_config::{device_config_path, DeviceConfig};
 pub use diff::{unified_diff, DiffOutput};
 pub use error::CoreError;
