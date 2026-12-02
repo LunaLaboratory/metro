@@ -4,3 +4,4 @@ __pycache__/
 bench-history/
 /target/
 /.local/
+/docs/RPI-AUTH.md
