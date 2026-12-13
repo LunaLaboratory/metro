@@ -27,7 +27,9 @@ url = "ssh://user@host/abs/path/to/repo"
 | URL | transport |
 |---|---|
 | `ssh://[user@]host[:port]/path` | `ssh <host> metro serve --stdio <path>` |
-| `file:///abs/path` または `/abs/path` | ローカルで `<metro> serve --stdio <path>` を起動 |
+| `file:///abs/path` または `/abs/path` | ローカルで `<metro> serve --stdio <path>` を起動する |
+| `file:///E:/path` / `file://localhost/path` / `E:\path` | ローカル（Windows のドライブ形式） |
+| `ssh://host:port/path` | SSH（port を `-p` に渡す） |
 
 - リモート側に `metro` が PATH にあること（`PATH` の設定は SSH 側の責任）。
 - 認証・ホスト鍵検証は SSH に委譲する。metro は資格情報を保存しない。

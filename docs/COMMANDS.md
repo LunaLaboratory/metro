@@ -454,3 +454,10 @@ metro addon apply --rollback <txid>
   run 時は line を pin し、commit は pin line にのみ行う。
 - `metro official list|allowlist|verify <file.maps>` で official key / allowlist を確認できる。
 - `metro official revoke <id>` は TTY で確認する（`--yes` で省略、非 TTY は `--yes` 必須）。
+
+## 追記（v1.2）
+
+- `metro merge --continue [-m <msg>] [--sign <key-id>]`: 競合解消後のmergeを確定する
+  （未解消の場合は拒否。`merge --abort` と排他）。
+- `policy.mode = "strict"` では署名なし・未信頼鍵のcommitを拒否する。
+- remote URLは `file:///E:/path` / `file://localhost/path` / `E:\path` / `ssh://host:port/path` を受ける。
