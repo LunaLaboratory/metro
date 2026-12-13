@@ -1241,6 +1241,87 @@ fn merge_conflict_then_abort() {
 }
 
 #[test]
+fn merge_continue_after_resolving_conflicts() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    fs::write(dir.path().join("a.txt"), b"base\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "base"]);
+    metro(&dir, &["line", "add", "feature"]);
+    metro(&dir, &["change", "feature"]);
+    fs::write(dir.path().join("a.txt"), b"feature\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "feature"]);
+    metro(&dir, &["change", "central", "--force"]);
+    fs::write(dir.path().join("a.txt"), b"central\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    metro(&dir, &["commit", "-m", "central"]);
+
+    let merge = metro(&dir, &["merge", "feature"]);
+    assert!(!merge.status.success(), "conflict must exit non-zero");
+    assert!(stdout(&merge).contains("conflict"), "{}", stdout(&merge));
+
+    // `--continue` is a usage error combined with a revision or `--abort`.
+    let with_rev = metro(&dir, &["merge", "--continue", "feature"]);
+    assert_eq!(with_rev.status.code(), Some(2), "{}", stderr(&with_rev));
+    assert!(
+        stderr(&with_rev).contains("--continue"),
+        "{}",
+        stderr(&with_rev)
+    );
+    let with_abort = metro(&dir, &["merge", "--continue", "--abort"]);
+    assert_eq!(with_abort.status.code(), Some(2), "{}", stderr(&with_abort));
+
+    // While the conflict markers are still staged, `--continue` refuses.
+    let early = metro(&dir, &["merge", "--continue"]);
+    assert!(!early.status.success(), "{}", stdout(&early));
+    assert!(
+        stderr(&early).contains("unresolved merge conflict"),
+        "{}",
+        stderr(&early)
+    );
+
+    fs::write(dir.path().join("a.txt"), b"resolved\n").unwrap();
+    metro(&dir, &["add", "a.txt"]);
+    let cont = metro(
+        &dir,
+        &["merge", "--continue", "-m", "resolved merge", "--json"],
+    );
+    assert_eq!(cont.status.code(), Some(0), "{}", stderr(&cont));
+    let value: serde_json::Value = serde_json::from_slice(&cont.stdout).unwrap();
+    assert_eq!(value["merge"]["continued"], true, "{value}");
+    let commit = value["merge"]["commit"]
+        .as_str()
+        .expect("continued merge reports its commit");
+    assert_eq!(
+        commit.strip_prefix("b3:").map(str::len),
+        Some(64),
+        "{commit}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "resolved\n"
+    );
+
+    let log = metro(&dir, &["log", "--oneline"]);
+    assert!(log.status.success(), "{}", stderr(&log));
+    let first = stdout(&log).lines().next().unwrap_or_default().to_owned();
+    assert!(first.contains("resolved merge"), "{first}");
+
+    let fsck = metro(&dir, &["fsck"]);
+    assert!(fsck.status.success(), "{}", stderr(&fsck));
+
+    // The merge state was cleared by the continued commit.
+    let again = metro(&dir, &["merge", "--continue"]);
+    assert!(!again.status.success());
+    assert!(
+        stderr(&again).contains("no merge in progress"),
+        "{}",
+        stderr(&again)
+    );
+}
+
+#[test]
 fn merge_refuses_a_dirty_worktree() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);

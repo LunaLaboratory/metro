@@ -1310,6 +1310,65 @@ impl Repository {
         Ok(())
     }
 
+    /// Preflight for [`Repository::add_sideline`], run before the nested
+    /// repository is created.
+    ///
+    /// Rejects a path that overlaps an existing mount (from the HEAD tree or
+    /// from the sideline registry) in either direction, and a path inside
+    /// an existing sideline (any ancestor directory, up to the worktree
+    /// root, containing a `.metro_sideline` directory).
+    fn check_sideline_add_preflight(
+        &self,
+        relative: &str,
+        registry: &Sidelines,
+    ) -> Result<(), CoreError> {
+        let mut mount_paths: Vec<String> = Vec::new();
+        let head = self.ref_state()?.head;
+        if !head.is_zero() {
+            for mount in self.tree_entries_and_mounts_at(head)?.1 {
+                mount_paths.push(mount.path);
+            }
+        }
+        for entry in registry.sidelines.values() {
+            mount_paths.push(entry.path.clone());
+        }
+        for mount_path in &mount_paths {
+            if relative == mount_path
+                || relative.starts_with(&format!("{mount_path}/"))
+                || mount_path.starts_with(&format!("{relative}/"))
+            {
+                return Err(CoreError::Config(format!(
+                    "sideline add {relative} overlaps existing mount {mount_path}"
+                )));
+            }
+        }
+        // Ancestor directories of the target (proper prefixes of `relative`)
+        // must not themselves be a sideline checkout; the walk includes the
+        // worktree root, so adding a sideline inside a sideline repository
+        // is rejected as well.
+        let mut current = self.root.clone();
+        if current.join(sideline::SIDELINE_DIR).is_dir() {
+            return Err(CoreError::Config(format!(
+                "sideline add {relative} is inside an existing sideline at ."
+            )));
+        }
+        let components: Vec<&str> = relative.split('/').collect();
+        let mut prefix = String::new();
+        for component in components.iter().take(components.len().saturating_sub(1)) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            current.push(component);
+            if current.join(sideline::SIDELINE_DIR).is_dir() {
+                return Err(CoreError::Config(format!(
+                    "sideline add {relative} is inside an existing sideline at {prefix}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Turn a subdirectory into an independent sideline repository.
     ///
     /// When `<path>` has committed history, that history is split into the new
@@ -1341,70 +1400,111 @@ impl Repository {
         }
         self.with_repo_line_tx(|tx| {
             let mut registry = Sidelines::read(&self.metro_dir)?;
-            if registry
-                .sidelines
-                .values()
-                .any(|entry| entry.path == relative)
-            {
-                return Err(CoreError::SidelineExists(relative.clone()));
-            }
+            // Reject overlaps with existing mounts (and nested sidelines)
+            // before creating anything, so a refused add leaves no nested
+            // directory, no registry entry and no staged index change.
+            self.check_sideline_add_preflight(&relative, &registry)?;
 
             let id = generate_line_id();
-            let mut nested = Repository::init_named(
-                &full,
-                sideline::SIDELINE_DIR,
-                self.config.user.name.clone(),
-                self.config.user.email.clone(),
-            )?;
-            nested.set_sideline_id(id.to_hex())?;
-            let head = match self.split_sideline_history(&nested, &relative)? {
-                Some(head) => head,
-                None => {
-                    eprintln!(
-                        "note: {relative} has no committed history; creating a sideline snapshot commit"
-                    );
-                    if !worktree::list_files(&full)?.is_empty() {
-                        nested.add_paths(&[".".to_owned()])?;
-                        nested.commit("sideline init")?
-                    } else {
-                        nested.commit_empty("sideline init")?
+            let mut nested_created = false;
+            let mut inserted_id: Option<String> = None;
+            let mut index_written = false;
+            let outcome = (|| {
+                nested_created = true;
+                let mut nested = Repository::init_named(
+                    &full,
+                    sideline::SIDELINE_DIR,
+                    self.config.user.name.clone(),
+                    self.config.user.email.clone(),
+                )?;
+                nested.set_sideline_id(id.to_hex())?;
+                let head = match self.split_sideline_history(&nested, &relative)? {
+                    Some(head) => head,
+                    None => {
+                        eprintln!(
+                            "note: {relative} has no committed history; creating a sideline snapshot commit"
+                        );
+                        if !worktree::list_files(&full)?.is_empty() {
+                            nested.add_paths(&[".".to_owned()])?;
+                            nested.commit("sideline init")?
+                        } else {
+                            nested.commit_empty("sideline init")?
+                        }
                     }
-                }
-            };
+                };
 
-            let entry = SidelineEntry {
-                id: id.to_hex(),
-                name: relative.clone(),
-                path: relative.clone(),
-                created_ns: now_ns(),
-                merged_into: None,
-            };
-            registry.sidelines.insert(entry.id.clone(), entry.clone());
-            registry.write(&self.metro_dir)?;
-            // The registry entry now exists, so the central pack can be
-            // written as part of `add`.
-            self.pack_sideline(&relative)?;
-
-            // Replace the directory's files with a single Mount entry in the
-            // parent line. The index drops everything under the path.
-            let mut index = self.read_index()?;
-            index.remove_prefix(&relative);
-            self.write_index_file_tx(tx, &index, &self.index_path())?;
-            self.commit_with_tx(
-                tx,
-                &format!("sideline add {relative}"),
-                &[MountEntry {
+                let entry = SidelineEntry {
+                    id: id.to_hex(),
+                    name: relative.clone(),
                     path: relative.clone(),
+                    created_ns: now_ns(),
+                    merged_into: None,
+                };
+                registry.sidelines.insert(entry.id.clone(), entry.clone());
+                inserted_id = Some(entry.id.clone());
+                registry.write(&self.metro_dir)?;
+                // The registry entry now exists, so the central pack can be
+                // written as part of `add`.
+                self.pack_sideline(&relative)?;
+
+                // Replace the directory's files with a single Mount entry in the
+                // parent line. The index drops everything under the path.
+                let mut index = self.read_index()?;
+                index.remove_prefix(&relative);
+                index_written = true;
+                self.write_index_file_tx(tx, &index, &self.index_path())?;
+                self.commit_with_tx(
+                    tx,
+                    &format!("sideline add {relative}"),
+                    &[MountEntry {
+                        path: relative.clone(),
+                        head,
+                    }],
+                    true,
+                    None,
+                    &[],
+                    false,
+                )?;
+                let _ = crate::audit::record_with(
+                    &self.metro_dir,
+                    "sideline.add",
                     head,
-                }],
-                true,
-                None,
-                &[],
-                false,
-            )?;
-            let _ =
-                crate::audit::record_with(&self.metro_dir, "sideline.add", head, self.durability());
-            Ok(entry)
+                    self.durability(),
+                );
+                Ok(entry)
+            })();
+            match outcome {
+                Ok(entry) => Ok(entry),
+                Err(error) => {
+                    // Best-effort rollback of the mutation sequence above:
+                    // drop the nested repository and its central pack,
+                    // unregister the sideline, and (only if the parent index
+                    // was already rewritten) rebuild it from HEAD so a
+                    // phantom staged deletion cannot survive into the next
+                    // plain commit.
+                    if nested_created {
+                        let _ =
+                            metro_vrw::remove_dir_all(&full.join(sideline::SIDELINE_DIR));
+                    }
+                    if let Some(inserted) = &inserted_id {
+                        let _ = metro_vrw::remove_dir_all(&sideline::pack_dir(
+                            &self.metro_dir,
+                            inserted,
+                        ));
+                        registry.sidelines.remove(inserted);
+                        let _ = registry.write(&self.metro_dir);
+                    }
+                    if index_written {
+                        let _ = (|| -> Result<(), CoreError> {
+                            let ref_state = self.ref_state()?;
+                            let rebuilt =
+                                self.rebuild_index(ref_state.head, ref_state.generation)?;
+                            self.write_index_file_tx(tx, &rebuilt, &self.index_path())
+                        })();
+                    }
+                    Err(error)
+                }
+            }
         })
     }
 
@@ -3641,6 +3741,26 @@ impl Repository {
         }
     }
 
+    /// Conflicted paths whose index entry is still the blob recorded when
+    /// the merge stopped (i.e. the user has not resolved and re-added them).
+    fn unresolved_merge_conflicts(&self, state: &MergeState, index: &Index) -> Vec<String> {
+        let mut unresolved = Vec::new();
+        for (path, hex) in &state.conflict_ids {
+            let Ok(recorded) = ObjectId::from_hex(hex) else {
+                continue;
+            };
+            let current = index
+                .entries()
+                .iter()
+                .find(|entry| &entry.path == path)
+                .map(|entry| entry.blob_id);
+            if current == Some(recorded) {
+                unresolved.push(path.clone());
+            }
+        }
+        unresolved
+    }
+
     fn save_merge_state(&self, state: &MergeState) -> Result<(), CoreError> {
         let text =
             toml::to_string_pretty(state).map_err(|error| CoreError::Config(error.to_string()))?;
@@ -3986,6 +4106,46 @@ impl Repository {
         Ok(())
     }
 
+    /// Finish a merge that stopped with conflicts, after the user resolved
+    /// and re-added the conflicted files.
+    ///
+    /// Refuses when no merge is in progress, or when any conflicted path
+    /// still holds the blob recorded at merge time (the same check that
+    /// blocks a plain `commit`). Otherwise the merge is committed through
+    /// the normal commit path, so the new commit's parents are
+    /// `[ours, theirs]` and the merge state is cleared.
+    pub fn finish_merge(
+        &self,
+        message: Option<&str>,
+        signer: Option<&[u8; 32]>,
+    ) -> Result<ObjectId, CoreError> {
+        self.with_repo_line_tx(|tx| self.finish_merge_tx(tx, message, signer))
+    }
+
+    fn finish_merge_tx(
+        &self,
+        tx: &metro_vrw::Tx<'_>,
+        message: Option<&str>,
+        signer: Option<&[u8; 32]>,
+    ) -> Result<ObjectId, CoreError> {
+        self.recover_locked(tx)?;
+        let state = self.merge_state()?.ok_or_else(|| {
+            CoreError::Config("no merge in progress; start one with `metro merge <rev>`".to_owned())
+        })?;
+        let index = self.read_index()?;
+        let unresolved = self.unresolved_merge_conflicts(&state, &index);
+        if !unresolved.is_empty() {
+            return Err(CoreError::Config(format!(
+                "unresolved merge conflict: {}; resolve the file(s) and `metro add` them, or run `metro merge --abort`",
+                unresolved.join(", ")
+            )));
+        }
+        let text = message
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Merge {}", state.target));
+        self.commit_with_tx(tx, &text, &[], false, signer, &[], false)
+    }
+
     /// Create a commit even when the tree is empty (used to seed an empty
     /// sideline so its Mount has a valid head).
     pub fn commit_empty(&self, message: &str) -> Result<ObjectId, CoreError> {
@@ -4278,20 +4438,7 @@ impl Repository {
             ));
         }
         if let Some(state) = &merge_state {
-            let mut unresolved: Vec<&str> = Vec::new();
-            for (path, hex) in &state.conflict_ids {
-                let Ok(recorded) = ObjectId::from_hex(hex) else {
-                    continue;
-                };
-                let current = index
-                    .entries()
-                    .iter()
-                    .find(|entry| &entry.path == path)
-                    .map(|entry| entry.blob_id);
-                if current == Some(recorded) {
-                    unresolved.push(path);
-                }
-            }
+            let unresolved = self.unresolved_merge_conflicts(state, &index);
             if !unresolved.is_empty() {
                 return Err(CoreError::Config(format!(
                     "unresolved merge conflict: {}; resolve the file(s) and `metro add` them, or run `metro merge --abort`",
@@ -8528,6 +8675,119 @@ mod tests {
     }
 
     #[test]
+    fn sideline_add_overlapping_an_existing_mount_is_rejected_without_side_effects() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "a/b/file.txt", "one\n");
+        commit_files(&repo, "first");
+        write(&dir, "a/other.txt", "other\n");
+        commit_files(&repo, "second");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("a/b").unwrap();
+        let head_before = repo.head().unwrap();
+
+        // A path containing the existing mount (`a` contains `a/b`) ...
+        let error = repo.add_sideline("a").unwrap_err();
+        assert!(matches!(error, CoreError::Config(_)), "{error:?}");
+        assert!(error.to_string().contains("a/b"), "{error}");
+
+        // ... and a path under the existing mount are both rejected by the
+        // preflight, before any nested repository is created.
+        write(&dir, "a/b/inner/x.txt", "x\n");
+        let error = repo.add_sideline("a/b/inner").unwrap_err();
+        assert!(matches!(error, CoreError::Config(_)), "{error:?}");
+        assert!(error.to_string().contains("a/b"), "{error}");
+
+        assert!(!dir.0.join("a/.metro_sideline").exists());
+        assert!(!dir.0.join("a/b/inner/.metro_sideline").exists());
+        let sidelines = repo.list_sidelines().unwrap();
+        assert_eq!(sidelines.len(), 1);
+        assert_eq!(sidelines[0].path, "a/b");
+        assert_eq!(repo.head().unwrap(), head_before);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("a/other.txt")).unwrap(),
+            "other\n"
+        );
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty(), "{:?}", status.staged);
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+        assert!(status.untracked.is_empty(), "{:?}", status.untracked);
+        assert!(status.mounts.iter().any(|mount| mount.path == "a/b"));
+    }
+
+    #[test]
+    fn sideline_add_under_an_ancestor_sideline_dir_is_rejected_without_side_effects() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "root.txt", "root\n");
+        write(&dir, "x/y/file.txt", "y\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        // An ancestor of `x/y` already looks like a sideline checkout, even
+        // though no mount or registry entry exists for it.
+        fs::create_dir_all(dir.0.join("x/.metro_sideline")).unwrap();
+        let head_before = repo.head().unwrap();
+
+        let error = repo.add_sideline("x/y").unwrap_err();
+        assert!(matches!(error, CoreError::Config(_)), "{error:?}");
+        assert!(error.to_string().contains("existing sideline"), "{error}");
+
+        assert!(!dir.0.join("x/y/.metro_sideline").exists());
+        assert!(repo.list_sidelines().unwrap().is_empty());
+        assert_eq!(repo.head().unwrap(), head_before);
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty(), "{:?}", status.staged);
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+        assert!(status.untracked.is_empty(), "{:?}", status.untracked);
+    }
+
+    #[test]
+    fn sideline_add_rolls_back_when_the_mount_commit_fails_late() {
+        let dir = TestDir::new();
+        let mut repo = init(&dir);
+        write(&dir, "top.txt", "top\n");
+        write(&dir, "sub/a.txt", "one\n");
+        commit_files(&repo, "first");
+        repo.migrate_format().unwrap();
+        repo.add_sideline("sub").unwrap();
+        write(&dir, "notes/n.txt", "draft\n");
+
+        // Stage a file under the existing `sub` mount into the parent index.
+        // The mount commit inside `add_sideline("notes")` rejects it -- but
+        // only after the nested repo, the registry entry, the central pack
+        // and the rewritten parent index already exist, so this exercises
+        // the rollback path rather than the preflight.
+        fs::write(dir.0.join("sub/a.txt"), b"changed\n").unwrap();
+        repo.add_paths(&["sub/a.txt".to_owned()]).unwrap();
+        let head_before = repo.head().unwrap();
+
+        let error = repo.add_sideline("notes").unwrap_err();
+        assert!(error.to_string().contains("sub/a.txt"), "{error}");
+        assert!(!dir.0.join("notes/.metro_sideline").exists());
+        assert_eq!(
+            fs::read_to_string(dir.0.join("notes/n.txt")).unwrap(),
+            "draft\n"
+        );
+        let sidelines = repo.list_sidelines().unwrap();
+        assert_eq!(sidelines.len(), 1);
+        assert_eq!(sidelines[0].path, "sub");
+        assert_eq!(repo.head().unwrap(), head_before);
+        // No phantom staged deletion (or staged mount file) may remain: the
+        // parent index was rebuilt from HEAD.
+        let index = repo.read_index().unwrap();
+        let index_paths: Vec<&str> = index
+            .entries()
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(index_paths, vec!["top.txt"]);
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty(), "{:?}", status.staged);
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+        assert_eq!(status.untracked, vec!["notes/n.txt".to_owned()]);
+    }
+
+    #[test]
     fn pack_sideline_copies_objects_to_central() {
         let dir = TestDir::new();
         let mut repo = init(&dir);
@@ -10181,6 +10441,103 @@ mod tests {
         assert_eq!(commit.parents().len(), 2);
         assert!(repo.merge_state().unwrap().is_none());
         assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    /// Set up `central` and `feature` diverging on `a.txt`; returns the
+    /// central repo handle plus both heads (ours, theirs).
+    fn merge_conflict_setup(dir: &TestDir) -> (Repository, ObjectId, ObjectId) {
+        let repo = init(dir);
+        write(dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+        let meta = repo.add_line("feature", None).unwrap();
+        let feature = Repository::open(dir.0.as_path())
+            .unwrap()
+            .select_line(LineId::from_hex(&meta.id).unwrap())
+            .unwrap();
+        write(dir, "a.txt", "feature\n");
+        let feature_head = commit_files(&feature, "feature");
+        repo.change_line("central", true).unwrap();
+        write(dir, "a.txt", "central\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+        let central_head = repo.commit("central").unwrap();
+        (repo, central_head, feature_head)
+    }
+
+    #[test]
+    fn finish_merge_without_a_merge_in_progress_errors() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "base");
+
+        let error = repo.finish_merge(None, None).unwrap_err();
+        assert!(matches!(error, CoreError::Config(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("no merge in progress"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn finish_merge_with_unresolved_conflicts_errors() {
+        let dir = TestDir::new();
+        let (repo, ours, _theirs) = merge_conflict_setup(&dir);
+        let report = repo.merge("feature", None, None).unwrap();
+        assert_eq!(report.outcome, MergeOutcome::Conflicts);
+
+        let error = repo.finish_merge(None, None).unwrap_err();
+        assert!(matches!(error, CoreError::Config(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("unresolved merge conflict"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("a.txt"), "{error}");
+        // Nothing was committed and the merge is still in progress.
+        assert_eq!(repo.head().unwrap(), ours);
+        assert!(repo.merge_state().unwrap().is_some());
+    }
+
+    #[test]
+    fn finish_merge_after_resolving_conflicts_creates_a_two_parent_commit() {
+        let dir = TestDir::new();
+        let (repo, ours, theirs) = merge_conflict_setup(&dir);
+        let report = repo.merge("feature", None, None).unwrap();
+        assert_eq!(report.outcome, MergeOutcome::Conflicts);
+
+        write(&dir, "a.txt", "resolved\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+        let merged = repo.finish_merge(None, None).unwrap();
+
+        let commit = repo.read_commit(merged).unwrap();
+        assert_eq!(commit.parents(), &[ours, theirs]);
+        assert_eq!(commit.message(), "Merge feature");
+        assert_eq!(repo.head().unwrap(), merged);
+        assert!(repo.merge_state().unwrap().is_none());
+        assert_eq!(
+            fs::read_to_string(dir.0.join("a.txt")).unwrap(),
+            "resolved\n"
+        );
+        assert!(repo.status().unwrap().staged.is_empty());
+        assert!(repo.fsck_all_lines().unwrap().ok());
+    }
+
+    #[test]
+    fn finish_merge_uses_the_given_message() {
+        let dir = TestDir::new();
+        let (repo, _ours, _theirs) = merge_conflict_setup(&dir);
+        let report = repo.merge("feature", None, None).unwrap();
+        assert_eq!(report.outcome, MergeOutcome::Conflicts);
+
+        write(&dir, "a.txt", "resolved\n");
+        repo.add_paths(&["a.txt".to_owned()]).unwrap();
+        let merged = repo
+            .finish_merge(Some("custom merge message"), None)
+            .unwrap();
+        assert_eq!(
+            repo.read_commit(merged).unwrap().message(),
+            "custom merge message"
+        );
+        assert!(repo.merge_state().unwrap().is_none());
     }
 
     #[test]
