@@ -4250,6 +4250,12 @@ impl Repository {
                 ref_state.head,
             )));
         }
+        // A v1 index's `head` was overwritten on every save, so even a
+        // matching head does not prove the entries were staged against it.
+        // Committing could silently revert an external head move.
+        if index.base_assumed {
+            return Err(base_assumed_rebase_required());
+        }
         if amend && ref_state.head.is_zero() {
             return Err(CoreError::UnbornHead);
         }
@@ -6673,7 +6679,13 @@ impl Repository {
             });
         }
 
-        if index.head == ref_state.head && index.index_generation == ref_state.generation {
+        // An assumed (v1) base is never a no-op rebase, even when the
+        // recorded head matches: `--from` must prove the base (or the
+        // missing-`--from` error below must fire).
+        if index.head == ref_state.head
+            && index.index_generation == ref_state.generation
+            && !index.base_assumed
+        {
             return Ok(IndexRebaseReport {
                 base: index.head,
                 head: ref_state.head,
@@ -7127,15 +7139,36 @@ impl Repository {
             }),
         );
 
+        // A `base_assumed` (v1) index cannot prove the base its entries were
+        // staged against. Recovery must not silently accept it as matching
+        // the ref: refuse like a base mismatch, which `index rebase`
+        // tolerates on its way to proving the base with `--from`, while
+        // `index migrate` (which never calls recovery) rebuilds it.
+        let index_assumed = index.as_ref().is_some_and(|index| index.base_assumed);
+        let next_assumed = next.as_ref().is_some_and(|index| index.base_assumed);
         match decision {
-            IndexRecovery::Nothing => Ok(()),
+            IndexRecovery::Nothing => {
+                if index_assumed {
+                    Err(base_assumed_rebase_required())
+                } else {
+                    Ok(())
+                }
+            }
             IndexRecovery::ApplyNext => {
                 self.rename_index_file_tx(tx, &self.index_next_path(), &self.index_path())?;
-                Ok(())
+                if next_assumed {
+                    Err(base_assumed_rebase_required())
+                } else {
+                    Ok(())
+                }
             }
             IndexRecovery::DiscardNext => {
                 remove_if_exists(&self.index_next_path())?;
-                Ok(())
+                if index_assumed {
+                    Err(base_assumed_rebase_required())
+                } else {
+                    Ok(())
+                }
             }
             IndexRecovery::RebuildIndex => {
                 let rebuilt = self.rebuild_index(ref_state.head, ref_state.generation)?;
@@ -7158,6 +7191,9 @@ impl Repository {
                     ref_state.head,
                     self.durability(),
                 );
+                if index_assumed {
+                    return Err(base_assumed_rebase_required());
+                }
                 let index_head = index.as_ref().map(|index| index.head);
                 Err(CoreError::RebaseRequired(rebase_message(
                     index_head,
@@ -7590,6 +7626,19 @@ fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
 fn short_id(id: ObjectId) -> String {
     let hex = id.to_hex();
     hex[..hex.len().min(12)].to_owned()
+}
+
+/// Guidance for an index whose base cannot be proven (a v1 `base_assumed`
+/// index): the caller must prove the base with `index rebase --from`, or
+/// discard it with `index migrate`, before committing.
+fn base_assumed_message() -> String {
+    "the index base cannot be proven (v1 index); run `metro index rebase --from <rev>` \
+     to prove the base, or `metro index migrate` to rebuild the index"
+        .to_owned()
+}
+
+fn base_assumed_rebase_required() -> CoreError {
+    CoreError::RebaseRequired(base_assumed_message())
 }
 
 fn rebase_message(index_head: Option<ObjectId>, ref_head: ObjectId) -> String {
@@ -12421,6 +12470,78 @@ mod tests {
         assert_eq!(report.head, external);
         assert!(!repo.read_index().unwrap().base_assumed);
         assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "remote\n");
+    }
+
+    #[test]
+    fn commit_refuses_an_assumed_base_until_rebase_proves_it() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+
+        write(&dir, "b.txt", "two\n");
+        repo.stage_file("b.txt").unwrap();
+        let mut index = repo.read_index().unwrap();
+        index.base_assumed = true;
+        index.write(&repo.index_path()).unwrap();
+
+        // Even though the recorded head still matches the ref, the base
+        // cannot be proven, so the commit is refused with guidance.
+        let error = repo.commit("second").unwrap_err();
+        assert!(matches!(error, CoreError::RebaseRequired(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("metro index rebase --from <rev>"), "{text}");
+        assert!(text.contains("metro index migrate"), "{text}");
+
+        // The staged entries are preserved for the rebase.
+        let preserved = repo.read_index().unwrap();
+        assert!(preserved.base_assumed);
+        assert!(preserved
+            .entries()
+            .iter()
+            .any(|entry| entry.path == "b.txt"));
+
+        let head = repo.head().unwrap();
+        let report = repo
+            .rebase_index(IndexRebaseOptions {
+                from: Some(head.to_hex()),
+                ..IndexRebaseOptions::default()
+            })
+            .unwrap();
+        assert_eq!(report.head, head);
+        assert!(!repo.read_index().unwrap().base_assumed);
+
+        let second = repo.commit("second").unwrap();
+        let files = repo.tree_entries_at_commit(second).unwrap();
+        assert!(files.iter().any(|entry| entry.path == "b.txt"));
+        assert!(repo.fsck().unwrap().ok());
+    }
+
+    #[test]
+    fn commit_refuses_an_assumed_base_until_migrate_rebuilds_it() {
+        let dir = TestDir::new();
+        let repo = init(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_files(&repo, "first");
+
+        write(&dir, "b.txt", "two\n");
+        repo.stage_file("b.txt").unwrap();
+        let mut index = repo.read_index().unwrap();
+        index.base_assumed = true;
+        index.write(&repo.index_path()).unwrap();
+
+        let error = repo.commit("second").unwrap_err();
+        assert!(matches!(error, CoreError::RebaseRequired(_)), "{error:?}");
+        assert!(error.to_string().contains("metro index migrate"), "{error}");
+
+        // Migration rebuilds from HEAD (staged changes are discarded), then
+        // the file can be staged and committed normally.
+        repo.migrate_index(false).unwrap();
+        assert!(!repo.read_index().unwrap().base_assumed);
+        repo.stage_file("b.txt").unwrap();
+        let second = repo.commit("second").unwrap();
+        let files = repo.tree_entries_at_commit(second).unwrap();
+        assert!(files.iter().any(|entry| entry.path == "b.txt"));
     }
 
     #[test]

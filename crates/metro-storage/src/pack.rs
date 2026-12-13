@@ -37,6 +37,10 @@ pub const INDEX_VERSION_V2: u32 = 2;
 pub const INDEX_VERSION: u32 = INDEX_VERSION_V2;
 pub const FLAG_DELTA: u8 = 0b0000_0001;
 pub const MAX_PACK_OBJECTS: u32 = 10_000_000;
+/// Upper bound for a delta record's decompressed payload, matching the
+/// default maximum object size. A corrupt index/record must not be able to
+/// force a multi-gibibyte allocation before any validation happens.
+pub const MAX_DELTA_PAYLOAD_LEN: u32 = 1024 * 1024 * 1024;
 /// v1: `id[32] offset u64 stored_len u32 type u8 version u8 payload_len u32`.
 pub const INDEX_ENTRY_LEN_V1: usize = 50;
 /// v2 adds `flags u8 || base_id[32]`.
@@ -728,6 +732,10 @@ impl PackSet {
                 payload_len,
                 delta,
             } => {
+                // `payload_len` comes from the (untrusted) record/index and
+                // sizes the decompression below; reject oversized values
+                // before allocating or decompressing anything.
+                check_delta_payload_len(payload_len)?;
                 let base_bytes = self
                     .read_inner(base_id, depth + 1)?
                     .ok_or_else(|| corrupt(format!("delta base {base_id} is missing")))?;
@@ -821,6 +829,17 @@ fn corrupt(message: impl Into<String>) -> StorageError {
     StorageError::PackCorrupt(message.into())
 }
 
+/// Reject a delta payload length above [`MAX_DELTA_PAYLOAD_LEN`] before the
+/// decompressor allocates `len` bytes of output capacity.
+pub(crate) fn check_delta_payload_len(len: u32) -> Result<(), StorageError> {
+    if len > MAX_DELTA_PAYLOAD_LEN {
+        return Err(corrupt(format!(
+            "delta payload_len {len} exceeds maximum {MAX_DELTA_PAYLOAD_LEN}"
+        )));
+    }
+    Ok(())
+}
+
 fn read_u32(bytes: &[u8], at: usize) -> Result<[u8; 4], StorageError> {
     bytes
         .get(at..at + 4)
@@ -861,4 +880,26 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_payload_len_cap_boundaries() {
+        assert!(check_delta_payload_len(0).is_ok());
+        assert!(check_delta_payload_len(MAX_DELTA_PAYLOAD_LEN).is_ok());
+        for len in [MAX_DELTA_PAYLOAD_LEN + 1, u32::MAX] {
+            let error = check_delta_payload_len(len).unwrap_err();
+            assert!(
+                matches!(error, StorageError::PackCorrupt(_)),
+                "len {len}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("exceeds maximum"),
+                "len {len}: {error}"
+            );
+        }
+    }
 }

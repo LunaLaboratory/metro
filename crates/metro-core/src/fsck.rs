@@ -767,6 +767,28 @@ pub fn add_pack_problems(report: &mut FsckReport, store: &ObjectStore) -> Result
         report.warn(warning);
     }
     let packed = store.packed_ids()?;
+    // Object verification reads through the store, which prefers a loose
+    // copy, so a corrupt packed record would be missed whenever a healthy
+    // loose duplicate exists (even if the whole-pack checksum passes).
+    // Verify every packed copy directly from its pack.
+    for id in &packed {
+        match store.read_packed(*id) {
+            Ok(Some(bytes)) => {
+                if let Err(error) = store.verify_stored(*id, &bytes) {
+                    report.error("corrupt_packed_object", format!("packed {id}: {error}"));
+                }
+            }
+            Ok(None) => {
+                report.error(
+                    "corrupt_packed_object",
+                    format!("packed {id}: missing from its pack"),
+                );
+            }
+            Err(error) => {
+                report.error("corrupt_packed_object", format!("packed {id}: {error}"));
+            }
+        }
+    }
     if !packed.is_empty() {
         let duplicates = store
             .list_loose_object_ids()?
@@ -1055,6 +1077,64 @@ mod tests {
             !report.unreachable.contains(&blob),
             "{:?}",
             report.unreachable
+        );
+    }
+
+    #[test]
+    fn fsck_verifies_packed_copy_even_when_a_loose_copy_exists() {
+        let dir = TestDir::new();
+        let repo = repo(&dir);
+        commit_one(&repo, &dir);
+        let blob = repo.read_index().unwrap().entries()[0].blob_id;
+
+        // Pack every object but keep the loose copies: a clean duplicate
+        // must still pass fsck (with only the duplicate warning).
+        repo.pack_all(false).unwrap();
+        let clean = repo.fsck().unwrap();
+        assert!(clean.ok(), "errors: {:?}", clean.errors);
+        assert!(clean
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("both loose and packed")));
+
+        // Corrupt one byte inside the blob's packed record, then recompute
+        // the pack and index checksums so the whole-pack checksum passes.
+        let packs_dir = repo.store().packs_dir();
+        let pack_path = fs::read_dir(&packs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+            .unwrap();
+        let index_path = pack_path.with_extension("idx");
+        let pack_len = fs::metadata(&pack_path).unwrap().len();
+        let mut index =
+            metro_storage::pack::PackIndex::decode(&fs::read(&index_path).unwrap(), pack_len)
+                .unwrap();
+        let entry = *index.find(blob).expect("blob is packed");
+        let mut bytes = fs::read(&pack_path).unwrap();
+        let flip_at = (entry.offset + u64::from(entry.stored_len) / 2) as usize;
+        bytes[flip_at] ^= 0xff;
+        let body_len = bytes.len() - metro_storage::pack::CHECKSUM_LEN;
+        let checksum = blake3::hash(&bytes[..body_len]);
+        bytes[body_len..].copy_from_slice(checksum.as_bytes());
+        fs::write(&pack_path, &bytes).unwrap();
+        index.pack_checksum = *checksum.as_bytes();
+        fs::write(&index_path, index.encode()).unwrap();
+        repo.store().reload_packs().unwrap();
+
+        // The loose copy is intact, so only the packed verification can fail.
+        assert!(repo.store().verify(blob).is_ok());
+        let report = repo.fsck().unwrap();
+        assert!(!report.ok(), "fsck missed a corrupt packed record");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "corrupt_packed_object"
+                    && issue.message.contains(&blob.to_hex())),
+            "errors: {:?}",
+            report.errors
         );
     }
 
