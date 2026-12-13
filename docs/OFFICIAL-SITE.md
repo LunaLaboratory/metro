@@ -1,6 +1,6 @@
 # nekomakura.space/metro 公式サイト構成（実装引継ぎ）
 
-- 版: 1.13
+- 版: 1.14
 - 状態: **起案（2026-11-22）**。package 配信は稼働中（2026-11-28）。addon の配信・公開運用は未決
 - 目的: `https://nekomakura.space/metro` で配信するもの・URL・schema・検証規則を固定し、サイト実装担当が判断すべき事項を明示する
 - 旧ホスト: `https://metro.nekomakura.space`（301 で新 URL へ）
@@ -776,3 +776,13 @@ PACKAGE_BASE         = https://nekomakura.space/metro/v1/package
   clone identity、recover の line 検証。
 - RPi4（<rpi-host>）で公開 tar の aarch64 を smoke。`metro 1.0.1`、`show v1`、
   競合 commit 拒否、delta pack v2 34,678 bytes、prune / compact、fsck 0。SHA256 一致。
+
+## 24. 1.2.0 の公開（v1.14 / 2026-12-14）
+
+1.2.0 を GitHub tag `releases/metro/v1.2.0` で公開した。
+公式サイトへの掲載は公開基盤（terra）がこの環境に無いため保留中。
+
+- 成果物: `release/v1.2.0/v1-2-0.tar.gz`（10,209,127 bytes、
+  BLAKE3 `9b337481c70a5f3b8f4f81b21e691ab5f54dd7ded00b13b356913a24db8afb93`）。
+- サイト index は `latest` 1.0.1 のまま。復旧後に
+  `publish-package.mjs --version 1.2.0` で掲載する。

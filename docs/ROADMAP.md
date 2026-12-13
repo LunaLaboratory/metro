@@ -480,7 +480,7 @@ v0.2.0 line 基本
 
 ### 7.3 クリティカルパス
 
-- v1.0.0 / 1.0.1 は公開済み。次は v1.1 / v1.2 の変更を 1.2.0 としてリリースするのがクリティカルパス。
+- v1.0.0 / 1.0.1 / 1.2.0 は公開済み（1.2.0 のサイト掲載は公開基盤復旧後）。
 - **format freeze は 1.0.0 で宣言済み**。以降の形式変更は major bump + migration のみ。
   `FORMAT-FREEZE.md` は candidate であり、宣言は v1.0 まで行わない。
 - v0.4 の daemon は addon session / GC root / capability が揃っているため、

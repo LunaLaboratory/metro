@@ -225,6 +225,23 @@ b3sum v0-3-0.tar.gz
   delta pack version 2 / 34,678 bytes、prune / compact、fsck 0。SHA256 一致。
 
 
+## 1.2.0 リリース記録（2026-12-14）
+
+- 版: `1.2.0`（v1.1/v1.2 features + internal repairs + drift closeout）。
+- tag: `releases/metro/v1.2.0`。
+- 成果物: `release/v1.2.0/v1-2-0.tar.gz`（10,209,127 bytes）
+  - `windows-x86_64/metro.exe` 8,891,904 / `linux-x86_64/metro` 8,574,944 /
+    `linux-aarch64/metro` 6,945,336（glibc 2.17）
+  - BLAKE3 `9b337481c70a5f3b8f4f81b21e691ab5f54dd7ded00b13b356913a24db8afb93`
+  - SHA256 `6bbf063904a43f4e3391aed10a5650d9f90420566bba76dac55dea24973b1804`
+- リリース元: `G:\monospace\central\release\metro`（GitHub `LunaLaboratory/metro` へpush）。
+- 確認: Windows workspace tests / clippy、WSL CI相当（tmpfs検証で全spec通過。
+  ext4のfsyncが約253msのためperf timingは無効）、Windows smoke
+  （delta pack / prune / fsck / `log HEAD~1`）。
+- 未実施: 公式サイト掲載（公開基盤が環境に無いため保留）、RPi4 aarch64 smoke
+  （対象ホストに接続できなかったため保留）。
+
+
 ## 1.0.0 リリース記録（2026-11-30）
 
 - 版: `1.0.0`（format freeze 宣言。0.3.8 からの delta path hint / compact v2 保持 /
