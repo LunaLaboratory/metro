@@ -85,12 +85,48 @@ pub enum RemoteTarget {
     /// A repository on this machine (tests / local clones).
     Local { path: PathBuf },
     /// `ssh://[user@]host[:port]/path`.
-    Ssh { host: String, path: String },
+    Ssh {
+        host: String,
+        port: Option<u16>,
+        path: String,
+    },
+}
+
+fn parse_ssh_port(value: &str) -> Result<u16, CoreError> {
+    let invalid = || CoreError::Config(format!("invalid port in ssh url: {value}"));
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let port: u16 = value.parse().map_err(|_| invalid())?;
+    if port == 0 {
+        return Err(invalid());
+    }
+    Ok(port)
 }
 
 pub fn parse_url(url: &str) -> Result<RemoteTarget, CoreError> {
     if let Some(rest) = url.strip_prefix("file://") {
-        let path = PathBuf::from(rest);
+        // `file://localhost/path` denotes a local path: drop the authority
+        // and keep the leading '/' of the path that follows it.
+        let localhost_owned;
+        let mut path_str = rest;
+        if rest == "localhost" {
+            path_str = "";
+        } else if let Some(stripped) = rest.strip_prefix("localhost/") {
+            localhost_owned = format!("/{stripped}");
+            path_str = &localhost_owned;
+        }
+        // `file:///E:/path`: a leading '/' before a `<drive>:` prefix is URL
+        // syntax, not part of the Windows path.
+        let bytes = path_str.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            path_str = &path_str[1..];
+        }
+        let path = PathBuf::from(path_str);
         if path.as_os_str().is_empty() {
             return Err(CoreError::Config("file:// url has no path".to_owned()));
         }
@@ -105,12 +141,51 @@ pub fn parse_url(url: &str) -> Result<RemoteTarget, CoreError> {
                 "ssh url must be ssh://host/path".to_owned(),
             ));
         }
+        // The authority is `[user@]host[:port]`; a bracketed IPv6 literal
+        // keeps any port after the closing ']'.
+        let (user_prefix, hostport) = match authority.rsplit_once('@') {
+            Some((user, hostport)) => (format!("{user}@"), hostport),
+            None => (String::new(), authority),
+        };
+        let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
+            let Some(close) = bracketed.find(']') else {
+                return Err(CoreError::Config(
+                    "ssh url must be ssh://host/path".to_owned(),
+                ));
+            };
+            let host = &bracketed[..close];
+            let after = &bracketed[close + 1..];
+            let port = if after.is_empty() {
+                None
+            } else if let Some(port_str) = after.strip_prefix(':') {
+                Some(parse_ssh_port(port_str)?)
+            } else {
+                return Err(CoreError::Config(format!(
+                    "invalid port in ssh url: {after}"
+                )));
+            };
+            (host, port)
+        } else if let Some((host, port_str)) = hostport.split_once(':') {
+            (host, Some(parse_ssh_port(port_str)?))
+        } else {
+            (hostport, None)
+        };
+        if host.is_empty() {
+            return Err(CoreError::Config(
+                "ssh url must be ssh://host/path".to_owned(),
+            ));
+        }
         return Ok(RemoteTarget::Ssh {
-            host: authority.to_owned(),
+            host: format!("{user_prefix}{host}"),
+            port,
             path: format!("/{path}"),
         });
     }
-    if url.contains('/') || url.starts_with('.') {
+    // Plain local paths: anything with a path separator, a leading '.', or
+    // a Windows drive prefix (`D:\repo`, `E:repo`, `C:/repo`).
+    let bytes = url.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if url.contains('/') || url.contains('\\') || url.starts_with('.') || has_drive_prefix {
         return Ok(RemoteTarget::Local {
             path: PathBuf::from(url),
         });
@@ -1013,4 +1088,124 @@ pub fn index_entries(repo: &Repository) -> Result<Vec<crate::index::IndexEntry>,
     Ok(Index::read(&repo.index_path(), repo.line_id())?
         .entries()
         .to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_file_url_with_windows_drive() {
+        assert_eq!(
+            parse_url("file:///E:/path").unwrap(),
+            RemoteTarget::Local {
+                path: PathBuf::from("E:/path")
+            }
+        );
+        assert_eq!(
+            parse_url("file:///E:\\path").unwrap(),
+            RemoteTarget::Local {
+                path: PathBuf::from("E:\\path")
+            }
+        );
+        assert_eq!(
+            parse_url("file://E:/path").unwrap(),
+            RemoteTarget::Local {
+                path: PathBuf::from("E:/path")
+            }
+        );
+    }
+
+    #[test]
+    fn parse_file_url_with_localhost() {
+        assert_eq!(
+            parse_url("file://localhost/path").unwrap(),
+            RemoteTarget::Local {
+                path: PathBuf::from("/path")
+            }
+        );
+        assert_eq!(
+            parse_url("file://localhost/E:/path").unwrap(),
+            RemoteTarget::Local {
+                path: PathBuf::from("E:/path")
+            }
+        );
+    }
+
+    #[test]
+    fn parse_file_url_plain_absolute() {
+        assert_eq!(
+            parse_url("file:///path/to/repo").unwrap(),
+            RemoteTarget::Local {
+                path: PathBuf::from("/path/to/repo")
+            }
+        );
+        assert!(parse_url("file://").is_err());
+    }
+
+    #[test]
+    fn parse_plain_local_paths() {
+        for url in [
+            "/some/path",
+            "./repo",
+            "../repo",
+            "repo/sub",
+            r"repo\sub",
+            "C:/repo",
+            r"D:\repo",
+            "E:repo",
+        ] {
+            assert_eq!(
+                parse_url(url).unwrap(),
+                RemoteTarget::Local {
+                    path: PathBuf::from(url)
+                },
+                "{url}"
+            );
+        }
+        assert!(parse_url("origin").is_err());
+        assert!(parse_url("").is_err());
+    }
+
+    #[test]
+    fn parse_ssh_url_with_port() {
+        assert_eq!(
+            parse_url("ssh://example.com:2222/repo").unwrap(),
+            RemoteTarget::Ssh {
+                host: "example.com".to_owned(),
+                port: Some(2222),
+                path: "/repo".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_url("ssh://git@example.com:22/repo.git").unwrap(),
+            RemoteTarget::Ssh {
+                host: "git@example.com".to_owned(),
+                port: Some(22),
+                path: "/repo.git".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_url("ssh://example.com/repo").unwrap(),
+            RemoteTarget::Ssh {
+                host: "example.com".to_owned(),
+                port: None,
+                path: "/repo".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_ssh_url_with_invalid_port() {
+        for url in [
+            "ssh://example.com:abc/repo",
+            "ssh://example.com:99999/repo",
+            "ssh://example.com:/repo",
+            "ssh://example.com:22x/repo",
+            "ssh://example.com:0/repo",
+        ] {
+            let error = parse_url(url).unwrap_err();
+            assert!(error.to_string().contains("port"), "{url}: {error}");
+        }
+    }
 }

@@ -2092,6 +2092,136 @@ fn verify_reports_unsigned_commits_and_policy() {
 }
 
 #[test]
+fn strict_policy_rejects_unsigned_and_untrusted_commits() {
+    let dir = TestDir::new();
+    metro(&dir, &["init"]);
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let device_config = home.join("device.toml");
+    let envs = [
+        ("HOME", home.as_path()),
+        ("USERPROFILE", home.as_path()),
+        ("METRO_DEVICE_CONFIG", device_config.as_path()),
+    ];
+
+    let generated = metro_env(&dir, &["key", "generate"], &envs);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let alice = generated_key(&generated);
+    let trusted = metro_env(&dir, &["key", "trust", &alice, "--owner", "alice"], &envs);
+    assert!(trusted.status.success(), "{}", stderr(&trusted));
+    let generated = metro_env(&dir, &["key", "generate"], &envs);
+    assert!(generated.status.success(), "{}", stderr(&generated));
+    let bob = generated_key(&generated);
+
+    // Same policy/owners format as the signing.rs `write_policy` helper.
+    fs::write(
+        dir.path().join("owners.toml"),
+        format!("[owners.alice]\nkey = \"{alice}\"\npaths = [\"src/\"]\n"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("policy.toml"),
+        b"[policy]\nmode = \"strict\"\nrequire_signature = true\n\n[policy.paths.\"src/\"]\nowners = [\"alice\"]\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/a.txt"), b"one\n").unwrap();
+    metro(&dir, &["add", "src/a.txt"]);
+
+    // Unsigned commits are refused at exit 1 before anything is recorded.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_metro"));
+    command
+        .args(["commit", "-m", "unsigned"])
+        .current_dir(dir.path())
+        .env_remove("METRO_SIGNING_KEY");
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let unsigned = command.output().unwrap();
+    assert_eq!(unsigned.status.code(), Some(1), "{}", stderr(&unsigned));
+    assert!(
+        stderr(&unsigned).contains("policy strict"),
+        "{}",
+        stderr(&unsigned)
+    );
+    assert!(
+        stderr(&unsigned).contains("not signed"),
+        "{}",
+        stderr(&unsigned)
+    );
+
+    // A known but untrusted signer is refused.
+    let untrusted = metro_env(&dir, &["commit", "-m", "bob", "--sign", &bob], &envs);
+    assert_eq!(untrusted.status.code(), Some(1), "{}", stderr(&untrusted));
+    assert!(
+        stderr(&untrusted).contains("not trusted"),
+        "{}",
+        stderr(&untrusted)
+    );
+
+    // A trusted signer who does not own the protected path is refused.
+    let trusted_bob = metro_env(&dir, &["key", "trust", &bob, "--owner", "bob"], &envs);
+    assert!(trusted_bob.status.success(), "{}", stderr(&trusted_bob));
+    let wrong_owner = metro_env(&dir, &["commit", "-m", "bob", "--sign", &bob], &envs);
+    assert_eq!(
+        wrong_owner.status.code(),
+        Some(1),
+        "{}",
+        stderr(&wrong_owner)
+    );
+    assert!(
+        stderr(&wrong_owner).contains("must be signed by"),
+        "{}",
+        stderr(&wrong_owner)
+    );
+
+    // The trusted owner key commits successfully and verifies cleanly.
+    let committed = metro_env(
+        &dir,
+        &["commit", "-m", "alice change", "--sign", &alice],
+        &envs,
+    );
+    assert!(committed.status.success(), "{}", stderr(&committed));
+    assert!(
+        stdout(&committed).contains(&format!("(signed {alice})")),
+        "{}",
+        stdout(&committed)
+    );
+    let verify = metro(&dir, &["verify"]);
+    assert!(verify.status.success(), "{}", stderr(&verify));
+
+    // The strict check also covers `--amend`.
+    fs::write(dir.path().join("src/a.txt"), b"two\n").unwrap();
+    metro(&dir, &["add", "src/a.txt"]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_metro"));
+    command
+        .args(["commit", "--amend", "-m", "unsigned amend"])
+        .current_dir(dir.path())
+        .env_remove("METRO_SIGNING_KEY");
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let unsigned_amend = command.output().unwrap();
+    assert_eq!(
+        unsigned_amend.status.code(),
+        Some(1),
+        "{}",
+        stderr(&unsigned_amend)
+    );
+    let log = metro(&dir, &["log", "--oneline"]);
+    assert!(stdout(&log).contains("alice change"), "{}", stdout(&log));
+    let amended = metro_env(
+        &dir,
+        &["commit", "--amend", "-m", "alice amended", "--sign", &alice],
+        &envs,
+    );
+    assert!(amended.status.success(), "{}", stderr(&amended));
+    let log = metro(&dir, &["log", "--oneline"]);
+    assert!(stdout(&log).contains("alice amended"), "{}", stdout(&log));
+}
+
+#[test]
 fn gc_dry_run_and_delete() {
     let dir = TestDir::new();
     metro(&dir, &["init"]);
