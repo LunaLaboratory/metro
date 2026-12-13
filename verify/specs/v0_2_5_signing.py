@@ -184,10 +184,10 @@ def policy(ctx):
 
     repo.write("src/a.txt", "a\n")
     repo.ok("add", "src/a.txt")
-    ctx.ok("policy.bob.commit", repo.run("commit", "-m", "bob", "--sign", bob, env=env))
-    rejected = repo.run("verify", env=env)
-    ctx.check("policy.wrong-owner.rejected", rejected.code != 0, f"exit {rejected.code}")
-    ctx.contains("policy.wrong-owner.message", rejected.out + rejected.err, "src/")
+    # strict policy is enforced at commit time: bob is not the src/ owner.
+    wrong = repo.run("commit", "-m", "bob", "--sign", bob, env=env)
+    ctx.check("policy.wrong-owner.commit_rejected", wrong.code != 0, f"exit {wrong.code}")
+    ctx.contains("policy.wrong-owner.message", wrong.out + wrong.err, "src/")
 
     repo.write("src/b.txt", "b\n")
     repo.ok("add", "src/b.txt")
@@ -195,20 +195,22 @@ def policy(ctx):
     ctx.eq("policy.owner.accepted", repo.run("verify", env=env).code, 0)
     ctx.eq("policy.fsck", repo.run("fsck", env=env).code, 0, critical=True)
 
-    # strict + required signature: an unsigned commit must fail verify and fsck.
+    # strict + required signature: an unsigned commit is refused at commit time.
     repo.write("src/c.txt", "c\n")
     repo.ok("add", "src/c.txt")
-    repo.ok("commit", "-m", "unsigned")
+    unsigned = repo.run("commit", "-m", "unsigned")
     ctx.check(
-        "policy.unsigned.rejected",
-        repo.run("verify", env=env).code != 0,
+        "policy.unsigned.commit_rejected",
+        unsigned.code != 0,
         "strict mode accepted an unsigned commit",
     )
-    ctx.check(
-        "policy.unsigned.fsck",
-        repo.run("fsck", env=env).code != 0,
-        "strict fsck accepted an unsigned commit",
+    ctx.contains(
+        "policy.unsigned.message",
+        unsigned.out + unsigned.err,
+        "not signed",
     )
+    ctx.eq("policy.unsigned.verify_clean", repo.run("verify", env=env).code, 0)
+    ctx.eq("policy.unsigned.fsck", repo.run("fsck", env=env).code, 0, critical=True)
 
     warn = ctx.repo("policy-warn")
     warn.write("policy.toml", "[policy]\nmode = \"warn\"\nrequire_signature = true\n")
