@@ -3624,10 +3624,12 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
         _ => Vec::new(),
     };
 
-    let grant_caps = if grant.is_some() || no_grant || !requested.is_empty() {
-        if no_grant {
-            Vec::new()
-        } else if let Some(spec) = &grant {
+    let requested_strings: Vec<String> = requested
+        .iter()
+        .map(|capability| capability.as_str().to_owned())
+        .collect();
+    let grant_strings: Option<Vec<String>> = match &grant {
+        Some(spec) => {
             let capabilities = parse_capabilities(spec)?;
             for capability in &capabilities {
                 if !requested.contains(capability) {
@@ -3638,17 +3640,44 @@ fn cmd_addon_install(global: &Global, args: &[String]) -> Result<u8, CliError> {
                     )));
                 }
             }
-            capabilities
-        } else if std::io::stdin().is_terminal() {
-            prompt_capabilities(&package.manifest.package.name, &requested)?
-        } else {
-            return Err(runtime(
-                "this addon requests capabilities; pass --grant <list> or --no-grant",
-            ));
+            Some(
+                capabilities
+                    .iter()
+                    .map(|capability| capability.as_str().to_owned())
+                    .collect(),
+            )
         }
-    } else {
-        Vec::new()
+        None => None,
     };
+    let is_tty = std::io::stdin().is_terminal();
+    let needs_prompt = grant_strings.is_none() && !no_grant && !requested.is_empty() && is_tty;
+    let answer = if needs_prompt {
+        Some(prompt_capabilities(
+            &package.manifest.package.name,
+            &requested,
+        )?)
+    } else {
+        None
+    };
+    let mut grant_caps: Vec<Capability> = Vec::new();
+    match capability_decision(
+        &requested_strings,
+        grant_strings,
+        no_grant,
+        is_tty,
+        answer.as_deref(),
+    ) {
+        Ok(CapabilityDecision::Grant(capabilities)) => {
+            for capability in &capabilities {
+                grant_caps.push(
+                    Capability::parse(capability)
+                        .ok_or_else(|| runtime(format!("unknown capability: {capability}")))?,
+                );
+            }
+        }
+        Ok(CapabilityDecision::InstallWithoutGrant) => {}
+        Err(message) => return Err(runtime(message)),
+    }
     if grant_caps.contains(&Capability::RepoCommit) {
         let official = addon
             .as_ref()
@@ -3763,7 +3792,56 @@ fn capability_description(capability: Capability) -> &'static str {
     }
 }
 
-fn prompt_capabilities(name: &str, requested: &[Capability]) -> Result<Vec<Capability>, CliError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CapabilityDecision {
+    /// Grant exactly these capabilities.
+    Grant(Vec<String>),
+    /// Proceed with the install without granting any capability.
+    InstallWithoutGrant,
+}
+
+/// Pure grant decision for `addon install` when the manifest requests
+/// capabilities. An explicit `--grant` wins, `--no-grant` installs
+/// without a grant, and on a terminal only an affirmative (`y`/`yes`)
+/// answer grants the requested capabilities — any other answer
+/// (including EOF) installs without the grant, matching `--no-grant`
+/// semantics instead of aborting the install. Without a terminal and
+/// without either flag the install is refused.
+fn capability_decision(
+    requested: &[String],
+    grant: Option<Vec<String>>,
+    no_grant: bool,
+    is_tty: bool,
+    answer: Option<&str>,
+) -> Result<CapabilityDecision, String> {
+    if grant.is_some() && no_grant {
+        return Err("--grant and --no-grant are mutually exclusive".to_owned());
+    }
+    if no_grant {
+        return Ok(CapabilityDecision::InstallWithoutGrant);
+    }
+    if let Some(grant) = grant {
+        return Ok(CapabilityDecision::Grant(grant));
+    }
+    if requested.is_empty() {
+        return Ok(CapabilityDecision::InstallWithoutGrant);
+    }
+    if !is_tty {
+        return Err(
+            "this addon requests capabilities; pass --grant <list> or --no-grant".to_owned(),
+        );
+    }
+    match answer {
+        Some(answer) if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") => {
+            Ok(CapabilityDecision::Grant(requested.to_vec()))
+        }
+        _ => Ok(CapabilityDecision::InstallWithoutGrant),
+    }
+}
+
+/// Print the requested capabilities, prompt `[y/N]`, and return the raw
+/// answer line for [`capability_decision`] to interpret.
+fn prompt_capabilities(name: &str, requested: &[Capability]) -> Result<String, CliError> {
     eprintln!("{name} requests:");
     for capability in requested {
         eprintln!(
@@ -3781,11 +3859,7 @@ fn prompt_capabilities(name: &str, requested: &[Capability]) -> Result<Vec<Capab
     std::io::stdin()
         .read_line(&mut line)
         .map_err(|error| CliError::Addon(format!("prompt: {error}")))?;
-    if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        Ok(requested.to_vec())
-    } else {
-        Ok(Vec::new())
-    }
+    Ok(line)
 }
 
 fn cmd_addon_grant(global: &Global, args: &[String]) -> Result<u8, CliError> {
@@ -4721,8 +4795,11 @@ impl Connection {
                 command.arg("serve").arg("--stdio").arg(path);
                 command
             }
-            RemoteTarget::Ssh { host, path } => {
+            RemoteTarget::Ssh { host, port, path } => {
                 let mut command = Command::new("ssh");
+                if let Some(port) = port {
+                    command.arg("-p").arg(port.to_string());
+                }
                 command
                     .arg(host)
                     .arg("metro")
@@ -5906,6 +5983,36 @@ fn cmd_add(global: &Global, args: &[String]) -> Result<u8, CliError> {
     Ok(EXIT_OK)
 }
 
+/// Paths the prospective commit would change relative to its first
+/// parent: HEAD for a normal commit, HEAD's parent for `--amend`. This
+/// mirrors how `verify` computes changed paths for the resulting commit.
+fn pending_changed_paths(repo: &Repository, amend: bool) -> Result<Vec<String>, CliError> {
+    let current: BTreeMap<String, ObjectId> = repo
+        .read_index()?
+        .entries()
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.blob_id))
+        .collect();
+    let baseline = if amend {
+        match repo.head_commit()? {
+            Some(head) => match head.parents().first() {
+                Some(parent) => repo.tree_entries_at_commit(*parent)?,
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    } else {
+        repo.head_tree_entries()?
+    };
+    let previous: BTreeMap<String, ObjectId> = baseline
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.blob_id))
+        .collect();
+    Ok(metro_core::signing::changed_entry_paths(
+        &current, &previous,
+    ))
+}
+
 fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut message = None;
     let mut sign: Option<String> = None;
@@ -5940,7 +6047,8 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
         eprintln!("warning: durability.mode=unsafe (fsync disabled)");
     }
     let mut signed_by: Option<String> = None;
-    let id = if let Some(spec) = sign {
+    let mut signer_secret: Option<[u8; 32]> = None;
+    if let Some(spec) = sign {
         let store = repo.key_store();
         let path = std::path::Path::new(&spec);
         let (secret, key_id) = if path.is_file() {
@@ -5953,11 +6061,7 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
             (store.load_secret(&spec)?, spec.clone())
         };
         signed_by = Some(key_id);
-        if amend {
-            repo.commit_amend(&message, Some(&secret))?
-        } else {
-            repo.commit_signed(&message, &secret)?
-        }
+        signer_secret = Some(secret);
     } else if let Some(path) = std::env::var_os("METRO_SIGNING_KEY") {
         let path = std::path::PathBuf::from(path);
         let store = repo.key_store();
@@ -5967,15 +6071,27 @@ fn cmd_commit(global: &Global, args: &[String]) -> Result<u8, CliError> {
             .unwrap_or_default();
         let secret = store.load_secret_file(&path)?;
         signed_by = Some(key_id);
-        if amend {
-            repo.commit_amend(&message, Some(&secret))?
-        } else {
-            repo.commit_signed(&message, &secret)?
-        }
-    } else if amend {
-        repo.commit_amend(&message, None)?
-    } else {
-        repo.commit(&message)?
+        signer_secret = Some(secret);
+    }
+    // Strict policy is enforced here, before any commit object or ref
+    // update exists; the core commit APIs keep their own behaviour. The
+    // signer/trust/path rules are the same checks `verify` applies, via
+    // `signing::check_pending_commit_signer`.
+    if repo.policy()?.is_strict() {
+        let changed = pending_changed_paths(&repo, amend)?;
+        metro_core::signing::check_pending_commit_signer(
+            &repo.key_store(),
+            repo.root(),
+            signer_secret.as_ref(),
+            &changed,
+        )
+        .map_err(|error| runtime(error.to_string()))?;
+    }
+    let id = match (&signer_secret, amend) {
+        (Some(secret), true) => repo.commit_amend(&message, Some(secret))?,
+        (Some(secret), false) => repo.commit_signed(&message, secret)?,
+        (None, true) => repo.commit_amend(&message, None)?,
+        (None, false) => repo.commit(&message)?,
     };
     let subject = message.lines().next().unwrap_or("").trim();
     let line_name = repo
@@ -7286,5 +7402,70 @@ mod tests {
         ])
         .unwrap_err();
         assert!(matches!(error, CliError::Usage { .. }));
+    }
+
+    #[test]
+    fn capability_decision_grant_and_no_grant_flags() {
+        let requested = vec!["worktree.write".to_owned(), "repo.stage".to_owned()];
+        assert_eq!(
+            capability_decision(
+                &requested,
+                Some(vec!["worktree.write".to_owned()]),
+                false,
+                false,
+                None,
+            )
+            .unwrap(),
+            CapabilityDecision::Grant(vec!["worktree.write".to_owned()])
+        );
+        assert_eq!(
+            capability_decision(&requested, None, true, false, None).unwrap(),
+            CapabilityDecision::InstallWithoutGrant
+        );
+        assert_eq!(
+            capability_decision(&[], None, false, false, None).unwrap(),
+            CapabilityDecision::InstallWithoutGrant
+        );
+        let error = capability_decision(
+            &requested,
+            Some(vec!["worktree.write".to_owned()]),
+            true,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("mutually exclusive"), "{error}");
+    }
+
+    #[test]
+    fn capability_decision_tty_answers() {
+        let requested = vec!["worktree.write".to_owned(), "repo.stage".to_owned()];
+        for answer in ["y", "yes", "Y", " YES "] {
+            assert_eq!(
+                capability_decision(&requested, None, false, true, Some(answer)).unwrap(),
+                CapabilityDecision::Grant(requested.clone()),
+                "{answer:?}"
+            );
+        }
+        for answer in ["n", "no", "", "maybe"] {
+            assert_eq!(
+                capability_decision(&requested, None, false, true, Some(answer)).unwrap(),
+                CapabilityDecision::InstallWithoutGrant,
+                "{answer:?}"
+            );
+        }
+        // EOF on a terminal is a decline, not an error.
+        assert_eq!(
+            capability_decision(&requested, None, false, true, None).unwrap(),
+            CapabilityDecision::InstallWithoutGrant
+        );
+    }
+
+    #[test]
+    fn capability_decision_non_tty_refuses() {
+        let requested = vec!["worktree.write".to_owned()];
+        let error = capability_decision(&requested, None, false, false, None).unwrap_err();
+        assert!(error.contains("--grant"), "{error}");
+        assert!(error.contains("--no-grant"), "{error}");
     }
 }

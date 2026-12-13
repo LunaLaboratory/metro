@@ -596,8 +596,21 @@ fn check_policy_paths(
         return Ok(());
     }
     let changed = changed_paths(store, commit)?;
+    violations.extend(policy_path_violations(&changed, signer, policy, owners));
+    Ok(())
+}
+
+/// Path-policy violations for `changed` under `signer`, exactly as
+/// [`verify_commit`] reports them via [`check_policy_paths`].
+fn policy_path_violations(
+    changed: &[String],
+    signer: Option<&str>,
+    policy: &Policy,
+    owners: &OwnersFile,
+) -> Vec<String> {
+    let mut violations = Vec::new();
     for path in changed {
-        let Some((prefix, required)) = matching_policy(&policy.paths, &path) else {
+        let Some((prefix, required)) = matching_policy(&policy.paths, path) else {
             continue;
         };
         let Some(signer) = signer else {
@@ -618,7 +631,86 @@ fn check_policy_paths(
             ));
         }
     }
+    violations
+}
+
+/// Pre-commit strict-policy check for a prospective signer secret.
+///
+/// Mirrors the signer checks in [`verify_commit`]: in strict mode a commit
+/// must be signed by a key known to this repository, neither revoked nor
+/// untrusted, and allowed by the path policy for every changed path. The
+/// key id is derived from the secret exactly as `KeyStore::load_secret`
+/// derives it, so a secret file's name never decides trust. Returns
+/// `Ok(())` immediately when the policy mode is not `strict`.
+pub fn check_pending_commit_signer(
+    keys: &KeyStore,
+    root: &Path,
+    signer_secret: Option<&[u8; 32]>,
+    changed_paths: &[String],
+) -> Result<(), CoreError> {
+    let policy = load_policy(root)?;
+    if !policy.is_strict() {
+        return Ok(());
+    }
+    let owners = load_owners(root)?;
+    let Some(secret) = signer_secret else {
+        return Err(CoreError::Config(
+            "policy strict: commit is not signed; sign it with a trusted key \
+             (`commit --sign <key-id>` or METRO_SIGNING_KEY)"
+                .to_owned(),
+        ));
+    };
+    let public = metro_sign::public_from_secret(secret)
+        .map_err(|error| CoreError::Config(error.to_string()))?;
+    let signer_id = metro_sign::key_id(&public);
+    let records = keys.list()?;
+    let Some(record) = records.iter().find(|record| record.id == signer_id) else {
+        return Err(CoreError::Config(format!(
+            "policy strict: signature key {signer_id} is not known to this \
+             repository; import and trust it before committing"
+        )));
+    };
+    if record.revoked {
+        return Err(CoreError::Config(format!(
+            "policy strict: key {} is revoked",
+            record.id
+        )));
+    }
+    if !record.trusted {
+        return Err(CoreError::Config(format!(
+            "policy strict: key {} is not trusted",
+            record.id
+        )));
+    }
+    let violations = policy_path_violations(changed_paths, Some(&signer_id), &policy, &owners);
+    if !violations.is_empty() {
+        return Err(CoreError::Config(format!(
+            "policy strict: {}",
+            violations.join("; ")
+        )));
+    }
     Ok(())
+}
+
+/// Paths whose blob differs between two flattened trees (added, modified
+/// or removed), sorted. Used by [`changed_paths`] and by callers computing
+/// the prospective changed set of a not-yet-created commit.
+pub fn changed_entry_paths(
+    current: &BTreeMap<String, ObjectId>,
+    previous: &BTreeMap<String, ObjectId>,
+) -> Vec<String> {
+    let mut changed = BTreeSet::new();
+    for (path, id) in current {
+        if previous.get(path) != Some(id) {
+            changed.insert(path.clone());
+        }
+    }
+    for path in previous.keys() {
+        if !current.contains_key(path) {
+            changed.insert(path.clone());
+        }
+    }
+    changed.into_iter().collect()
 }
 
 /// Changed paths relative to the first parent (all paths for a root commit).
@@ -631,18 +723,7 @@ fn changed_paths(store: &ObjectStore, commit: &Commit) -> Result<Vec<String>, Co
         },
         None => BTreeMap::new(),
     };
-    let mut changed = BTreeSet::new();
-    for (path, id) in &current {
-        if previous.get(path) != Some(id) {
-            changed.insert(path.clone());
-        }
-    }
-    for path in previous.keys() {
-        if !current.contains_key(path) {
-            changed.insert(path.clone());
-        }
-    }
-    Ok(changed.into_iter().collect())
+    Ok(changed_entry_paths(&current, &previous))
 }
 
 fn flatten_paths(
@@ -917,5 +998,44 @@ mod tests {
         assert!(!verdict.is_clean());
         assert!(!verdict.has_errors(false));
         assert!(verdict.has_errors(true));
+    }
+
+    #[test]
+    fn pending_signer_check_enforces_strict_policy() {
+        let dir = TestDir::new();
+        let repo = repo(&dir);
+        let keys = store(&repo, &dir);
+        let alice = keys.generate().unwrap();
+        keys.trust(&alice.id, "alice").unwrap();
+        let bob = keys.generate().unwrap();
+        write_policy(&dir, &alice.id, "strict");
+        let changed = vec!["src/a.txt".to_owned()];
+
+        // Unsigned is refused in strict mode.
+        let error = check_pending_commit_signer(&keys, &dir.0, None, &changed).unwrap_err();
+        assert!(error.to_string().contains("not signed"), "{error}");
+
+        // A known but untrusted key is refused.
+        let bob_secret = keys.load_secret(&bob.id).unwrap();
+        let error =
+            check_pending_commit_signer(&keys, &dir.0, Some(&bob_secret), &changed).unwrap_err();
+        assert!(error.to_string().contains("not trusted"), "{error}");
+
+        // A trusted key that is not the protected path's owner is refused.
+        keys.trust(&bob.id, "bob").unwrap();
+        let error =
+            check_pending_commit_signer(&keys, &dir.0, Some(&bob_secret), &changed).unwrap_err();
+        assert!(error.to_string().contains("must be signed by"), "{error}");
+
+        // The trusted owner key passes for the protected path, and the
+        // same trusted non-owner passes for an unprotected path.
+        let alice_secret = keys.load_secret(&alice.id).unwrap();
+        check_pending_commit_signer(&keys, &dir.0, Some(&alice_secret), &changed).unwrap();
+        check_pending_commit_signer(&keys, &dir.0, Some(&bob_secret), &["other.txt".to_owned()])
+            .unwrap();
+
+        // Warn mode imposes no pre-commit requirement.
+        write_policy(&dir, &alice.id, "warn");
+        check_pending_commit_signer(&keys, &dir.0, None, &changed).unwrap();
     }
 }
