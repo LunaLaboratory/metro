@@ -88,7 +88,7 @@ commands:
   end <name|id> [--reason <text>] [--force]
   tag [<name>] [<rev>] | tag -d <name>
   gc [--prune-now [--grace-days <N>] [--force]] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta] [--dry-run]
-  merge <rev> [--abort] [--sign <key-id>] [-m <msg>]
+  merge <rev> [--sign <key-id>] [-m <msg>] | merge --continue [--sign <key-id>] [-m <msg>] | merge --abort
   view set|add <name> <path>... | view list | view show <name>
   view apply <name> | view clear | view delete <name>
   pin add <name> <rev|id> | pin list | pin show <name> | pin remove <name>
@@ -298,7 +298,7 @@ fn usage_text(command: &str) -> Option<&'static str> {
         "end" => "usage: metro end <name|id> [--reason <text>] [--force]",
         "tag" => "usage: metro tag [<name>] [<rev>] | metro tag -d <name>",
         "gc" => "usage: metro gc [--dry-run] [--prune-now [--grace-days <N>] [--force]] [--pack | --prune-packed | --compact | --sidelines] [--delta | --no-delta]",
-        "merge" => "usage: metro merge <rev> [--abort] [--sign <key-id>] [-m <msg>]",
+        "merge" => "usage: metro merge <rev> [--sign <key-id>] [-m <msg>] | metro merge --continue [--sign <key-id>] [-m <msg>] | metro merge --abort",
         "view" => "usage: metro view set|add <name> <path>... | metro view list|show|apply|clear|delete",
         "pin" => "usage: metro pin add <name> <rev|id> | metro pin list|show|remove",
         "key" => "usage: metro key generate | metro key import <file> | metro key list | metro key trust <id> [--owner <name>] [--pub <file>] | metro key revoke <id>",
@@ -4561,6 +4561,7 @@ fn signing_key(repo: &Repository, spec: &str) -> Result<([u8; 32], String), CliE
 fn cmd_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
     let mut json = global.json;
     let mut abort = false;
+    let mut continue_merge = false;
     let mut sign: Option<String> = None;
     let mut message: Option<String> = None;
     let mut revision: Option<String> = None;
@@ -4569,6 +4570,7 @@ fn cmd_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
         match args[index].as_str() {
             "--json" => json = true,
             "--abort" => abort = true,
+            "--continue" => continue_merge = true,
             "--sign" => {
                 index += 1;
                 sign = args.get(index).cloned();
@@ -4597,7 +4599,7 @@ fn cmd_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
     }
     let repo = global.open()?;
     if abort {
-        if revision.is_some() || sign.is_some() || message.is_some() {
+        if revision.is_some() || sign.is_some() || message.is_some() || continue_merge {
             return Err(usage("merge --abort takes no other arguments"));
         }
         repo.merge_abort()?;
@@ -4608,7 +4610,34 @@ fn cmd_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
         }
         return Ok(EXIT_OK);
     }
-    let revision = revision.ok_or_else(|| usage_for("merge", "merge requires <rev> or --abort"))?;
+    if continue_merge {
+        if revision.is_some() {
+            return Err(usage("merge --continue takes no revision"));
+        }
+        let (signer, sign_id) = match sign {
+            Some(spec) => {
+                let (secret, id) = signing_key(&repo, &spec)?;
+                (Some(secret), Some(id))
+            }
+            None => (None, None),
+        };
+        let commit = repo.finish_merge(message.as_deref(), signer.as_ref())?;
+        if json {
+            println!(
+                "{{\"merge\":{{\"continued\":true,\"commit\":{}}}}}",
+                json_string(&commit.to_string())
+            );
+        } else {
+            let suffix = sign_id
+                .as_deref()
+                .map(|id| format!(" (signed {id})"))
+                .unwrap_or_default();
+            println!("merge continued: commit {}{suffix}", short_id(commit));
+        }
+        return Ok(EXIT_OK);
+    }
+    let revision = revision
+        .ok_or_else(|| usage_for("merge", "merge requires <rev>, --abort, or --continue"))?;
     let (signer, sign_id) = match sign {
         Some(spec) => {
             let (secret, id) = signing_key(&repo, &spec)?;
@@ -4666,7 +4695,7 @@ fn cmd_merge(global: &Global, args: &[String]) -> Result<u8, CliError> {
                 for path in &report.conflicts {
                     println!("  {path}");
                 }
-                println!("resolve the files, `metro add` them, then `metro commit`; or run `metro merge --abort`");
+                println!("resolve the files, `metro add` them, then `metro merge --continue` (or `metro commit`); or run `metro merge --abort`");
             }
         }
     }
