@@ -3,7 +3,7 @@
 - 日付: 2026-11-06（§12 は 2026-11-30 更新）
 - リポジトリ: `E:\metro`（standalone repo、branch `metro`）
 - 担当: hibari（kite(v1) / tsubame から引き継ぎ）
-- 現在地: v1.0.1。v1.1 / v1.2 の変更は `metro` に統合済み
+- 現在地: v1.2.0
 
 > **2026-11-26 追記 / 2026-11-30 更新**: §2–§11 は 2026-11-06 時点の記録で、
 > monorepo 時代の構成を含む。現行の standalone repo は `E:\metro` で、
@@ -226,17 +226,17 @@ D30 = unsafe durability、D32 = capability、D33 = VRW）。
 
 ### 状態
 
-- 版: **v1.0.1**（`Cargo.toml` / `metro --version` = `metro 1.0.1`）。
+- 版: **v1.2.0**（`Cargo.toml` / `metro --version` = `metro 1.2.0`）。
   v1.1 / v1.2 の変更は `metro` に統合済み。
 - branch: `metro`（standalone repo。`E:\metro`）
 - 最新の計画: `docs/ROADMAP.md`、決定: `docs/DECISIONS.md`、
   リリース: `docs/V1.0-RELEASE.md`、freeze: `docs/FORMAT-FREEZE.md`
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0 を npm 公開済み
-- 配布物: `release/v1.0.1/v1-0-1.tar.gz`
+- 配布物: `release/v1.2.0/v1-2-0.tar.gz`
   （Windows / Linux x86_64 / Linux aarch64 同梱、BLAKE3 付き）
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
-  package index の `latest` は 1.0.1。
-- 公開ゲート: 0.3.1 は native gate green。0.3.2〜1.0.1 の aarch64 は cross-build。
+  package index の `latest` は 1.2.0。
+- 公開ゲート: 0.3.1 は native gate green。0.3.2〜1.2.0 の aarch64 は cross-build。
   glibc 2.17。pack v2 delta は `gc --pack --delta` の opt-in。
   1.0.x の公開 tar は RPi4（<rpi-host>）で smoke 済み。
 - 信頼性: `docs/RELIABILITY-V1.md`、性能: `docs/PERF-V1.md`。

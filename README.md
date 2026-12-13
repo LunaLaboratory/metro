@@ -4,7 +4,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 
 ## 状態
 
-**v1.0.1**（2026-11-30）。v1.0 で on-disk format を freeze し、1.0.1 で監査で見つかった merge / tag / gc の欠陥を修正しました。
+**v1.2.0**（2026-12-14）。v1.1 の CLI UX / revision 構文 / 鍵導線と、v1.2 の lines complete、内部修復を含みます。
 
 サポート対象は **Windows 11 NTFS** と **WSL2 Ubuntu x86_64（ext4）** です。ARM64 はリリース前の cross-check と RPI4 実機 smoke のみ対象です（`docs/DECISIONS.md` D27 / `docs/RELEASE.md`）。
 
@@ -20,7 +20,7 @@ Git に似た操作感を持つ独自のバージョン管理システムです�
 - `crates/metro-fuzz`: decode fuzz（dev only、CI で 1M 回）
 - `addon/` / `package/`: addon / package の設計メモ（daemon は v0.4）
 - `sdk/`: `@neko-makura/metro-addon-sdk` 0.3.0（TypeScript、Timetable v0.1 / MetroAPI v1・v2 クライアント）
-- `release/v1.0.1/`: 配布用 `v1-0-1.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
+- `release/v1.2.0/`: 配布用 `v1-2-0.tar.gz`（Windows / Linux x86_64 / Linux aarch64）と checksums
 
 ## ドキュメント
 
@@ -212,9 +212,8 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
 
 ## リリース
 
-- 現在: **v1.0.1**（2026-11-30）。`metro --version` は `metro 1.0.1`。
-- `metro` ブランチは v1.1 / v1.2 の変更（CLI UX / lines）を含む（未リリース）。
-- 配布物: `release/v1.0.1/v1-0-1.tar.gz`
+- 現在: **v1.2.0**（2026-12-14）。`metro --version` は `metro 1.2.0`。
+- 配布物: `release/v1.2.0/v1-2-0.tar.gz`
   （`windows-x86_64/metro.exe` / `linux-x86_64/metro` / `linux-aarch64/metro`）。
 - 公開: `https://nekomakura.space/metro`（旧 `https://metro.nekomakura.space` は 301）。
   1.0.0 で format freeze を宣言し、delta pack の path hint、
@@ -223,4 +222,4 @@ WSL（ext4）の full CI は `sh scripts/ci.sh`。10 spec + perf gate + fuzz + d
 - SDK: `@neko-makura/metro-addon-sdk` 0.3.0（npm 公開済み）。
 - ARM64 / RPi4 の release gate は 2026-11-27 に green。1.0.0 の aarch64 は Zig cross-build で、
   2026-11-30 に公開 tar を RPi4（<rpi-host>）で smoke 済み。
-- 1.0.1 は公式サイトに公開済み（2026-11-30、index `latest` 1.0.1）。
+- 1.2.0 は公式サイトに公開済み（2026-12-14、index `latest` 1.2.0）。

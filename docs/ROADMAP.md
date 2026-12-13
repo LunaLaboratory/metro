@@ -51,8 +51,8 @@
 
 ### 2026-11-26 現在地（v0.3.0）
 
-- v0.1.x / v0.2 / v0.3 / v1.0 の機能実装は完了。`metro 1.0.0` の配布物を
-  `release/v1.0.0/` に作成した（ARM64 同梱）。v1.0 で on-disk format を freeze した。
+- v0.1.x / v0.2 / v0.3 / v1.0 の機能実装は完了。`metro 1.2.0` の配布物を
+  `release/v1.2.0/` に作成した（ARM64 同梱）。v1.2 で lines（branchline/sideline）を完成させ、内部修復を行った。
 - 2026-11-21 レビューの M-1〜M-27、O-1（push 側 lock）、`metro index rebase` まで対応済み。
 - 2026-11-29: 実用性レビューの P0-1〜P0-5、P1-1 / P1-2 / P1-5 / P1-7 に対応。
 - 2026-11-30: delta path hint、`gc --compact` の v2 保持、`index rebase` mount を 1.0.0 として公開。
