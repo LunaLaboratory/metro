@@ -664,6 +664,13 @@ impl ObjectStore {
         })
     }
 
+    /// Raw stored bytes of the packed copy of `id`, or `None` when no loaded
+    /// pack holds it. Loose copies are ignored, so `fsck` can verify the
+    /// packed record even when a healthy loose copy would otherwise mask it.
+    pub fn read_packed(&self, id: ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
+        self.with_packs(|packs| packs.read(id))?
+    }
+
     /// Raw stored bytes of a packed object, reloading packs once on a miss.
     fn packed_bytes(&self, id: ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
         if let Some(bytes) = self.with_packs(|packs| packs.read(id))?? {
